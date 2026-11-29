@@ -22,13 +22,22 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Start `env_logger` (`RUST_LOG`), unless a logger is already set.
+/// The log filter when `RUST_LOG` is not set: errors, plus the coordinator's
+/// warning that a model is deprecated. Without it, a caller of a C library
+/// sees only errors and never the deprecation warning.
+pub const DEFAULT_LOG_FILTER: &str = "error,reactor_core::coordinator=warn";
+
+/// Start `env_logger` (`RUST_LOG`, or [`DEFAULT_LOG_FILTER`] when it is not
+/// set), unless a logger is already set.
 ///
 /// The `log` facade is linked into each C library too, so "already set" means
 /// set for this library: each library that links this crate sets up its own
 /// logger.
 pub fn init_logger() {
-    let _ = env_logger::builder().try_init();
+    let _ = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER),
+    )
+    .try_init();
 }
 
 /// Background tasks this handle owns, so `reactor_destroy` can stop them.
@@ -53,4 +62,26 @@ pub fn spawn_tracked(
     let mut tasks = tasks.lock().unwrap();
     tasks.retain(|t| !t.is_finished());
     tasks.push(handle);
+}
+
+#[cfg(test)]
+mod tests {
+    use log::{Level, Log, Metadata};
+
+    use super::DEFAULT_LOG_FILTER;
+
+    fn enabled(target: &str, level: Level) -> bool {
+        env_logger::Builder::new()
+            .parse_filters(DEFAULT_LOG_FILTER)
+            .build()
+            .enabled(&Metadata::builder().target(target).level(level).build())
+    }
+
+    #[test]
+    fn the_default_filter_shows_the_deprecation_warning_and_errors_only() {
+        assert!(enabled("reactor_core::coordinator", Level::Warn));
+        assert!(enabled("reactor_core::reactor", Level::Error));
+        assert!(!enabled("reactor_core::reactor", Level::Warn));
+        assert!(!enabled("reactor_core::coordinator", Level::Info));
+    }
 }
