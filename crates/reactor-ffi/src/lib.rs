@@ -101,7 +101,12 @@ static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLo
 
 pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
-        let _ = env_logger::builder().try_init();
+        // Without RUST_LOG, show errors plus the coordinator's model
+        // deprecation warning, so FFI users see it without opting in.
+        let _ = env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("error,reactor_core::coordinator=warn"),
+        )
+        .try_init();
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
