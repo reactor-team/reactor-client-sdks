@@ -9,6 +9,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`numpy` extra**: `pip install "reactor-sdk[numpy]"` installs numpy, which
+  `Track.on_frame` and `StepFrame.array` need to hand frames over as arrays. A
+  plain `pip install reactor-sdk` still has no runtime dependencies, and reading
+  a frame as an array without numpy now raises a `ModuleNotFoundError` that
+  names this install command. `on_raw_frame` and `StepFrame.data` give the same
+  frames as bytes without it.
+
 ## [1.15.0] - 2026-11-19
 
 ### Added

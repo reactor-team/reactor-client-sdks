@@ -567,8 +567,9 @@ class Track:
         handlers can be set up before `connect()`. The direction is checked once it
         is known, and a handler on a sendonly track simply never fires.
 
-        Requires numpy, which is not a dependency of this package. Use
-        :meth:`on_raw_frame` for the same frames without the conversion.
+        Requires numpy, which is not a dependency of this package: install it with
+        ``pip install "reactor-sdk[numpy]"``, or use :meth:`on_raw_frame` for the
+        same frames without the conversion.
 
         Returns the function unchanged, so the decorated name stays callable.
         """

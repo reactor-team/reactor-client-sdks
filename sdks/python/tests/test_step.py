@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import json
+import sys
 from typing import Any
 from unittest import mock
 
@@ -744,6 +745,17 @@ class TestStepResult:
         frame = StepFrame(data=bytes(6), dtype="uint8", shape=(1, 2, 3))
         assert frame.array.shape == (1, 2, 3)
         assert not frame.array.flags.writeable
+
+    def test_without_numpy_the_array_names_the_extra_that_installs_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """numpy is an extra, not a dependency, so a plain install reaches here
+        without it. The error says how to get it rather than only that it is missing."""
+        frame = StepFrame(data=bytes(6), dtype="uint8", shape=(1, 2, 3))
+        monkeypatch.setitem(sys.modules, "numpy", None)
+        with pytest.raises(ModuleNotFoundError, match=r'pip install "reactor-sdk\[numpy\]"'):
+            frame.array
+        assert frame.data == bytes(6)
 
     def test_files_and_error_default_to_none_kept_and_no_failure(self) -> None:
         result = StepResult(step=1)
