@@ -39,11 +39,12 @@ def _numpy() -> Any:
     """
     try:
         import numpy as np
-    except ModuleNotFoundError as exc:  # pragma: no cover - depends on the environment
+    except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
-            "this path delivers or accepts numpy arrays, and numpy is not installed. "
-            "Install it, or use the raw-bytes forms — a track's on_raw_frame() to "
-            "receive, and bytes with explicit dimensions to send."
+            "this path delivers or accepts numpy arrays, and numpy is not a dependency "
+            'of this package. Install it with `pip install "reactor-sdk[numpy]"`, or '
+            "use the raw-bytes forms — a track's on_raw_frame() to receive, and bytes "
+            "with explicit dimensions to send."
         ) from exc
     return np
 

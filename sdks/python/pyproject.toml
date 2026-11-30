@@ -18,6 +18,9 @@ dependencies = []
 # Speaker and Microphone in reactor_sdk.devices. Optional because the SDK opens no
 # audio device of its own: only an application that wants one needs PortAudio.
 audio = ["sounddevice>=0.4.6"]
+# Received frames as arrays: Track.on_frame and StepFrame.array. Optional because
+# on_raw_frame delivers the same frames as bytes, and push_frame accepts bytes.
+numpy = ["numpy"]
 
 [project.urls]
 Repository = "https://github.com/reactor-team/reactor-client-sdks"

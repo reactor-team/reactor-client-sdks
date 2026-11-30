@@ -64,7 +64,7 @@ until one exists. Two ways to get there.
 **From the published wheel** — the library ships inside it, nothing to build:
 
 ```bash
-pip install reactor-sdk
+pip install "reactor-sdk[numpy]"   # numpy for the examples that read frames as arrays
 ```
 
 **From this checkout** — build the library once, then install the SDK from the
