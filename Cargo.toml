@@ -4,6 +4,7 @@ members = [
     "crates/reactor-core",
     "crates/reactor-ffi",
     "crates/reactor-wasm",
+    "crates/reactor-robot",
 ]
 resolver = "2"
 
