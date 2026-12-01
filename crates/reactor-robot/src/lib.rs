@@ -5,9 +5,16 @@
 //! `capture_time_us`, read from the robot's [`Clock`] when the observation was
 //! captured; the model pairs frames and state by that stamp, and every action
 //! it returns names the stamp of the observation it came from.
+//!
+//! A [`Robot`] connects to the model with a [`RobotConfig`], publishes the
+//! model's camera inputs, and receives none of its outputs.
 
 pub mod capture;
 pub mod clock;
+pub mod config;
+pub mod robot;
 
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
+pub use config::{Mode, RobotConfig};
+pub use robot::{Robot, RobotError};

@@ -1,0 +1,117 @@
+//! What a [`Robot`](crate::Robot) connects to, and how.
+
+use reactor_core::protocol::session::GenerationMode;
+use reactor_core::reactor::ReactorOptions;
+
+/// How the model turns the robot's observations into actions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mode {
+    /// The robot streams its cameras over media tracks and its state over the
+    /// data channel; the model runs its policy at its own rate on the newest
+    /// observation it has.
+    #[default]
+    Streamed,
+}
+
+impl Mode {
+    fn generation(self) -> GenerationMode {
+        match self {
+            Mode::Streamed => GenerationMode::Streamed,
+        }
+    }
+}
+
+/// The configuration of a [`Robot`](crate::Robot).
+///
+/// Built with [`RobotConfig::new`], then adjusted with the `with_*` methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RobotConfig {
+    /// Base URL of the coordinator, or of a local runtime when `local` is set.
+    pub api_url: String,
+    /// The model to start a session of.
+    pub model: String,
+    /// How the model generates. Only [`Mode::Streamed`] for now.
+    pub mode: Mode,
+    /// The cameras this robot publishes, by track name. Each must be a video
+    /// input the model declares. Empty, the default, publishes every video
+    /// input the model declares.
+    pub cameras: Vec<String>,
+    /// Talk to a local runtime's HTTP API instead of the coordinator.
+    pub local: bool,
+}
+
+impl RobotConfig {
+    /// A streamed robot of `model`, publishing every camera the model declares.
+    pub fn new(api_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            api_url: api_url.into(),
+            model: model.into(),
+            mode: Mode::Streamed,
+            cameras: Vec::new(),
+            local: false,
+        }
+    }
+
+    /// Publishes only these cameras, by track name.
+    pub fn with_cameras<I, S>(mut self, cameras: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cameras = cameras.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets how the model generates.
+    pub fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Talks to a local runtime (`true`) or to the coordinator (`false`).
+    pub fn with_local(mut self, local: bool) -> Self {
+        self.local = local;
+        self
+    }
+
+    /// The options of the core client behind the robot.
+    ///
+    /// A robot sends its cameras and never watches the model's outputs, so it
+    /// resumes none of them: `auto_resume_tracks` is off, and the runtime,
+    /// which starts every output paused, sends the robot no media.
+    pub(crate) fn reactor_options(&self) -> ReactorOptions {
+        let mut options = ReactorOptions::new(&self.api_url, &self.model);
+        options.auto_resume_tracks = false;
+        options.generation = self.mode.generation();
+        options.local = self.local;
+        options
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_robot_resumes_no_output_and_streams() {
+        let options = RobotConfig::new("http://localhost:8080", "robot-echo")
+            .with_local(true)
+            .reactor_options();
+        assert!(!options.auto_resume_tracks);
+        assert_eq!(options.generation, GenerationMode::Streamed);
+        assert!(options.local);
+        assert_eq!(options.api_url, "http://localhost:8080");
+        assert_eq!(options.model_name, "robot-echo");
+    }
+
+    #[test]
+    fn publishes_every_camera_unless_told_which() {
+        let config = RobotConfig::new("http://localhost", "m");
+        assert!(config.cameras.is_empty());
+        assert_eq!(config.mode, Mode::Streamed);
+        assert!(!config.local);
+        let config = config.with_cameras(["scene", "wrist"]);
+        assert_eq!(config.cameras, ["scene", "wrist"]);
+    }
+}
