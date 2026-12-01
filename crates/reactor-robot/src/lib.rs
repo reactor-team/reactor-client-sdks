@@ -6,6 +6,8 @@
 //! captured; the model pairs frames and state by that stamp, and every action
 //! it returns names the stamp of the observation it came from.
 
+pub mod capture;
 pub mod clock;
 
+pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
