@@ -1,4 +1,5 @@
-//! The robot's side of a session: connect, publish the cameras, capture.
+//! The robot's side of a session: connect, publish the cameras, capture,
+//! send.
 //!
 //! A robot only sends. It publishes the model's camera inputs and resumes
 //! none of the model's outputs, so the runtime, which starts every output
@@ -9,10 +10,13 @@ use std::sync::{Arc, Mutex};
 use reactor_core::error::CoreError;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps};
+use reactor_core::state::ReactorStatus;
+use reactor_core::SharedPeer;
 
 use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::config::RobotConfig;
+use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError};
 
 /// Why a [`Robot`] did not connect.
 ///
@@ -41,20 +45,24 @@ pub enum RobotError {
 /// after [`Robot::disconnect`].
 pub struct Robot {
     reactor: Arc<Reactor>,
+    peer: SharedPeer,
     config: RobotConfig,
     clock: Clock,
-    cameras: Mutex<Vec<String>>,
+    /// One send queue per published camera, while connected.
+    queues: Mutex<Option<FrameQueues>>,
 }
 
 impl Robot {
     /// A robot that is not connected yet.
     pub fn new(deps: ReactorDeps, config: RobotConfig) -> Self {
+        let peer = deps.peer.clone();
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
         Self {
             reactor,
+            peer,
             config,
             clock: Clock::new(),
-            cameras: Mutex::new(Vec::new()),
+            queues: Mutex::new(None),
         }
     }
 
@@ -83,7 +91,69 @@ impl Robot {
     /// them. Empty until [`Robot::connect`] succeeds, and after
     /// [`Robot::disconnect`].
     pub fn cameras(&self) -> Vec<String> {
-        self.cameras.lock().unwrap().clone()
+        self.queues
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(FrameQueues::cameras)
+            .unwrap_or_default()
+    }
+
+    /// Sends `capture` to the model, without waiting.
+    ///
+    /// Each frame is queued for its camera's encoder, stamped with its
+    /// `capture_time_us` as the frame's own capture time, never in its
+    /// metadata. The state, if the capture has one, goes on the data channel
+    /// as `observe {capture_time_us, state}` with the capture's stamp. The
+    /// model pairs the two by that stamp.
+    ///
+    /// Never blocks on an encoder: each camera holds at most
+    /// [`FRAME_QUEUE_DEPTH`](crate::send::FRAME_QUEUE_DEPTH) frames, and a
+    /// frame sent to a full queue drops the oldest one waiting, counted in
+    /// [`Robot::send_stats`]. Nothing tells yet which actions answered the
+    /// capture.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::NotConnected`] before [`Robot::connect`] succeeds or once
+    /// the session is no longer ready, and [`SendError::UnknownCamera`] for a
+    /// frame of a camera the robot did not publish; either way nothing of the
+    /// capture was sent. [`SendError::Core`] when the data channel refused the
+    /// state; the frames were queued all the same.
+    pub fn send(&self, capture: Capture) -> Result<(), SendError> {
+        let guard = self.queues.lock().unwrap();
+        let queues = match guard.as_ref() {
+            Some(queues) if self.reactor.status() == ReactorStatus::Ready => queues,
+            _ => return Err(SendError::NotConnected),
+        };
+        if let Some(frame) = capture.frames().iter().find(|f| !queues.has(&f.track)) {
+            return Err(SendError::UnknownCamera {
+                camera: frame.track.clone(),
+                published: queues.cameras(),
+            });
+        }
+        let capture_time_us = capture.capture_time_us();
+        let (frames, state) = capture.into_parts();
+        for frame in frames {
+            queues.enqueue(frame);
+        }
+        drop(guard);
+        if let Some(state) = state {
+            send_observe(&self.peer, capture_time_us, &state)?;
+        }
+        Ok(())
+    }
+
+    /// What each camera's send queue has done since the robot connected: the
+    /// frames handed to the encoder and those dropped from a full queue. In
+    /// the order of [`Robot::cameras`]; empty while disconnected.
+    pub fn send_stats(&self) -> Vec<CameraSendStats> {
+        self.queues
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(FrameQueues::stats)
+            .unwrap_or_default()
     }
 
     /// The session this robot is connected to, if any.
@@ -116,7 +186,8 @@ impl Robot {
             .await?;
         match self.publish_cameras().await {
             Ok(cameras) => {
-                *self.cameras.lock().unwrap() = cameras;
+                let sink = Arc::clone(&self.reactor) as Arc<dyn FrameSink>;
+                *self.queues.lock().unwrap() = Some(FrameQueues::start(&cameras, sink));
                 Ok(())
             }
             Err(error) => {
@@ -128,7 +199,7 @@ impl Robot {
 
     /// Ends the session this robot created, or leaves the one it joined.
     pub async fn disconnect(&self) {
-        self.cameras.lock().unwrap().clear();
+        self.queues.lock().unwrap().take();
         let _ = self.reactor.disconnect(false).await;
     }
 

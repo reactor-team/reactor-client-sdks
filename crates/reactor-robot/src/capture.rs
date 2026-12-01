@@ -251,6 +251,11 @@ impl Capture {
         self.state.as_ref()
     }
 
+    /// The frames and the state, taken out of the capture.
+    pub fn into_parts(self) -> (Vec<CapturedFrame>, Option<Value>) {
+        (self.frames, self.state)
+    }
+
     fn push_frame(
         &mut self,
         track: &str,
