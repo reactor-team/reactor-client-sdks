@@ -1,0 +1,10 @@
+[package]
+name        = "reactor-robot"
+description = "Robot SDK on top of the Reactor client core: stamped captures from a robot, actions back from a policy model"
+version.workspace    = true
+edition.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[dependencies]
+reactor-core = { workspace = true }
