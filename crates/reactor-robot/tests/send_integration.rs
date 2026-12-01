@@ -1,0 +1,483 @@
+//! A [`Robot`] sending captures to a local model that logs what it receives.
+//!
+//! The runtime is played in-process: [`LocalRuntime`] answers the local HTTP
+//! API and the WebRTC signaling, and [`LoggingTransport`] stands in for the
+//! peer connection. It answers the control channel as the runtime does, and
+//! logs each frame the camera encoders take, with its capture time and its
+//! metadata, and each message on the data channel, as the runtime decodes it.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc;
+use futures::StreamExt;
+use prost::Message as _;
+use reactor_core::error::CoreError;
+use reactor_core::http::{HttpClient, HttpRequest, HttpResponse, Method, StaticAuth};
+use reactor_core::peer::{PeerConnectionState, PeerEvent, PeerTransport, PreparedOffer};
+use reactor_core::protocol::session::TrackCapability;
+use reactor_core::protocol::webrtc::IceServer;
+use reactor_core::protocol::wire::struct_convert::struct_to_value;
+use reactor_core::protocol::wire::v1::common::MessageKind;
+use reactor_core::protocol::wire::v1::control::{
+    control_client_message, control_server_message, ControlClientMessage, ControlServerMessage,
+};
+use reactor_core::protocol::wire::v1::data::{data_client_message, DataClientMessage};
+use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
+use reactor_core::runtime::Platform;
+use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
+use reactor_robot::{Image, Robot, RobotConfig, SendError, FRAME_QUEUE_DEPTH};
+use serde_json::{json, Value};
+
+const API_URL: &str = "http://localhost:8080";
+const MODEL: &str = "robot-echo";
+const W: u32 = 4;
+const H: u32 = 2;
+
+/// A local runtime's HTTP API and signaling, serving one session of a model
+/// with two cameras in and a picture out.
+struct LocalRuntime;
+
+#[reactor_core::async_trait]
+impl HttpClient for LocalRuntime {
+    async fn request(&self, req: HttpRequest) -> Result<HttpResponse, CoreError> {
+        let ok = |body: Value| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_string().into_bytes(),
+            })
+        };
+        let path = req.url.strip_prefix(API_URL).unwrap_or(&req.url);
+        let transport = "/sessions/sess_1/transport/webrtc";
+        match (req.method, path) {
+            (Method::Post, "/start_session") => ok(json!({
+                "session_id": "sess_1",
+                "state": "ACTIVE",
+                "selected_transport": {"protocol": "webrtc", "version": "1.0"},
+                "capabilities": {"protocol_version": "1.0", "tracks": [
+                    {"name": "main_video", "kind": "video", "direction": "recvonly"},
+                    {"name": "scene", "kind": "video", "direction": "sendonly"},
+                    {"name": "wrist", "kind": "video", "direction": "sendonly"},
+                ]},
+            })),
+            (Method::Post, "/stop_session") => ok(json!({})),
+            (Method::Get, p) if p == format!("{transport}/ice_servers") => {
+                ok(json!({"ice_servers": []}))
+            }
+            (Method::Post, p) if p == format!("{transport}/connections") => {
+                ok(json!({"connection_id": 1}))
+            }
+            (Method::Post, p) if p == format!("{transport}/connections/1/sdp_params") => {
+                ok(json!({}))
+            }
+            (Method::Get, p) if p == format!("{transport}/connections/1/sdp_params") => {
+                ok(json!({"sdp_answer": "answer"}))
+            }
+            (Method::Post, p) if p == format!("{transport}/connections/1/ice_candidates") => {
+                ok(json!({}))
+            }
+            _ => Err(CoreError::Http(format!(
+                "local runtime: no route for {:?} {}",
+                req.method, req.url
+            ))),
+        }
+    }
+}
+
+/// A frame as a camera encoder took it.
+#[derive(Debug, Clone, PartialEq)]
+struct ReceivedFrame {
+    track: String,
+    /// The frame's own capture time, if it had one.
+    capture_time_us: Option<i64>,
+    metadata: Vec<u8>,
+    bgra: Vec<u8>,
+}
+
+/// A command on the data channel, as the runtime decodes it.
+#[derive(Debug, Clone, PartialEq)]
+struct ReceivedCommand {
+    kind: i32,
+    request_id: String,
+    command: String,
+    data: Value,
+}
+
+/// The peer connection to the runtime, logging what reaches the runtime.
+struct LoggingTransport {
+    events: mpsc::UnboundedSender<PeerEvent>,
+    frames: Mutex<Vec<ReceivedFrame>>,
+    commands: Mutex<Vec<ReceivedCommand>>,
+    /// While set, every camera encoder stalls on the frame it takes.
+    stalled: Mutex<bool>,
+    unstalled: Condvar,
+}
+
+impl LoggingTransport {
+    fn new(events: mpsc::UnboundedSender<PeerEvent>) -> Self {
+        Self {
+            events,
+            frames: Mutex::default(),
+            commands: Mutex::default(),
+            stalled: Mutex::new(false),
+            unstalled: Condvar::new(),
+        }
+    }
+
+    fn stall(&self, stalled: bool) {
+        *self.stalled.lock().unwrap() = stalled;
+        self.unstalled.notify_all();
+    }
+
+    fn encode(&self, frame: ReceivedFrame) {
+        let mut stalled = self.stalled.lock().unwrap();
+        while *stalled {
+            stalled = self.unstalled.wait(stalled).unwrap();
+        }
+        drop(stalled);
+        self.frames.lock().unwrap().push(frame);
+    }
+
+    fn frames(&self) -> Vec<ReceivedFrame> {
+        self.frames.lock().unwrap().clone()
+    }
+
+    fn commands(&self) -> Vec<ReceivedCommand> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+#[reactor_core::async_trait]
+impl PeerTransport for LoggingTransport {
+    async fn prepare(
+        &self,
+        _: &[IceServer],
+        _: &[TrackCapability],
+    ) -> Result<PreparedOffer, CoreError> {
+        Ok(PreparedOffer {
+            sdp_offer: "offer".into(),
+            track_mapping: vec![],
+        })
+    }
+
+    async fn set_remote_description(&self, _: &str) -> Result<(), CoreError> {
+        for event in [
+            PeerEvent::ConnectionStateChanged(PeerConnectionState::Connected),
+            PeerEvent::DataChannelOpen,
+            PeerEvent::ControlChannelOpen,
+        ] {
+            let _ = self.events.unbounded_send(event);
+        }
+        Ok(())
+    }
+
+    fn send_data(&self, payload: &[u8], binary: bool) -> Result<(), CoreError> {
+        assert!(binary, "data-channel messages are protobuf");
+        let message = DataClientMessage::decode(payload).expect("a data message");
+        if let Some(data_client_message::Payload::Command(command)) = message.payload {
+            self.commands.lock().unwrap().push(ReceivedCommand {
+                kind: message.kind,
+                request_id: message.request_id,
+                command: command.r#type,
+                data: command.data.map(struct_to_value).unwrap_or(Value::Null),
+            });
+        }
+        Ok(())
+    }
+
+    fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
+        let message = ControlClientMessage::decode(payload).expect("a control message");
+        if let Some(control_client_message::Payload::PublishTrack(publish)) = message.payload {
+            let reply = ControlServerMessage {
+                request_id: message.request_id,
+                kind: MessageKind::Response as i32,
+                payload: Some(control_server_message::Payload::PublishTrack(
+                    PublishTrackResponse { name: publish.name },
+                )),
+            };
+            let _ = self
+                .events
+                .unbounded_send(PeerEvent::ControlChannelMessage(reply.encode_to_vec()));
+        }
+        Ok(())
+    }
+
+    async fn set_track_direction(&self, _: &str, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn push_video_frame(&self, track: &str, data: &[u8], _: u32, _: u32) {
+        self.encode(ReceivedFrame {
+            track: track.into(),
+            capture_time_us: None,
+            metadata: vec![],
+            bgra: data.to_vec(),
+        });
+    }
+
+    fn push_video_frame_with_metadata(
+        &self,
+        track: &str,
+        data: &[u8],
+        _: u32,
+        _: u32,
+        user_data: &[u8],
+    ) {
+        self.encode(ReceivedFrame {
+            track: track.into(),
+            capture_time_us: None,
+            metadata: user_data.to_vec(),
+            bgra: data.to_vec(),
+        });
+    }
+
+    fn push_video_frame_with_metadata_at(
+        &self,
+        track: &str,
+        data: &[u8],
+        _: u32,
+        _: u32,
+        user_data: &[u8],
+        capture_time_us: i64,
+    ) {
+        self.encode(ReceivedFrame {
+            track: track.into(),
+            capture_time_us: Some(capture_time_us),
+            metadata: user_data.to_vec(),
+            bgra: data.to_vec(),
+        });
+    }
+}
+
+struct TokioPlatform;
+
+impl Platform for TokioPlatform {
+    fn sleep(&self, duration: Duration) -> BoxFut<'static, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+
+    fn now_ms(&self) -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            * 1000.0
+    }
+}
+
+/// A robot on the logging transport, with the transport's events fed to it.
+fn robot() -> (Robot, Arc<LoggingTransport>) {
+    let (tx, mut rx) = mpsc::unbounded();
+    let transport = Arc::new(LoggingTransport::new(tx));
+    let deps = reactor_core::reactor::ReactorDeps {
+        http: Arc::new(LocalRuntime) as SharedHttp,
+        auth: Arc::new(StaticAuth(None)) as SharedAuth,
+        platform: Arc::new(TokioPlatform) as SharedPlatform,
+        peer: transport.clone() as SharedPeer,
+    };
+    let robot = Robot::new(deps, RobotConfig::new(API_URL, MODEL).with_local(true));
+    let client = robot.reactor().clone();
+    tokio::spawn(async move {
+        while let Some(event) = rx.next().await {
+            client.handle_peer_event(event).await;
+        }
+    });
+    (robot, transport)
+}
+
+async fn connected() -> (Robot, Arc<LoggingTransport>) {
+    let (robot, transport) = robot();
+    tokio::time::timeout(Duration::from_secs(5), robot.connect())
+        .await
+        .expect("connect() must not hang")
+        .unwrap();
+    (robot, transport)
+}
+
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+fn pixels(shade: u8) -> Vec<u8> {
+    vec![shade; (W * H * 3) as usize]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_frames_and_the_state_of_one_capture_arrive_with_the_same_stamp() {
+    let (robot, transport) = connected().await;
+
+    let mut stamps = Vec::new();
+    for shot in 0..3u8 {
+        let mut cap = robot.capture();
+        let mut buffer = pixels(shot);
+        cap.frame("scene", Image::rgb8(W, H, &buffer)).unwrap();
+        // The buffer is the caller's again as soon as frame() returns.
+        buffer.fill(0xee);
+        cap.frame("wrist", Image::rgb8(W, H, &buffer)).unwrap();
+        cap.state(json!({"joints": [shot, 0.5]})).unwrap();
+        stamps.push(cap.capture_time_us());
+        robot.send(cap).unwrap();
+        // One capture at a time, so no queue overflows.
+        wait_for("the capture's frames", || {
+            transport.frames().len() == 2 * (shot as usize + 1)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let frames = transport.frames();
+    let commands = transport.commands();
+    assert_eq!(commands.len(), 3);
+    for (shot, stamp) in stamps.iter().enumerate() {
+        // Each camera has its own encoder thread, so they may take their
+        // frames in either order.
+        let mut of_capture: Vec<_> = frames
+            .iter()
+            .filter(|f| f.capture_time_us == Some(*stamp))
+            .collect();
+        of_capture.sort_by(|a, b| a.track.cmp(&b.track));
+        let tracks: Vec<_> = of_capture.iter().map(|f| f.track.as_str()).collect();
+        assert_eq!(tracks, ["scene", "wrist"], "frames of capture {shot}");
+        for frame in &of_capture {
+            // The stamp is the frame's capture time, never its metadata.
+            assert!(frame.metadata.is_empty(), "{frame:?}");
+        }
+        // RGB in, opaque BGRA to the encoder.
+        let shade = shot as u8;
+        assert_eq!(
+            of_capture[0].bgra,
+            [shade, shade, shade, 0xff].repeat((W * H) as usize)
+        );
+        assert_eq!(
+            of_capture[1].bgra,
+            [0xee, 0xee, 0xee, 0xff].repeat((W * H) as usize)
+        );
+
+        // The state, as observe with the same stamp, fired without a reply.
+        let observe = &commands[shot];
+        assert_eq!(observe.command, "observe");
+        assert_eq!(observe.kind, MessageKind::Notification as i32);
+        assert!(observe.request_id.is_empty());
+        assert_eq!(
+            observe.data,
+            json!({"capture_time_us": *stamp as f64, "state": {"joints": [shot as f64, 0.5]}})
+        );
+    }
+    assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stamps:?}");
+    for stats in robot.send_stats() {
+        assert_eq!((stats.sent, stats.dropped), (3, 0), "{stats:?}");
+    }
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hardware_stamp_reaches_the_encoder_as_the_frames_capture_time() {
+    let (robot, transport) = connected().await;
+    let mut cap = robot.capture();
+    let hardware = cap.capture_time_us() / 2;
+    cap.frame_at("wrist", Image::rgb8(W, H, &pixels(1)), hardware)
+        .unwrap();
+    robot.send(cap).unwrap();
+    wait_for("the frame", || transport.frames().len() == 1).await;
+    assert_eq!(transport.frames()[0].capture_time_us, Some(hardware));
+    // No state, no observe.
+    assert!(transport.commands().is_empty());
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_encoder_never_blocks_send_and_drops_the_oldest_frames() {
+    let (robot, transport) = connected().await;
+    transport.stall(true);
+
+    let started = Instant::now();
+    let sends = 50;
+    let mut last = 0;
+    for shot in 0..sends {
+        let mut cap = robot.capture();
+        cap.frame("scene", Image::rgb8(W, H, &pixels(shot as u8)))
+            .unwrap();
+        cap.state(json!({"shot": shot})).unwrap();
+        last = cap.capture_time_us();
+        robot.send(cap).unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "send() waited on a stalled encoder: {:?}",
+        started.elapsed()
+    );
+    // The state does not wait on the encoder either.
+    assert_eq!(transport.commands().len(), sends);
+
+    // At most one frame in the encoder and FRAME_QUEUE_DEPTH queued; every
+    // other one was dropped and counted.
+    let scene = robot
+        .send_stats()
+        .into_iter()
+        .find(|s| s.camera == "scene")
+        .unwrap();
+    assert!(
+        scene.dropped >= (sends - 1 - FRAME_QUEUE_DEPTH) as u64,
+        "{scene:?}"
+    );
+    assert_eq!(scene.sent, 0);
+
+    transport.stall(false);
+    wait_for("the queue to drain", || {
+        let scene = robot
+            .send_stats()
+            .into_iter()
+            .find(|s| s.camera == "scene")
+            .unwrap();
+        scene.sent + scene.dropped == sends as u64
+    })
+    .await;
+    // The newest capture is never the one dropped.
+    assert_eq!(
+        transport.frames().last().unwrap().capture_time_us,
+        Some(last)
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_is_refused_whole_before_connect_or_with_an_unpublished_camera() {
+    let (robot, transport) = robot();
+    let mut cap = robot.capture();
+    cap.state(json!({"joints": []})).unwrap();
+    assert!(matches!(robot.send(cap), Err(SendError::NotConnected)));
+
+    tokio::time::timeout(Duration::from_secs(5), robot.connect())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut cap = robot.capture();
+    cap.frame("scene", Image::rgb8(W, H, &pixels(1))).unwrap();
+    cap.frame("elbow", Image::rgb8(W, H, &pixels(1))).unwrap();
+    cap.state(json!({"joints": []})).unwrap();
+    match robot.send(cap) {
+        Err(SendError::UnknownCamera { camera, published }) => {
+            assert_eq!(camera, "elbow");
+            assert_eq!(published, ["scene", "wrist"]);
+        }
+        other => panic!("expected UnknownCamera, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(transport.frames().is_empty());
+    assert!(transport.commands().is_empty());
+
+    robot.disconnect().await;
+    let mut cap = robot.capture();
+    cap.state(json!({"joints": []})).unwrap();
+    assert!(matches!(robot.send(cap), Err(SendError::NotConnected)));
+    assert!(robot.send_stats().is_empty());
+}
