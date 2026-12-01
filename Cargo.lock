@@ -1436,6 +1436,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "reactor-robot"
+version = "0.1.0"
+dependencies = [
+ "reactor-core",
+]
+
+[[package]]
 name = "reactor-wasm"
 version = "0.1.0"
 dependencies = [
