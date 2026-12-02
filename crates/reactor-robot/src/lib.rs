@@ -46,6 +46,10 @@
 //! [`Robot::start`] or [`Robot::run`]: a tick at a fixed rate that never
 //! drifts, one capture under one stamp per tick, and the cameras and the
 //! state read in parallel, each within half a period ([`run`](crate::run)).
+//! What it reads is registered with [`Robot::camera`] and [`Robot::state`],
+//! and the model's fields to set with [`Robot::set`]: both are checked
+//! against the model as the robot connects, and the fields sent at every
+//! connect ([`registry`](crate::registry)).
 //!
 //! A robot runs its attempts at a task as episodes, started with
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
@@ -79,6 +83,7 @@ pub mod join;
 pub mod join_role;
 pub mod operator;
 pub mod pending;
+pub mod registry;
 pub mod replay;
 pub mod results;
 pub mod robot;
@@ -108,6 +113,7 @@ pub use operator::{
     OperatorError, ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
 };
 pub use pending::{PendingActions, PendingCaptures, PendingError};
+pub use registry::{CameraMismatch, Registry, SetError};
 pub use results::{
     EpisodeRecord, EpisodeRecording, EpisodeStep, ResultsError, StepFileInfo, StepRecord,
     StepResults, STEP_RESULTS_RETENTION,

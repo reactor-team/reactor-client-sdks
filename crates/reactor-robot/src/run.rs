@@ -22,6 +22,9 @@
 //!   [`ReaderStats::busy`]. So a slow reader costs its own frames, never the
 //!   tick, nor another reader's, and never more than one thread.
 //!
+//! A robot registers its readers with [`Robot::camera`] and [`Robot::state`]
+//! ([`registry`](crate::registry)).
+//!
 //! The run stops with [`RunHandle::stop`] or [`Robot::stop`], within the
 //! tick in flight, and with [`Robot::disconnect`]. A host that runs the loop
 //! in the foreground maps its interrupt, Ctrl-C, to one of those.
@@ -31,6 +34,8 @@
 //! [`Robot::start`]: crate::Robot::start
 //! [`Robot::stop`]: crate::Robot::stop
 //! [`Robot::disconnect`]: crate::Robot::disconnect
+//! [`Robot::camera`]: crate::Robot::camera
+//! [`Robot::state`]: crate::Robot::state
 
 use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -86,7 +91,8 @@ enum Reading {
     State(Value),
 }
 
-type ReadFn = Box<dyn FnMut() -> Option<Reading> + Send>;
+/// A read: what it read, `None` for nothing this tick, or why it failed.
+type ReadFn = Box<dyn FnMut() -> Result<Option<Reading>, String> + Send>;
 
 /// One reader, shared by the runs that use it: a run's thread holds it while
 /// it reads.
@@ -107,9 +113,10 @@ pub enum ReaderId {
 /// A camera reader returns the camera's newest frame, or `None` when it has
 /// none this tick; a state reader returns the state as a JSON object, or
 /// `None`. Each runs on a thread of its own, never two reads of one reader at
-/// once, so it may keep what it needs between reads. A reader that panics
-/// loses that read, counted in [`ReaderStats::failed`], and is asked again at
-/// the next tick.
+/// once, so it may keep what it needs between reads. A reader that panics,
+/// or a fallible one ([`Readers::try_camera`], [`Readers::try_state`]) that
+/// fails, loses that read, counted in [`ReaderStats::failed`], and is asked
+/// again at the next tick.
 #[derive(Default)]
 pub struct Readers {
     cameras: Vec<(String, SharedReader)>,
@@ -128,7 +135,18 @@ impl Readers {
         name: &str,
         mut reader: impl FnMut() -> Option<CameraFrame> + Send + 'static,
     ) -> &mut Self {
-        let read: ReadFn = Box::new(move || reader().map(Reading::Frame));
+        self.try_camera(name, move || Ok(reader()))
+    }
+
+    /// Reads camera `name` with `reader`, which may fail, replacing the reader
+    /// it had. A read that fails is logged with its reason and counted in
+    /// [`ReaderStats::failed`].
+    pub fn try_camera(
+        &mut self,
+        name: &str,
+        mut reader: impl FnMut() -> Result<Option<CameraFrame>, String> + Send + 'static,
+    ) -> &mut Self {
+        let read: ReadFn = Box::new(move || reader().map(|f| f.map(Reading::Frame)));
         let read = Arc::new(Mutex::new(read));
         match self.cameras.iter_mut().find(|(camera, _)| camera == name) {
             Some((_, slot)) => *slot = read,
@@ -142,9 +160,24 @@ impl Readers {
         &mut self,
         mut reader: impl FnMut() -> Option<Value> + Send + 'static,
     ) -> &mut Self {
-        let read: ReadFn = Box::new(move || reader().map(Reading::State));
+        self.try_state(move || Ok(reader()))
+    }
+
+    /// Reads the robot's state with `reader`, which may fail, replacing the
+    /// reader it had. A read that fails is logged with its reason and counted
+    /// in [`ReaderStats::failed`].
+    pub fn try_state(
+        &mut self,
+        mut reader: impl FnMut() -> Result<Option<Value>, String> + Send + 'static,
+    ) -> &mut Self {
+        let read: ReadFn = Box::new(move || reader().map(|s| s.map(Reading::State)));
         self.state = Some(Arc::new(Mutex::new(read)));
         self
+    }
+
+    /// Whether the state has a reader.
+    pub fn has_state(&self) -> bool {
+        self.state.is_some()
     }
 
     /// The cameras with a reader, in the order they were first given one.
@@ -217,7 +250,7 @@ pub struct ReaderStats {
     pub late: u64,
     /// Ticks the reader was not asked at, as it was still reading.
     pub busy: u64,
-    /// Reads that panicked.
+    /// Reads that panicked or failed.
     pub failed: u64,
 }
 
@@ -418,7 +451,7 @@ struct Worker {
 }
 
 /// A read that came back: the reader's index, its tick, and what it read.
-type Answer = (usize, u64, Result<Option<Reading>, ()>);
+type Answer = (usize, u64, Result<Option<Reading>, String>);
 
 impl Worker {
     fn spawn(index: usize, id: ReaderId, reader: SharedReader, answers: Sender<Answer>) -> Self {
@@ -436,7 +469,8 @@ impl Worker {
                 for tick in asked {
                     let reading = {
                         let mut read = lock(&reader);
-                        catch_unwind(AssertUnwindSafe(&mut *read)).map_err(|_| ())
+                        catch_unwind(AssertUnwindSafe(&mut *read))
+                            .unwrap_or_else(|_| Err("it panicked".into()))
                     };
                     done.store(false, Ordering::Release);
                     if answers.send((index, tick, reading)).is_err() {
@@ -556,12 +590,12 @@ impl Ticker {
         &self,
         capture: &mut Capture,
         index: usize,
-        reading: Result<Option<Reading>, ()>,
+        reading: Result<Option<Reading>, String>,
     ) -> bool {
         let id = &self.workers[index].id;
         let added = match reading {
-            Err(()) => {
-                log::warn!("robot reader {id:?} panicked; it is asked again at the next tick");
+            Err(why) => {
+                log::warn!("robot reader {id:?} failed: {why}; it is asked again at the next tick");
                 self.stats.lock().unwrap().readers[index].failed += 1;
                 return false;
             }

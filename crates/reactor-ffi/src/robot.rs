@@ -20,6 +20,14 @@
 //! `user_data` stay callable until [`reactor_robot_destroy`] returns 0, and
 //! are never called after: the same boundary [`reactor_destroy`](crate::reactor_destroy)
 //! keeps, through the same [`CallbackGate`].
+//!
+//! A host that has the SDK run its loop gives a reader for each camera with
+//! [`reactor_robot_camera`] and one for the state with
+//! [`reactor_robot_state`], then starts the loop with [`reactor_robot_start`]
+//! and stops it with [`reactor_robot_stop`]. The readers are callbacks too,
+//! kept to the same boundary. The model's fields are set with
+//! [`reactor_robot_set`], and named in the connect's configuration to be set
+//! as it connects.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -34,8 +42,9 @@ use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
-    Actions, CancelToken, Capture, CaptureError, Clock, EpisodeError, EpisodeStart, EpisodeStep,
-    FutureError, Image, Mode, ResultsError, Robot, RobotConfig, RobotError, SendError,
+    Actions, CameraFrame, CancelToken, Capture, CaptureError, Clock, EpisodeError, EpisodeStart,
+    EpisodeStep, FutureError, Image, Mode, ReaderId, ResultsError, Robot, RobotConfig, RobotError,
+    RunError, RunStats, SendError, SetError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -166,6 +175,10 @@ struct ConnectConfig {
     cameras: Vec<String>,
     #[serde(default)]
     mode: ConnectMode,
+    #[serde(default)]
+    readers: Vec<String>,
+    #[serde(default)]
+    set: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -182,7 +195,24 @@ impl ConnectConfig {
         if !value.is_object() {
             return Err("robot config must be a JSON object".into());
         }
-        serde_json::from_value(value).map_err(|e| format!("robot config is not valid: {e}"))
+        let config: ConnectConfig =
+            serde_json::from_value(value).map_err(|e| format!("robot config is not valid: {e}"))?;
+        if config.set.keys().any(String::is_empty) {
+            return Err("robot config is not valid: a field to set needs a name".into());
+        }
+        if let Some(camera) = config.readers.iter().find(|c| c.is_empty()) {
+            return Err(format!(
+                "robot config is not valid: reader camera {camera:?} has no name"
+            ));
+        }
+        Ok(config)
+    }
+
+    fn registration(&self) -> Registration {
+        Registration {
+            readers: self.readers.clone(),
+            fields: self.set.clone().into_iter().collect(),
+        }
     }
 
     fn robot_config(&self) -> RobotConfig {
@@ -193,6 +223,33 @@ impl ConnectConfig {
             .with_local(self.local)
             .with_mode(mode)
             .with_cameras(self.cameras.iter().cloned())
+    }
+}
+
+/// What a robot registers before it connects, from the connect's
+/// configuration: the cameras the host gives a reader with
+/// [`reactor_robot_camera`] once connected, checked against the model as it
+/// connects, and the fields it sets as it connects.
+#[derive(Debug, Clone, Default)]
+#[doc(hidden)]
+pub struct Registration {
+    /// Cameras with a reader. Each reads nothing until the host gives its
+    /// reader.
+    pub readers: Vec<String>,
+    /// The fields to set, in order.
+    pub fields: Vec<(String, serde_json::Value)>,
+}
+
+impl Registration {
+    fn apply(&self, robot: &Arc<Robot>) {
+        for camera in &self.readers {
+            robot.camera(camera, || None);
+        }
+        if !self.fields.is_empty() {
+            // Recorded at once; not connected yet, the future has nothing to
+            // send, and the connect sends the fields.
+            drop(robot.set(self.fields.clone()));
+        }
     }
 }
 
@@ -228,8 +285,10 @@ pub(crate) unsafe fn required_str<'a>(s: *const c_char, what: &str) -> Result<&'
 
 fn robot_failure(error: RobotError) -> Failure {
     let status = match error {
-        RobotError::UnknownCamera { .. } => REACTOR_ROBOT_UNKNOWN_CAMERA,
-        RobotError::Core(_) | RobotError::Join(_) => REACTOR_ROBOT_CORE_ERROR,
+        RobotError::UnknownCamera { .. } | RobotError::CameraNotPublished { .. } => {
+            REACTOR_ROBOT_UNKNOWN_CAMERA
+        }
+        RobotError::Core(_) | RobotError::Join(_) | RobotError::Set(_) => REACTOR_ROBOT_CORE_ERROR,
         RobotError::Future(FutureError::Cancelled) => REACTOR_ROBOT_CANCELLED,
         RobotError::Future(FutureError::TimedOut(_)) => REACTOR_ROBOT_PENDING,
         RobotError::Future(FutureError::Taken) => REACTOR_ROBOT_INVALID_ARGUMENT,
@@ -262,6 +321,30 @@ fn capture_failure(error: CaptureError) -> Failure {
     invalid(error.to_string())
 }
 
+fn set_failure(error: SetError) -> Failure {
+    use reactor_robot::CommandError;
+    let status = match error {
+        SetError::EmptyName => REACTOR_ROBOT_INVALID_ARGUMENT,
+        SetError::Command {
+            source: CommandError::NotConnected,
+            ..
+        } => REACTOR_ROBOT_NOT_CONNECTED,
+        SetError::Future(FutureError::Cancelled) => REACTOR_ROBOT_CANCELLED,
+        SetError::Future(FutureError::TimedOut(_)) => REACTOR_ROBOT_PENDING,
+        _ => REACTOR_ROBOT_CORE_ERROR,
+    };
+    (status, error.to_string())
+}
+
+fn run_failure(error: RunError) -> Failure {
+    let status = match error {
+        RunError::NotConnected => REACTOR_ROBOT_NOT_CONNECTED,
+        RunError::UnknownCamera { .. } => REACTOR_ROBOT_UNKNOWN_CAMERA,
+        _ => REACTOR_ROBOT_INVALID_ARGUMENT,
+    };
+    (status, error.to_string())
+}
+
 /// Connect a robot on `deps`, with `peer_events` the events of `deps.peer`.
 ///
 /// The core of [`reactor_robot_connect`], with the transport left to the
@@ -288,7 +371,7 @@ pub fn connect_with_media(
     peer_events: UnboundedReceiver<PeerEvent>,
     media: Arc<MediaReceived>,
 ) -> Result<Box<ReactorRobot>, (c_int, String)> {
-    let handle = prepare(config, deps, peer_events, media);
+    let handle = prepare(config, &Registration::default(), deps, peer_events, media);
     let result = runtime().block_on(handle.robot.connect());
     finish_connect(handle, result)
 }
@@ -297,11 +380,13 @@ pub fn connect_with_media(
 /// transport's events.
 fn prepare(
     config: RobotConfig,
+    registration: &Registration,
     deps: ReactorDeps,
     mut peer_events: UnboundedReceiver<PeerEvent>,
     media: Arc<MediaReceived>,
 ) -> Box<ReactorRobot> {
     let robot = Arc::new(Robot::new(deps, config));
+    registration.apply(&robot);
     let tasks: TaskSet = Arc::new(Mutex::new(Vec::new()));
     let reactor = robot.reactor().clone();
     spawn_tracked(&tasks, async move {
@@ -357,8 +442,14 @@ pub(crate) fn stop_tasks(tasks: &TaskSet) {
 /// `config_json` is a JSON object: `api_url` and `model` (strings, required),
 /// `jwt` (string or null; null for a local runtime), `local` (bool, default
 /// false: talk to a local runtime's HTTP API), `cameras` (the camera tracks to
-/// publish; empty, the default, publishes every video input of the model), and
-/// `mode` (`"streamed"`, the default and only mode). An unknown key is refused.
+/// publish; empty, the default, publishes every video input of the model),
+/// `mode` (`"streamed"`, the default and only mode), `readers` (the cameras
+/// the host gives a reader with [`reactor_robot_camera`] once connected;
+/// each must be a camera the robot publishes, or the connect fails with
+/// `REACTOR_ROBOT_UNKNOWN_CAMERA`), and `set` (an object of the model's
+/// fields to set as the robot connects, each as its `set_<field>` command,
+/// and again at every connect; one the model refuses fails the connect with
+/// `REACTOR_ROBOT_CORE_ERROR`). An unknown key is refused.
 ///
 /// The connect runs on this library's threads: it starts a session, waits
 /// until it is ready, joins it as `robot` and publishes the cameras, trying
@@ -397,8 +488,9 @@ pub unsafe extern "C" fn reactor_robot_connect(
         Err(failure) => return fail(error_out, failure),
     };
     let (deps, peer_events, media) = webrtc_deps(&config.robot_config(), config.jwt.clone());
-    *connect_out = Box::into_raw(ReactorRobotConnect::start(
+    *connect_out = Box::into_raw(ReactorRobotConnect::start_registered(
         config.robot_config(),
+        &config.registration(),
         deps,
         peer_events,
         media,
@@ -440,7 +532,20 @@ impl ReactorRobotConnect {
         peer_events: UnboundedReceiver<PeerEvent>,
         media: Arc<MediaReceived>,
     ) -> Box<ReactorRobotConnect> {
-        let handle = prepare(config, deps, peer_events, media);
+        Self::start_registered(config, &Registration::default(), deps, peer_events, media)
+    }
+
+    /// [`ReactorRobotConnect::start`] for a robot that registered
+    /// `registration` before it connects.
+    #[doc(hidden)]
+    pub fn start_registered(
+        config: RobotConfig,
+        registration: &Registration,
+        deps: ReactorDeps,
+        peer_events: UnboundedReceiver<PeerEvent>,
+        media: Arc<MediaReceived>,
+    ) -> Box<ReactorRobotConnect> {
+        let handle = prepare(config, registration, deps, peer_events, media);
         let future = handle.robot.connect();
         let cancel = future.cancel_token();
         let shared = Arc::new(ConnectShared {
@@ -549,9 +654,11 @@ impl Drop for ReactorRobotConnect {
 /// `REACTOR_ROBOT_PENDING` when the connect is still running at the timeout;
 /// it goes on. `REACTOR_ROBOT_CANCELLED` once it was cancelled.
 /// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `connect` or `robot_out`, or a
-/// robot already taken. `REACTOR_ROBOT_UNKNOWN_CAMERA` for a camera the model
-/// does not declare as a video input. `REACTOR_ROBOT_CORE_ERROR` when the
-/// session, the transport, a publish or the robot's `join` failed for good.
+/// robot already taken. `REACTOR_ROBOT_UNKNOWN_CAMERA` for a camera, to
+/// publish or with a reader, the model does not declare as a video input, or
+/// one with a reader the robot does not publish; the message names it and
+/// the cameras it could be. `REACTOR_ROBOT_CORE_ERROR` when the session, the
+/// transport, a publish, the robot's `join` or a field to set failed for good.
 /// `*robot_out` is untouched on error.
 ///
 /// # Safety
@@ -1388,10 +1495,382 @@ pub unsafe extern "C" fn reactor_robot_on_actions(
     REACTOR_ROBOT_OK
 }
 
+/// A camera frame a reader hands back, filled by the reader set with
+/// [`reactor_robot_camera`].
+///
+/// `data` stays the reader's own: the SDK copies it as soon as the reader
+/// returns, and the reader must keep it readable until then.
+#[repr(C)]
+pub struct ReactorRobotFrame {
+    /// The pixel layout of `data`; only `REACTOR_PIXEL_FORMAT_RGB8` for now.
+    pub format: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// The pixels: `width * height * 3` bytes in RGB8.
+    pub data: *const u8,
+    /// Bytes at `data`.
+    pub len: usize,
+}
+
+/// A camera's reader: fills `*frame_out` with the camera's newest frame and
+/// returns 1, returns 0 when it has none this tick, or a negative value when
+/// the read failed.
+pub type ReactorRobotReadFrameFn =
+    unsafe extern "C" fn(frame_out: *mut ReactorRobotFrame, user_data: *mut c_void) -> c_int;
+
+/// The state's reader: stores the robot's state, a NUL-terminated JSON
+/// object it keeps readable until it returns, in `*state_json_out` and
+/// returns 1, returns 0 when it has none this tick, or a negative value when
+/// the read failed.
+pub type ReactorRobotReadStateFn =
+    unsafe extern "C" fn(state_json_out: *mut *const c_char, user_data: *mut c_void) -> c_int;
+
+/// A host's `user_data`, as an integer, so a reader is `Send`; the host
+/// vouched for the thread.
+#[derive(Clone, Copy)]
+struct UserData(usize);
+
+/// Reads one frame from `callback`, copying it, while `gate` admits.
+unsafe fn read_frame(
+    gate: &CallbackGate,
+    callback: ReactorRobotReadFrameFn,
+    user_data: UserData,
+) -> Result<Option<CameraFrame>, String> {
+    let Some(_admitted) = gate.enter() else {
+        return Ok(None);
+    };
+    let mut frame = ReactorRobotFrame {
+        format: REACTOR_PIXEL_FORMAT_RGB8,
+        width: 0,
+        height: 0,
+        data: std::ptr::null(),
+        len: 0,
+    };
+    let status = callback(&mut frame, user_data.0 as *mut c_void);
+    match status {
+        0 => return Ok(None),
+        1 => {}
+        status if status < 0 => return Err(format!("the reader returned {status}")),
+        status => return Err(format!("the reader returned {status}, not 1, 0 or below")),
+    }
+    if frame.format != REACTOR_PIXEL_FORMAT_RGB8 {
+        return Err(format!(
+            "the reader's frame has unknown pixel format {}",
+            frame.format
+        ));
+    }
+    if frame.data.is_null() {
+        return Err("the reader's frame has no data".into());
+    }
+    let data = std::slice::from_raw_parts(frame.data, frame.len).to_vec();
+    Ok(Some(CameraFrame::rgb8(frame.width, frame.height, data)))
+}
+
+/// Reads the state from `callback`, parsing it, while `gate` admits.
+unsafe fn read_state(
+    gate: &CallbackGate,
+    callback: ReactorRobotReadStateFn,
+    user_data: UserData,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(_admitted) = gate.enter() else {
+        return Ok(None);
+    };
+    let mut json: *const c_char = std::ptr::null();
+    let status = callback(&mut json, user_data.0 as *mut c_void);
+    match status {
+        0 => return Ok(None),
+        1 => {}
+        status if status < 0 => return Err(format!("the reader returned {status}")),
+        status => return Err(format!("the reader returned {status}, not 1, 0 or below")),
+    }
+    if json.is_null() {
+        return Err("the reader returned no state".into());
+    }
+    let raw = CStr::from_ptr(json)
+        .to_str()
+        .map_err(|_| "the reader's state is not UTF-8".to_string())?;
+    serde_json::from_str(raw)
+        .map(Some)
+        .map_err(|e| format!("the reader's state is not JSON: {e}"))
+}
+
+/// Read camera `name` with `callback` at each tick of
+/// [`reactor_robot_start`], replacing the reader it had.
+///
+/// The reader runs on a thread of the SDK of its own, never the caller's,
+/// one read at a time, and must return within half a period or its frame is
+/// left out of that tick. The frame it hands back is copied as soon as it
+/// returns. A frame the capture refuses (empty, or a buffer of the wrong
+/// size) is logged and left out; a read that returns a negative value is
+/// counted as failed. A run already started keeps the readers it started
+/// with.
+///
+/// Every reader set, and its `user_data`, stays callable until
+/// [`reactor_robot_destroy`] returns 0, as the actions callback does.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`, `name` or
+/// `callback`. A camera the robot does not publish is refused by
+/// [`reactor_robot_start`].
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `name` must be null or a
+/// NUL-terminated string. `user_data` must be safe to use from the SDK's
+/// threads. `error_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_camera(
+    robot: *mut ReactorRobot,
+    name: *const c_char,
+    callback: Option<ReactorRobotReadFrameFn>,
+    user_data: *mut c_void,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        let name = required_str(name, "name")?;
+        let callback = callback.ok_or_else(|| invalid("callback is null"))?;
+        let gate = Arc::clone(&robot.gate);
+        let user_data = UserData(user_data as usize);
+        robot.robot.try_camera(name, move || {
+            // SAFETY: the host vouched for the callback and its user_data
+            // until destroy, which the gate keeps.
+            unsafe { read_frame(&gate, callback, user_data) }
+        });
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Read the robot's state with `callback` at each tick of
+/// [`reactor_robot_start`], replacing the reader it had.
+///
+/// Runs as a camera's reader does ([`reactor_robot_camera`]); the JSON it
+/// hands back is parsed as soon as it returns, and must be an object.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `callback`.
+///
+/// # Safety
+///
+/// As [`reactor_robot_camera`].
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_state(
+    robot: *mut ReactorRobot,
+    callback: Option<ReactorRobotReadStateFn>,
+    user_data: *mut c_void,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        let callback = callback.ok_or_else(|| invalid("callback is null"))?;
+        let gate = Arc::clone(&robot.gate);
+        let user_data = UserData(user_data as usize);
+        robot.robot.try_state(move || {
+            // SAFETY: as in reactor_robot_camera.
+            unsafe { read_state(&gate, callback, user_data) }
+        });
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Set fields of the model, `fields_json` a JSON object of each field and its
+/// value: each goes as its `set_<field>` command, with `{<field>: value}`.
+///
+/// The fields are recorded, each replacing the value it had, and sent again
+/// at every connect. They are sent now, in order, and this blocks until the
+/// model took them.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`, JSON that does not
+/// parse or is not an object, or a field with no name; nothing is recorded.
+/// `REACTOR_ROBOT_NOT_CONNECTED` once the robot is no longer connected.
+/// `REACTOR_ROBOT_CORE_ERROR` for a field the robot's role may not set, as
+/// one the model does not have, or that the model refused; the fields after
+/// it are not sent, and all stay recorded.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `fields_json` must be null or a
+/// NUL-terminated string. `error_out` must be null or writable. Must not be
+/// called from a thread of this library's async runtime, nor from inside a
+/// callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_set(
+    robot: *mut ReactorRobot,
+    fields_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        let raw = required_str(fields_json, "fields_json")?;
+        let fields: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| invalid(format!("fields are not JSON: {e}")))?;
+        let serde_json::Value::Object(fields) = fields else {
+            return Err(invalid("fields must be a JSON object"));
+        };
+        runtime()
+            .block_on(robot.robot.set(fields))
+            .map_err(set_failure)
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Start the robot's loop on a thread of the SDK, and return at once.
+///
+/// At `hz` ticks a second, or at the rate the model's session states when
+/// `hz` is 0, each tick stamps one capture, reads every camera and the state
+/// into it in parallel with the readers set with [`reactor_robot_camera`] and
+/// [`reactor_robot_state`], each within half a period, and sends it as
+/// [`reactor_robot_send`] does. The ticks never drift: a late one never
+/// pushes the next, and those the loop fell a whole period behind on are
+/// skipped. The actions reach the callback set with
+/// [`reactor_robot_on_actions`].
+///
+/// The run lasts until [`reactor_robot_stop`] or [`reactor_robot_destroy`];
+/// [`reactor_robot_run_stats`] tells whether it still runs.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`, an `hz` below zero or
+/// not a number, an `hz` of 0 for a model that states no rate, no reader at
+/// all, or a run already running. `REACTOR_ROBOT_NOT_CONNECTED` once the
+/// robot is no longer connected. `REACTOR_ROBOT_UNKNOWN_CAMERA` for a reader
+/// of a camera the robot did not publish.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `error_out` must be null or
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_start(
+    robot: *mut ReactorRobot,
+    hz: f64,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        let hz = (hz != 0.0).then_some(hz);
+        robot.robot.start(hz).map(drop).map_err(run_failure)
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Stop the robot's loop, if it runs, without waiting: no tick fires after
+/// the one in flight. Stopping a loop that is not running does nothing.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_stop(robot: *mut ReactorRobot) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    robot.robot.stop();
+    REACTOR_ROBOT_OK
+}
+
+/// What a run did, as [`reactor_robot_run_stats`] reports it.
+fn run_stats_json(stats: &RunStats, running: bool) -> serde_json::Value {
+    let readers: Vec<serde_json::Value> = stats
+        .readers
+        .iter()
+        .map(|r| {
+            let (kind, name) = match &r.reader {
+                ReaderId::Camera(camera) => ("camera", Some(camera.as_str())),
+                ReaderId::State => ("state", None),
+            };
+            serde_json::json!({
+                "kind": kind, "name": name, "read": r.read, "empty": r.empty,
+                "late": r.late, "busy": r.busy, "failed": r.failed,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "running": running,
+        "hz": stats.hz,
+        "ticks": stats.ticks,
+        "missed_ticks": stats.missed_ticks,
+        "sent": stats.sent,
+        "send_errors": stats.send_errors,
+        "empty_ticks": stats.empty_ticks,
+        "readers": readers,
+    })
+}
+
+/// Store what the robot's newest loop did in `*stats_json_out`, a JSON
+/// object the caller releases with
+/// [`reactor_free_string`](crate::reactor_free_string), or the JSON `null`
+/// before the robot ever ran: `running` (whether it still runs), `hz`,
+/// `ticks`, `missed_ticks` (skipped as the loop fell behind), `sent`,
+/// `send_errors`, `empty_ticks` (nothing to send), and `readers`, cameras
+/// first, then the state, each with `kind` (`"camera"` or `"state"`), `name`
+/// (the camera, or null), `read`, `empty`, `late` (not back within half a
+/// period), `busy` (still reading when a tick fired) and `failed`.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `stats_json_out`;
+/// `*stats_json_out` is then untouched.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `stats_json_out` and `error_out`
+/// must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_run_stats(
+    robot: *mut ReactorRobot,
+    stats_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        if stats_json_out.is_null() {
+            return Err(invalid("stats_json_out is null"));
+        }
+        let json = match robot.robot.last_run() {
+            Some(run) => run_stats_json(&run.stats(), !run.stopped()),
+            None => serde_json::Value::Null,
+        };
+        *stats_json_out = CString::new(json.to_string())
+            .expect("JSON has no NUL")
+            .into_raw();
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
 /// Disconnect and release a robot, and with it the right to call back into
 /// the host.
 ///
-/// Returns 0 when no callback is running and none will start: only then may
+/// Its loop, if one runs, stops first. Returns 0 when no callback, the actions
+/// callback or a reader, is running and none will start: only then may
 /// the host release what its callback pointers refer to. Returns -1 when a
 /// callback is still running and could not be waited for, because the host is
 /// wedged inside it or because this was called from inside it; the robot is
