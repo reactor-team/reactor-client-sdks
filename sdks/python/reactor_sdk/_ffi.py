@@ -322,7 +322,88 @@ def _load() -> ctypes.CDLL:
     _bind_encoded_step_frames(lib)
     _bind_step_result_data(lib)
     _bind_step_codecs(lib)
+    _bind_robot(lib)
     return lib
+
+
+#: The robot's functions, which `reactor_robot` is built on. Added without an
+#: ABI bump, so bound only when present; `has_robot()` is what a caller asks
+#: before using one.
+ROBOT_FUNCTIONS = (
+    "reactor_robot_connect",
+    "reactor_robot_clock_now_us",
+    "reactor_robot_capture_begin",
+    "reactor_capture_time_us",
+    "reactor_capture_frame",
+    "reactor_capture_state_json",
+    "reactor_capture_free",
+    "reactor_robot_send",
+    "reactor_robot_on_actions",
+    "reactor_robot_destroy",
+)
+
+#: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_ffi.h).
+ROBOT_OK = 0
+ROBOT_INVALID_ARGUMENT = 1
+ROBOT_NOT_CONNECTED = 2
+ROBOT_UNKNOWN_CAMERA = 3
+ROBOT_CORE_ERROR = 4
+
+#: A frame's pixel layout: three bytes per pixel, rows top to bottom, no padding.
+PIXEL_FORMAT_RGB8 = 0
+
+
+def has_robot(lib: object) -> bool:
+    """Whether `lib` exports every robot function."""
+    return all(hasattr(lib, name) for name in ROBOT_FUNCTIONS)
+
+
+def _bind_robot(lib: ctypes.CDLL) -> None:
+    if not has_robot(lib):
+        return
+    # error_out receives a heap string to free with reactor_free_string, hence
+    # a pointer to c_void_p rather than to c_char_p, as reactor_unpublish_track.
+    error_out = ctypes.POINTER(ctypes.c_void_p)
+
+    lib.reactor_robot_connect.restype = ctypes.c_int
+    lib.reactor_robot_connect.argtypes = [
+        ctypes.c_char_p,  # config_json
+        ctypes.POINTER(ctypes.c_void_p),  # robot_out
+        error_out,
+    ]
+    lib.reactor_robot_clock_now_us.restype = ctypes.c_int64
+    lib.reactor_robot_clock_now_us.argtypes = []
+    lib.reactor_robot_capture_begin.restype = ctypes.c_void_p
+    lib.reactor_robot_capture_begin.argtypes = [ctypes.c_void_p]
+    lib.reactor_capture_time_us.restype = ctypes.c_int64
+    lib.reactor_capture_time_us.argtypes = [ctypes.c_void_p]
+    lib.reactor_capture_frame.restype = ctypes.c_int
+    lib.reactor_capture_frame.argtypes = [
+        ctypes.c_void_p,  # capture
+        ctypes.c_char_p,  # track
+        ctypes.c_uint32,  # format (PIXEL_FORMAT_*)
+        ctypes.c_uint32,  # width
+        ctypes.c_uint32,  # height
+        ctypes.c_void_p,  # data
+        ctypes.c_size_t,  # len
+        ctypes.POINTER(ctypes.c_int64),  # capture_time_us (NULL = the capture's)
+        error_out,
+    ]
+    lib.reactor_capture_state_json.restype = ctypes.c_int
+    lib.reactor_capture_state_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p, error_out]
+    lib.reactor_capture_free.restype = None
+    lib.reactor_capture_free.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_send.restype = ctypes.c_int
+    lib.reactor_robot_send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, error_out]
+    lib.reactor_robot_on_actions.restype = ctypes.c_int
+    lib.reactor_robot_on_actions.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_void_p,  # callback (ROBOT_ON_ACTIONS_FN, NULL = stop delivery)
+        ctypes.c_void_p,  # user_data
+    ]
+    # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
+    lib.reactor_robot_destroy.restype = ctypes.c_int
+    lib.reactor_robot_destroy.argtypes = [ctypes.c_void_p]
 
 
 #: The functions stepped generation added. They arrived without an ABI bump —
@@ -574,6 +655,31 @@ COMPLETION_FN = ctypes.CFUNCTYPE(
 STEP_COMPLETION_FN = ctypes.CFUNCTYPE(
     None, ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
 )
+
+
+class ReactorRobotActions(ctypes.Structure):
+    """The actions of one step, as `reactor_robot_on_actions` hands them over.
+
+    Borrowed for the duration of the callback: every pointer in it is invalid
+    once the callback returns.
+    """
+
+    _fields_ = [
+        ("step", ctypes.c_uint64),
+        ("capture_time_us", ctypes.c_int64),
+        ("chunk", ctypes.POINTER(ctypes.c_double)),  # rows * columns, row-major
+        ("rows", ctypes.c_size_t),
+        ("columns", ctypes.c_size_t),
+        ("dt_ms", ctypes.c_double),
+        ("names", ctypes.POINTER(ctypes.c_char_p)),  # `columns` names, or NULL
+        ("extra_json", ctypes.c_char_p),
+        ("generate_ms", ctypes.c_double),
+        ("observation_age_ms", ctypes.c_double),
+    ]
+
+
+# (const ReactorRobotActions*, void*) -> void
+ROBOT_ON_ACTIONS_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotActions), ctypes.c_void_p)
 
 
 class ReactorCallbacks(ctypes.Structure):
