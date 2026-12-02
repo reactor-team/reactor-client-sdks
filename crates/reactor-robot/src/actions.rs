@@ -15,9 +15,12 @@
 //! [`Robot::on_actions`](crate::Robot::on_actions) on one thread of its own, in
 //! the order the messages arrived, one call at a time. It reads the episode
 //! boundaries on that same thread, in the same order, and drops a chunk of
-//! an episode other than the one running ([`episode`](crate::episode)).
+//! an episode other than the one running ([`episode`](crate::episode)). It
+//! tells the robot's holds, in that order too, of every chunk handed on and
+//! of every reason to hold that arrives with the session's events
+//! ([`hold`](crate::hold)).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -27,7 +30,8 @@ use reactor_core::events::ReactorEvent;
 use reactor_core::state::ReactorStatus;
 use serde_json::{Map, Value};
 
-use crate::episode::{EpisodeMessage, EpisodeTracker};
+use crate::episode::{EpisodeMessage, EpisodeState, EpisodeTracker};
+use crate::hold::{policy_disabled, HoldMonitor, HoldReason};
 use crate::pending::PendingCaptures;
 
 /// The message a step's actions arrive as.
@@ -389,8 +393,12 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// dropped; those it admits are counted as steps of their episode. Each
 /// message also answers the captures sent with
 /// [`Robot::send`](crate::Robot::send) that wait for it, before the callback
-/// runs, and the session ending ends every capture still waiting. The thread
-/// ends when the core client is dropped.
+/// runs, and the session ending ends every capture still waiting.
+///
+/// Every chunk handed on ends the robot's hold, before the callback runs;
+/// an `actions_failed`, the session leaving ready after it was, the running
+/// episode's end and a `robot_status` with the policy off each start one
+/// ([`hold`](crate::hold)). The thread ends when the core client is dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Option<ActionsCallback>>>,
@@ -400,13 +408,17 @@ pub struct ActionsDelivery {
 }
 
 impl ActionsDelivery {
-    /// Starts the thread on `events`, a subscription to the core client.
+    /// Starts the thread on `events`, a subscription to the core client,
+    /// telling `holds` of each chunk and each reason to hold while it lives.
     ///
     /// # Panics
     ///
     /// When the operating system cannot start a thread, as
     /// [`std::thread::spawn`] does.
-    pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
+    pub fn start(
+        events: UnboundedReceiver<ReactorEvent>,
+        holds: Weak<HoldMonitor>,
+    ) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
         let player = Arc::new(Mutex::new(None));
         let newest_step = Arc::new(Mutex::new(None));
@@ -416,6 +428,7 @@ impl ActionsDelivery {
             callback: Arc::clone(&callback),
             player: Arc::clone(&player),
             newest_step: Arc::clone(&newest_step),
+            holds,
         };
         let tracker = Arc::clone(&episodes);
         let captures = Arc::clone(&pending);
@@ -476,6 +489,16 @@ struct Slots {
     player: Arc<Mutex<Option<ActionsCallback>>>,
     /// The step of the newest chunk handed on.
     newest_step: Arc<Mutex<Option<u64>>>,
+    /// What follows the robot's holds.
+    holds: Weak<HoldMonitor>,
+}
+
+impl Slots {
+    fn hold(&self, reason: HoldReason, detail: Option<String>) {
+        if let Some(holds) = self.holds.upgrade() {
+            holds.hold(reason, detail);
+        }
+    }
 }
 
 /// The actions thread: one event at a time, until the core client is gone.
@@ -485,19 +508,40 @@ fn deliver(
     episodes: &EpisodeTracker,
     pending: &PendingCaptures,
 ) {
+    let mut ready = false;
     while let Some(event) = block_on(events.next()) {
         let message = match event {
             ReactorEvent::Message(message) => message,
-            ReactorEvent::StatusChanged(status) if status != ReactorStatus::Ready => {
+            ReactorEvent::StatusChanged(ReactorStatus::Ready) => {
+                ready = true;
+                continue;
+            }
+            ReactorEvent::StatusChanged(_) => {
                 pending.disconnect();
+                if std::mem::take(&mut ready) {
+                    slots.hold(HoldReason::Disconnected, None);
+                }
                 continue;
             }
             _ => continue,
         };
         match EpisodeMessage::parse(&message) {
-            Some(Ok(boundary)) => episodes.observe(&boundary),
+            Some(Ok(boundary)) => {
+                episodes.observe(&boundary);
+                // Only the end of the newest episode: one that ended before
+                // another started holds nothing up.
+                if let EpisodeMessage::Ended(ended) = &boundary {
+                    if episodes.state() == EpisodeState::Ended(ended.id) {
+                        let detail = format!("episode {} ended as {}", ended.id, ended.outcome);
+                        slots.hold(HoldReason::EpisodeEnded, Some(detail));
+                    }
+                }
+            }
             Some(Err(error)) => log::warn!("refused an episode boundary from the policy: {error}"),
             None => {}
+        }
+        if policy_disabled(&message) {
+            slots.hold(HoldReason::PolicyDisabled, None);
         }
         match PolicyMessage::parse(&message) {
             None => {}
@@ -513,6 +557,9 @@ fn deliver(
             Some(Ok(PolicyMessage::Actions(actions))) => {
                 pending.answer(&actions);
                 *slots.newest_step.lock().unwrap() = Some(actions.step);
+                if let Some(holds) = slots.holds.upgrade() {
+                    holds.chunk(&actions);
+                }
                 // Taken out of the lock, so the callback may set another.
                 let player = slots.player.lock().unwrap().clone();
                 if let Some(player) = player {
@@ -531,6 +578,8 @@ fn deliver(
             }
             Some(Ok(PolicyMessage::Failed(failed))) => {
                 pending.fail(&failed);
+                let detail = format!("step {}: {}", failed.step, failed.reason);
+                slots.hold(HoldReason::ActionsFailed, Some(detail));
                 log::warn!(
                     "the policy failed on step {} (capture {} us): {}",
                     failed.step,

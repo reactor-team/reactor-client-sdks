@@ -60,6 +60,11 @@
 //! be done before it steps again; a robot that plays its chunks itself
 //! reports with [`Robot::executed`] ([`executed`](crate::executed)).
 //!
+//! A robot left without fresh actions holds until the next chunk, and hears
+//! why with [`Robot::on_hold`], once per hold: no chunk within
+//! [`RobotConfig::action_timeout_ms`], a step the policy failed, the session
+//! lost, the episode ended, or the policy turned off ([`hold`](crate::hold)).
+//!
 //! A robot runs its attempts at a task as episodes, started with
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
 //! chunk names the episode it was computed in, and a robot never hands on a
@@ -90,6 +95,7 @@ pub mod executed;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod future;
+pub mod hold;
 pub mod join;
 pub mod join_role;
 pub mod operator;
@@ -121,6 +127,7 @@ pub use execute::{
 };
 pub use executed::{ExecutedError, ExecutedReport, EXECUTED};
 pub use future::{CancelToken, Cancelled, FutureError, RobotFuture};
+pub use hold::{Hold, HoldCallback, HoldMonitor, HoldReason, Holds, DEFAULT_ACTION_TIMEOUT_MS};
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
 pub use operator::{

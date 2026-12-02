@@ -3,6 +3,8 @@
 use reactor_core::protocol::session::GenerationMode;
 use reactor_core::reactor::ReactorOptions;
 
+use crate::hold::DEFAULT_ACTION_TIMEOUT_MS;
+
 /// How the model turns the robot's observations into actions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -45,6 +47,12 @@ pub struct RobotConfig {
     /// [`Robot::executed`](crate::Robot::executed) itself, or not at all
     /// ([`executed`](crate::executed)).
     pub auto_executed: bool,
+    /// How long the robot waits for its next chunk, in milliseconds, before
+    /// it holds with `no_actions`: after the later of a chunk's arrival and
+    /// the end of its last row, or, before the first chunk of a connection,
+    /// after the first capture sent ([`hold`](crate::hold)). `None` never
+    /// holds for that reason. [`DEFAULT_ACTION_TIMEOUT_MS`] by default.
+    pub action_timeout_ms: Option<u64>,
 }
 
 impl RobotConfig {
@@ -57,6 +65,7 @@ impl RobotConfig {
             cameras: Vec::new(),
             local: false,
             auto_executed: true,
+            action_timeout_ms: Some(DEFAULT_ACTION_TIMEOUT_MS),
         }
     }
 
@@ -86,6 +95,13 @@ impl RobotConfig {
     /// (`true`, the default), or leaves the reports to the caller (`false`).
     pub fn with_auto_executed(mut self, auto_executed: bool) -> Self {
         self.auto_executed = auto_executed;
+        self
+    }
+
+    /// Waits `action_timeout_ms` for the next chunk before holding with
+    /// `no_actions`, or never holds for that reason with `None`.
+    pub fn with_action_timeout_ms(mut self, action_timeout_ms: Option<u64>) -> Self {
+        self.action_timeout_ms = action_timeout_ms;
         self
     }
 
@@ -127,6 +143,14 @@ mod tests {
         assert!(!config.local);
         assert!(config.auto_executed);
         assert!(!config.clone().with_auto_executed(false).auto_executed);
+        assert_eq!(config.action_timeout_ms, Some(DEFAULT_ACTION_TIMEOUT_MS));
+        assert_eq!(
+            config
+                .clone()
+                .with_action_timeout_ms(None)
+                .action_timeout_ms,
+            None
+        );
         let config = config.with_cameras(["scene", "wrist"]);
         assert_eq!(config.cameras, ["scene", "wrist"]);
     }
