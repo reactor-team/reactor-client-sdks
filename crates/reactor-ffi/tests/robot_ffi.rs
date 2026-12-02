@@ -38,14 +38,15 @@ use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_ffi::robot::{
-    connect_with_deps, REACTOR_PIXEL_FORMAT_RGB8, REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_OK,
-    REACTOR_ROBOT_UNKNOWN_CAMERA,
+    connect_with_deps, connect_with_media, MediaReceived, REACTOR_PIXEL_FORMAT_RGB8,
+    REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_OK, REACTOR_ROBOT_UNKNOWN_CAMERA,
 };
 use reactor_ffi::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
     reactor_capture_time_us, reactor_free_string, reactor_robot_capture_begin,
     reactor_robot_clock_now_us, reactor_robot_connect, reactor_robot_destroy,
-    reactor_robot_on_actions, reactor_robot_send, ReactorRobot, ReactorRobotActions,
+    reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_send,
+    reactor_robot_session_id, ReactorRobot, ReactorRobotActions,
 };
 use reactor_robot::RobotConfig;
 use serde_json::{json, Value};
@@ -642,6 +643,60 @@ fn refused_arguments_return_a_status_and_a_message() {
 
         // A capture that is never sent is freed.
         reactor_capture_free(reactor_robot_capture_begin(robot));
+
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
+    let (tx, rx) = mpsc::unbounded();
+    let transport = Arc::new(PolicyTransport {
+        events: tx,
+        sent: Mutex::default(),
+    });
+    let deps = ReactorDeps {
+        http: Arc::new(LocalRuntime) as SharedHttp,
+        auth: Arc::new(StaticAuth(None)) as SharedAuth,
+        platform: Arc::new(TokioPlatform::new()) as SharedPlatform,
+        peer: transport.clone() as SharedPeer,
+    };
+    let media = Arc::new(MediaReceived::default());
+    let config = RobotConfig::new(API_URL, "robot-echo").with_local(true);
+    let robot = Box::into_raw(
+        connect_with_media(config, deps, rx, Arc::clone(&media)).expect("the robot connects"),
+    );
+    unsafe {
+        let id = reactor_robot_session_id(robot);
+        assert_eq!(CStr::from_ptr(id).to_str().unwrap(), "sess_1");
+        reactor_free_string(id);
+
+        let (mut video, mut audio) = (u64::MAX, u64::MAX);
+        let status = reactor_robot_media_received(robot, &mut video, &mut audio);
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        assert_eq!(
+            (video, audio),
+            (0, 0),
+            "a robot that resumed nothing got media"
+        );
+
+        // What the transport counts as it decodes frames.
+        media.video_frame();
+        media.video_frame();
+        media.audio_frame();
+        let status = reactor_robot_media_received(robot, &mut video, &mut audio);
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        assert_eq!((video, audio), (2, 1));
+
+        assert_eq!(
+            reactor_robot_media_received(robot, ptr::null_mut(), &mut audio),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_media_received(ptr::null_mut(), &mut video, &mut audio),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(reactor_robot_session_id(ptr::null_mut()).is_null());
 
         assert_eq!(reactor_robot_destroy(robot), 0);
     }

@@ -80,7 +80,10 @@ REACTOR_LOCAL=true REACTOR_API_URL=http://localhost:8080 REACTOR_MODEL_NAME=my-m
 `test_robot_streamed_e2e.py` drives `reactor_robot.Robot` instead, against
 the reference robot policy, `reactor/robot-echo` by default; point it at
 another with `REACTOR_ROBOT_MODEL_NAME`. Its module docstring says what it
-expects the model to return.
+expects the model to return. `test_operator_e2e.py` adds a
+`reactor_robot.Operator` that joins the robot's session and watches its
+camera's view, against the same model, which must show the camera on
+`scene_view`.
 
 `REACTOR_LOCAL=true` skips auth entirely (`Reactor(local=True)`'s own docs:
 "relaxes TLS verification and skips auth") — the same permanent gap the JS

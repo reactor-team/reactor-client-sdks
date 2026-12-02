@@ -1345,6 +1345,22 @@ typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, 
  */
 int reactor_robot_connect(const char *config_json, ReactorRobot **robot_out, char **error_out);
 
+/*
+ * The id of the robot's session, for an operator to join, heap-allocated.
+ * Caller must free with reactor_free_string().  NULL when robot is NULL or
+ * its session has ended.
+ */
+char *reactor_robot_session_id(ReactorRobot *robot);
+
+/*
+ * The media the robot received since it connected: the video frames and the
+ * audio frames its transport decoded, on every output.  Both stay at zero
+ * unless something resumed an output on the robot's connection.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when robot or an out pointer is NULL; the
+ * out values are then untouched.
+ */
+int reactor_robot_media_received(ReactorRobot *robot, uint64_t *video_frames_out, uint64_t *audio_frames_out);
+
 /* Microseconds on the robot's clock: monotonic, never negative, one clock per
  * process.  Every capture is stamped from it. */
 int64_t reactor_robot_clock_now_us(void);
