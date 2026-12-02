@@ -450,21 +450,26 @@ every `Actions` names the stamp of the capture it answers.
 ```python
 from reactor_robot import Robot
 
-robot = Robot.connect("my-policy", api_key="...")
-robot.on_actions(lambda a: print(a.step, a.capture_time_us, a.chunk[0]))
+with Robot("my-policy", api_key="...") as robot:   # connects; closes on the way out
+    robot.on_actions(lambda a: print(a.step, a.capture_time_us, a.chunk[0]))
 
-with robot.capture() as cap:
-    cap.frame("scene", image)          # (height, width, 3) uint8 RGB
-    cap.state({"joints": joints})      # any JSON object
-    robot.send(cap)                    # never waits on the encoder
+    with robot.capture() as cap:
+        cap.frame("scene", image)          # (height, width, 3) uint8 RGB
+        cap.state({"joints": joints})      # any JSON object
+        robot.send(cap)                    # never waits on the encoder
 
-robot.dispatch(timeout=1.0)            # runs the actions callback on this thread
-robot.close()
+    robot.dispatch(timeout=1.0)            # runs the actions callback on this thread
 ```
 
-- `connect()` blocks until the session is ready and the cameras are published; from
-  async code, wrap it in `asyncio.to_thread`. The robot resumes none of the model's
-  outputs, so it receives no media. Streamed mode only.
+- A call that goes over the network returns a `RobotFuture`: `await` it from async
+  code, or block on it with `result(timeout)`; `done()` and `cancel()` too. No call
+  has a `_blocking` or `_async` twin. `connect()` is one:
+  `robot = await Robot(...).connect()`, or `Robot(...).connect().result(30)`, and
+  `async with Robot(...) as robot:` works as `with` does.
+- `connect()` tries again after each failure of the moment (the network, a session
+  not ready in time, a server error) until the session is ready, so bound it with
+  the timeout of `result()` and cancel it then. The robot resumes none of the
+  model's outputs, so it receives no media. Streamed mode only.
 - The actions callback never runs on the library's thread. Set from inside a
   running event loop, it runs on that loop and may be `async def`; otherwise it
   runs on whichever thread calls `dispatch()`. Either way: once per step, in

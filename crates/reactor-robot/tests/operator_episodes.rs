@@ -354,17 +354,17 @@ enum Seen {
 /// robot's actions callback and the operator's callbacks.
 async fn connected() -> (
     Arc<Model>,
-    Robot,
+    Arc<Robot>,
     Operator,
     Arc<Mutex<Vec<Actions>>>,
     Arc<Mutex<Vec<Seen>>>,
 ) {
     let model = Arc::new(Model::default());
     let (deps, events) = connection(&model);
-    let robot = Robot::new(
+    let robot = Arc::new(Robot::new(
         deps,
         RobotConfig::new(API_URL, "robot-echo").with_local(true),
-    );
+    ));
     wire(robot.reactor(), events);
     let robot_seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&robot_seen);

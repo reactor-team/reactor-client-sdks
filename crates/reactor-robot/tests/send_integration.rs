@@ -276,7 +276,7 @@ impl Platform for TokioPlatform {
 }
 
 /// A robot on the logging transport, with the transport's events fed to it.
-fn robot() -> (Robot, Arc<LoggingTransport>) {
+fn robot() -> (Arc<Robot>, Arc<LoggingTransport>) {
     let (tx, mut rx) = mpsc::unbounded();
     let transport = Arc::new(LoggingTransport::new(tx));
     let deps = reactor_core::reactor::ReactorDeps {
@@ -285,7 +285,10 @@ fn robot() -> (Robot, Arc<LoggingTransport>) {
         platform: Arc::new(TokioPlatform) as SharedPlatform,
         peer: transport.clone() as SharedPeer,
     };
-    let robot = Robot::new(deps, RobotConfig::new(API_URL, MODEL).with_local(true));
+    let robot = Arc::new(Robot::new(
+        deps,
+        RobotConfig::new(API_URL, MODEL).with_local(true),
+    ));
     let client = robot.reactor().clone();
     tokio::spawn(async move {
         while let Some(event) = rx.next().await {
@@ -295,7 +298,7 @@ fn robot() -> (Robot, Arc<LoggingTransport>) {
     (robot, transport)
 }
 
-async fn connected() -> (Robot, Arc<LoggingTransport>) {
+async fn connected() -> (Arc<Robot>, Arc<LoggingTransport>) {
     let (robot, transport) = robot();
     tokio::time::timeout(Duration::from_secs(5), robot.connect())
         .await
