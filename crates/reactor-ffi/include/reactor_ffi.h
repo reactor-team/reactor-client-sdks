@@ -1482,6 +1482,41 @@ int reactor_episode_run_wait(ReactorEpisodeRun *run, char **result_json_out, cha
 void reactor_episode_run_free(ReactorEpisodeRun *run);
 
 /*
+ * Store in *steps_json_out the steps of episode episode_id the model still
+ * keeps, read from the step results of the newest session robot connected
+ * to: a JSON array, in order, of each step's step.json with its "number" in
+ * the step results (its folder, counted from 1) and a "files" array of the
+ * files it kept (name, content_type, size).  Release it with
+ * reactor_free_string().  The model keeps each step for 300 s; a step that
+ * kept no step.json, as one whose generate() raised, is left out.  Blocks on
+ * HTTP requests.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or steps_json_out;
+ * REACTOR_ROBOT_NOT_CONNECTED when the robot never connected;
+ * REACTOR_ROBOT_CORE_ERROR when the session has no step results, a request
+ * failed, or a file is malformed.
+ * Do not call from inside a callback of this library.
+ */
+int reactor_robot_episode_steps(ReactorRobot *robot, uint64_t episode_id, char **steps_json_out, char **error_out);
+
+/*
+ * Copy every file the steps of episode episode_id kept into the directory
+ * dir, which must not exist or be empty, and store what was recorded in
+ * *recording_json_out, a JSON object to release with reactor_free_string():
+ * path, session_id, episode (its episode.json, with how it ended when the
+ * robot heard it end), cameras and steps (their numbers in the step results,
+ * which name their folders, in order).  The
+ * directory outlives the step results, and `reactor-robot export` turns it
+ * into a LeRobot dataset or an MCAP file.  Blocks on HTTP requests.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot, dir or recording_json_out,
+ * or a dir that holds anything; REACTOR_ROBOT_NOT_CONNECTED when the robot
+ * never connected; REACTOR_ROBOT_CORE_ERROR when the episode has no step
+ * left, a request failed, a file is malformed, or writing failed (dir may
+ * then hold part of the recording).
+ * Do not call from inside a callback of this library.
+ */
+int reactor_robot_episode_record(ReactorRobot *robot, uint64_t episode_id, const char *dir, char **recording_json_out, char **error_out);
+
+/*
  * Disconnect and release a robot.  Blocks while a callback in flight returns,
  * then while the session ends.  0: no callback runs or will start, so release
  * your callback context.  -1: a callback is still running (wedged, or this was

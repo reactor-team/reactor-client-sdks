@@ -42,6 +42,13 @@
 //! An operator hears each boundary with [`Operator::on_episode`], and may
 //! start an episode or end the one running, with how it turned out.
 //!
+//! A model that saves step results keeps what each step of an episode did
+//! for 300 s: a robot reads them with [`Robot::episode_steps`], and copies
+//! them to a directory with [`Robot::record_episode`], which
+//! `reactor-robot export` turns into a LeRobot dataset or an MCAP file
+//! ([`results`](crate::results), and `export` with the feature of that
+//! name).
+//!
 //! A recorded robot can be played back to a model at its original rate and
 //! stamps, with faults injected on the way, to see what the model makes of a
 //! late camera, lost frames, a clock jump or a link that drops
@@ -53,10 +60,13 @@ pub mod clock;
 pub mod clock_offset;
 pub mod config;
 pub mod episode;
+#[cfg(feature = "export")]
+pub mod export;
 pub mod join;
 pub mod join_role;
 pub mod operator;
 pub mod replay;
+pub mod results;
 pub mod robot;
 pub mod send;
 pub mod status;
@@ -80,6 +90,10 @@ pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
 pub use operator::{
     view_of, EpisodeCallback, FrameCallback, JoinedActionsCallback, Operator, OperatorConfig,
     OperatorError, ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
+};
+pub use results::{
+    EpisodeRecord, EpisodeRecording, EpisodeStep, ResultsError, StepFileInfo, StepRecord,
+    StepResults, STEP_RESULTS_RETENTION,
 };
 pub use robot::{Robot, RobotError};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
