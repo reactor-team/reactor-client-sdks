@@ -45,8 +45,9 @@ use reactor_ffi::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
     reactor_capture_time_us, reactor_free_string, reactor_robot_capture_begin,
     reactor_robot_clock_now_us, reactor_robot_connect, reactor_robot_destroy,
-    reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_send,
-    reactor_robot_session_id, ReactorRobot, ReactorRobotActions,
+    reactor_robot_end_episode, reactor_robot_media_received, reactor_robot_on_actions,
+    reactor_robot_send, reactor_robot_session_id, reactor_robot_start_episode, ReactorRobot,
+    ReactorRobotActions,
 };
 use reactor_robot::RobotConfig;
 use serde_json::{json, Value};
@@ -107,9 +108,49 @@ struct PolicyTransport {
     events: mpsc::UnboundedSender<PeerEvent>,
     /// Model messages the robot sent on the data channel.
     sent: Mutex<Vec<Value>>,
+    /// Episodes started in the session, and whether the newest still runs.
+    episodes: Mutex<(u64, bool)>,
 }
 
 impl PolicyTransport {
+    /// Answers the request `request_id` with no body.
+    fn acknowledge(&self, request_id: &str) {
+        let encoded = DataServerMessage {
+            request_id: request_id.into(),
+            kind: MessageKind::Response as i32,
+            payload: None,
+        }
+        .encode_to_vec();
+        let _ = self
+            .events
+            .unbounded_send(PeerEvent::DataChannelMessage(encoded));
+    }
+
+    /// Runs an episode command as a robot policy does: it announces the
+    /// boundary to every client, then replies.
+    fn episode_command(&self, request_id: &str, command: &str, data: &Value) {
+        let mut episodes = self.episodes.lock().unwrap();
+        if command == "start_episode" {
+            episodes.0 += 1;
+            episodes.1 = true;
+            self.broadcast(json!({"type": "episode_started", "data": {
+                "episode_id": episodes.0,
+                "task": data.get("task").cloned().unwrap_or(Value::Null),
+                "seed": data.get("seed").cloned().unwrap_or(Value::Null),
+                "metadata": data.get("metadata").cloned().unwrap_or(json!({})),
+            }}));
+        } else {
+            episodes.1 = false;
+            let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
+            self.broadcast(json!({"type": "episode_ended", "data": {
+                "episode_id": episodes.0,
+                "outcome": if aborted { "aborted" } else { "end_episode" },
+                "steps": 1, "duration_ms": 10.0,
+            }}));
+        }
+        self.acknowledge(request_id);
+    }
+
     /// Sends `message` from the model, as the runtime broadcasts it.
     fn broadcast(&self, message: Value) {
         let encoded = DataServerMessage {
@@ -137,7 +178,7 @@ impl PolicyTransport {
                 data: value_to_struct(json!({
                     "role": role,
                     "step": true,
-                    "commands": ["join", "observe"],
+                    "commands": ["join", "observe", "start_episode", "end_episode"],
                 })),
             })),
         }
@@ -184,6 +225,9 @@ impl PeerTransport for PolicyTransport {
                     .lock()
                     .unwrap()
                     .push(json!({"type": command.r#type, "data": data}));
+                if matches!(command.r#type.as_str(), "start_episode" | "end_episode") {
+                    self.episode_command(&message.request_id, &command.r#type, &data);
+                }
             }
         }
         Ok(())
@@ -228,6 +272,7 @@ fn connect(
     let transport = Arc::new(PolicyTransport {
         events: tx,
         sent: Mutex::default(),
+        episodes: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -309,6 +354,7 @@ unsafe extern "C" fn record(actions: *const ReactorRobotActions, user_data: *mut
         "extra": extra,
         "generate_ms": a.generate_ms,
         "observation_age_ms": a.observation_age_ms,
+        "episode_id": a.episode_id,
     }));
     seen.inside.store(true, Ordering::SeqCst);
     while seen.block.load(Ordering::SeqCst) && !seen.release.load(Ordering::SeqCst) {
@@ -347,6 +393,8 @@ fn the_actions_reach_the_c_callback_with_every_field_and_the_user_data() {
     assert_eq!(got[1]["extra"], json!({"gripper": "open"}));
     assert_eq!(got[1]["generate_ms"], 4.0);
     assert_eq!(got[1]["observation_age_ms"], 6.0);
+    // A model without episodes names none: 0.
+    assert_eq!(got[1]["episode_id"], 0);
 
     // Unnamed columns arrive as a null pointer.
     let mut unnamed = actions(2);
@@ -358,6 +406,111 @@ fn the_actions_reach_the_c_callback_with_every_field_and_the_user_data() {
     assert_eq!(seen.actions.lock().unwrap()[2]["names"], Value::Null);
 
     unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+}
+
+#[test]
+fn episodes_start_and_end_through_the_c_abi_and_a_chunk_of_another_is_dropped() {
+    let (robot, transport) = connected();
+    let seen = Box::new(Seen::default());
+    let user_data = &*seen as *const Seen as *mut c_void;
+    let start =
+        CString::new(r#"{"task": "pick the cube", "seed": 7, "metadata": {"k": 1}}"#).unwrap();
+    unsafe {
+        assert_eq!(
+            reactor_robot_on_actions(robot, Some(record), user_data),
+            REACTOR_ROBOT_OK
+        );
+        let mut episode = 0_u64;
+        let mut error: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_start_episode(robot, start.as_ptr(), &mut episode, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(episode, 1);
+        assert!(error.is_null());
+
+        let with_episode = |step: u64, id: u64| {
+            let mut message = actions(step);
+            message["data"]["episode_id"] = json!(id);
+            transport.broadcast(message);
+        };
+        with_episode(0, 1);
+        wait_for("the episode's step", || {
+            seen.calls.load(Ordering::SeqCst) == 1
+        });
+
+        let mut ended = -1;
+        assert_eq!(
+            reactor_robot_end_episode(robot, 1, 1, &mut ended, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(ended, 1);
+        // Ending it again sends nothing: it no longer runs.
+        assert_eq!(
+            reactor_robot_end_episode(robot, 1, 0, &mut ended, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(ended, 0);
+
+        // Null asks nothing of the episode.
+        assert_eq!(
+            reactor_robot_start_episode(robot, ptr::null(), &mut episode, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(episode, 2);
+        with_episode(1, 1);
+        with_episode(2, 2);
+        wait_for("the second episode's step", || {
+            seen.calls.load(Ordering::SeqCst) == 2
+        });
+        let got = seen.actions.lock().unwrap().clone();
+        assert_eq!(
+            got.iter()
+                .map(|a| (a["step"].clone(), a["episode_id"].clone()))
+                .collect::<Vec<_>>(),
+            [(json!(0), json!(1)), (json!(2), json!(2))]
+        );
+
+        let sent: Vec<Value> = transport.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [
+                json!({"type": "start_episode", "data":
+                    {"task": "pick the cube", "seed": 7.0, "metadata": {"k": 1.0}}}),
+                json!({"type": "end_episode", "data": {"aborted": true}}),
+                json!({"type": "start_episode", "data": {}}),
+            ]
+        );
+
+        // An unknown key, or a field of the wrong type, is refused before
+        // anything is sent.
+        for bad in [r#"{"task": "x", "speed": 2}"#, r#"{"seed": "7"}"#, "[]"] {
+            let bad = CString::new(bad).unwrap();
+            episode = 99;
+            assert_eq!(
+                reactor_robot_start_episode(robot, bad.as_ptr(), &mut episode, &mut error),
+                REACTOR_ROBOT_INVALID_ARGUMENT
+            );
+            assert!(!take_message(error).is_empty());
+            error = ptr::null_mut();
+            assert_eq!(episode, 99);
+        }
+        assert_eq!(transport.sent.lock().unwrap().len(), 3);
+        assert_eq!(
+            reactor_robot_start_episode(
+                ptr::null_mut(),
+                ptr::null(),
+                &mut episode,
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_end_episode(robot, 2, 0, ptr::null_mut(), ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
 }
 
 #[test]
@@ -629,6 +782,7 @@ fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
     let transport = Arc::new(PolicyTransport {
         events: tx,
         sent: Mutex::default(),
+        episodes: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
