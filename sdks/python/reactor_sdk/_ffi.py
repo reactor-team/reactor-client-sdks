@@ -414,6 +414,7 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
 OPERATOR_FUNCTIONS = (
     "reactor_operator_connect",
     "reactor_operator_watch",
+    "reactor_operator_on_actions",
     "reactor_operator_destroy",
 )
 
@@ -442,7 +443,13 @@ def _bind_operator(lib: ctypes.CDLL) -> None:
         string_out,  # watched_json_out (NULL = not wanted)
         string_out,  # error_out
     ]
-    # Always 0 (see reactor_ffi.h).
+    lib.reactor_operator_on_actions.restype = ctypes.c_int
+    lib.reactor_operator_on_actions.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_void_p,  # callback (OPERATOR_ON_ACTIONS_FN, NULL = stop delivery)
+        ctypes.c_void_p,  # user_data
+    ]
+    # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
     lib.reactor_operator_destroy.restype = ctypes.c_int
     lib.reactor_operator_destroy.argtypes = [ctypes.c_void_p]
 
@@ -721,6 +728,45 @@ class ReactorRobotActions(ctypes.Structure):
 
 # (const ReactorRobotActions*, void*) -> void
 ROBOT_ON_ACTIONS_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotActions), ctypes.c_void_p)
+
+
+class ReactorViewFrame(ctypes.Structure):
+    """A frame of a watched camera's view, inside `ReactorOperatorActions`.
+
+    Borrowed for the duration of the callback.
+    """
+
+    _fields_ = [
+        ("track", ctypes.c_char_p),  # the camera's name
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("data", ctypes.POINTER(ctypes.c_uint8)),  # BGRA, `len` bytes
+        ("len", ctypes.c_size_t),
+        ("capture_time_us", ctypes.c_int64),
+    ]
+
+
+class ReactorOperatorActions(ctypes.Structure):
+    """A step's actions joined to the frames of the capture it observed, as
+    `reactor_operator_on_actions` hands them over.
+
+    Borrowed for the duration of the callback: every pointer in it is invalid
+    once the callback returns.
+    """
+
+    _fields_ = [
+        ("actions", ReactorRobotActions),
+        ("frames", ctypes.POINTER(ReactorViewFrame)),  # `frame_count`, or NULL
+        ("frame_count", ctypes.c_size_t),
+        ("missing", ctypes.POINTER(ctypes.c_char_p)),  # `missing_count`, or NULL
+        ("missing_count", ctypes.c_size_t),
+    ]
+
+
+# (const ReactorOperatorActions*, void*) -> void
+OPERATOR_ON_ACTIONS_FN = ctypes.CFUNCTYPE(
+    None, ctypes.POINTER(ReactorOperatorActions), ctypes.c_void_p
+)
 
 
 class ReactorCallbacks(ctypes.Structure):

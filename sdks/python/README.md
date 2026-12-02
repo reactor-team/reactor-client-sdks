@@ -491,6 +491,19 @@ op.close()                                        # leaves; the session goes on
   any other name must be an output and resumes it. Everything else is paused,
   including what an earlier `watch` resumed; `watch([])` pauses everything. A
   name that is neither raises `UnknownTrackError` and changes nothing.
+- `actions()` is an async iterator over each step's actions as `OperatorActions`,
+  in the order they arrived; `on_actions(cb)` takes a callback instead, run on
+  your event loop or on the thread that calls `dispatch()`. Each one carries
+  `frames`, the frame of every watched camera with the capture's
+  `capture_time_us`, looked up among that view's last two seconds of frames
+  (`frame_window_ms` on `connect`), and `missing`, the watched cameras whose
+  frame was lost, never arrived or is too old.
+
+```python
+async for a in op.actions():
+    frame = a.frames.get("scene")                 # the frame the step observed
+    print(a.step, a.chunk[0], a.missing)
+```
 
 ## Samples
 
