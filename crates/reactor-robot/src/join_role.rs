@@ -1,0 +1,235 @@
+//! The role a client plays in a robot session, and the commands it may send.
+//!
+//! Every connection of a robot policy's session plays one role. A client takes
+//! its role with the built-in `join` command, and the model answers with
+//! `joined`: the role, whether it drives the policy, and the commands that
+//! role may send, by name:
+//!
+//! ```text
+//! {"type": "join",   "data": {"role": "robot"}}
+//! {"type": "joined", "data": {"role": "robot", "step": true, "commands": ["observe", ...]}}
+//! ```
+//!
+//! A [`Robot`](crate::Robot) joins as [`ROBOT_ROLE`] and an
+//! [`Operator`](crate::Operator) as [`OPERATOR_ROLE`], each as soon as it is
+//! connected. Each then sends only the commands its `joined` listed: any other
+//! is refused before it leaves, with [`CommandError::NotAllowed`], rather than
+//! by the model.
+
+use reactor_core::error::CoreError;
+use reactor_core::reactor::Reactor;
+use serde_json::{json, Value};
+
+/// The built-in command a client takes its role with.
+pub const JOIN: &str = "join";
+
+/// The message the model answers `join` with.
+pub const JOINED: &str = "joined";
+
+/// The role of the robot itself: it sends the camera frames and the stamped
+/// state.
+pub const ROBOT_ROLE: &str = "robot";
+
+/// The role of anyone else on the session: a viewer, a teleoperator, an
+/// evaluation script.
+pub const OPERATOR_ROLE: &str = "operator";
+
+/// The model's answer to `join`: the role the client plays, and what it may
+/// send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    /// The role the client plays from now on.
+    pub role: String,
+    /// Whether the role drives the policy: sends the robot's captures and its
+    /// `observe` state.
+    pub step: bool,
+    /// The commands the role may send, by name, in the order of the model's
+    /// contract. The model refuses any other.
+    pub commands: Vec<String>,
+}
+
+impl Joined {
+    /// Reads `joined` out of the reply to `join`, `{"type": "joined", "data":
+    /// {...}}`.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinError::Malformed`] when the reply is missing, is another message,
+    /// or lacks `role`, `step` or `commands`, or one of them has the wrong
+    /// type.
+    pub fn parse(reply: Option<&Value>) -> Result<Joined, JoinError> {
+        let malformed = |why: String| JoinError::Malformed(why);
+        let reply = reply.ok_or_else(|| malformed("join got no reply".into()))?;
+        let kind = reply.get("type").and_then(Value::as_str);
+        if kind != Some(JOINED) {
+            return Err(malformed(format!(
+                "join was answered with {kind:?}, not {JOINED:?}"
+            )));
+        }
+        let data = reply
+            .get("data")
+            .and_then(Value::as_object)
+            .ok_or_else(|| malformed("joined carries no data".into()))?;
+        let role = data
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed("joined needs role, a string".into()))?;
+        let step = data
+            .get("step")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| malformed("joined needs step, a boolean".into()))?;
+        let commands = data
+            .get("commands")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                malformed("joined needs commands, a list of names; the model is too old".into())
+            })?
+            .iter()
+            .map(|c| c.as_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| malformed("joined commands must all be strings".into()))?;
+        Ok(Joined {
+            role: role.to_string(),
+            step,
+            commands,
+        })
+    }
+
+    /// Whether the role may send `command`.
+    pub fn allows(&self, command: &str) -> bool {
+        self.commands.iter().any(|c| c == command)
+    }
+}
+
+/// Why a client could not take its role.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError {
+    /// The model refused `join`, or the request failed: a model that is no
+    /// robot policy has no `join` command, and one whose roles do not include
+    /// the role asked for refuses it with `unknown_role`.
+    #[error("join failed: {0}")]
+    Core(#[from] CoreError),
+    /// The model's answer was not a `joined` this SDK can read.
+    #[error("joined is malformed: {0}")]
+    Malformed(String),
+    /// The model gave the client another role than the one it asked for.
+    #[error("joined as {got:?}, not as {wanted:?}")]
+    WrongRole {
+        /// The role asked for.
+        wanted: String,
+        /// The role the model gave.
+        got: String,
+    },
+}
+
+/// Why a command was not sent.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    /// Before the client joined, or once its session is gone.
+    #[error("not connected")]
+    NotConnected,
+    /// The client's role may not send the command: its `joined` did not list
+    /// it. Nothing was sent.
+    #[error("role {role:?} may not send {command:?}; it may send {allowed:?}")]
+    NotAllowed {
+        /// The command asked for.
+        command: String,
+        /// The client's role.
+        role: String,
+        /// The commands the role may send.
+        allowed: Vec<String>,
+    },
+    /// The command was sent and the request failed, or the model refused it.
+    #[error(transparent)]
+    Core(#[from] CoreError),
+}
+
+/// Sends `join` as `role` on `reactor`'s session and reads the answer.
+///
+/// # Errors
+///
+/// See [`JoinError`].
+pub(crate) async fn join(reactor: &Reactor, role: &str) -> Result<Joined, JoinError> {
+    let reply = reactor
+        .send_command(JOIN, json!({ "role": role }), None)
+        .await?;
+    let joined = Joined::parse(reply.as_ref())?;
+    if joined.role != role {
+        return Err(JoinError::WrongRole {
+            wanted: role.to_string(),
+            got: joined.role,
+        });
+    }
+    Ok(joined)
+}
+
+/// Sends `command` with `data` on `reactor`'s session, if `joined` lists it,
+/// and returns the model's reply, if any.
+///
+/// `join` itself is never sent again: a client keeps the role it connected
+/// with.
+///
+/// # Errors
+///
+/// See [`CommandError`].
+pub(crate) async fn send_allowed(
+    reactor: &Reactor,
+    joined: Option<Joined>,
+    command: &str,
+    data: Value,
+) -> Result<Option<Value>, CommandError> {
+    let joined = joined.ok_or(CommandError::NotConnected)?;
+    if command == JOIN || !joined.allows(command) {
+        return Err(CommandError::NotAllowed {
+            command: command.to_string(),
+            role: joined.role,
+            allowed: joined.commands,
+        });
+    }
+    Ok(reactor.send_command(command, data, None).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(data: Value) -> Value {
+        json!({"type": "joined", "data": data})
+    }
+
+    #[test]
+    fn reads_the_role_its_step_and_its_commands_in_order() {
+        let joined = Joined::parse(Some(&reply(json!({
+            "role": "operator",
+            "step": false,
+            "commands": ["set_task", "join", "get_robot_status"],
+        }))))
+        .unwrap();
+        assert_eq!(joined.role, "operator");
+        assert!(!joined.step);
+        assert_eq!(joined.commands, ["set_task", "join", "get_robot_status"]);
+        assert!(joined.allows("set_task"));
+        assert!(!joined.allows("observe"));
+    }
+
+    #[test]
+    fn an_answer_without_commands_or_of_another_shape_is_malformed() {
+        let cases = [
+            None,
+            Some(json!({"type": "robot_status", "data": {}})),
+            Some(json!({"type": "joined"})),
+            Some(reply(json!({"step": true, "commands": []}))),
+            Some(reply(json!({"role": "robot", "commands": []}))),
+            Some(reply(json!({"role": "robot", "step": true}))),
+            Some(reply(
+                json!({"role": "robot", "step": true, "commands": [1]}),
+            )),
+        ];
+        for case in cases {
+            assert!(
+                matches!(Joined::parse(case.as_ref()), Err(JoinError::Malformed(_))),
+                "{case:?}"
+            );
+        }
+    }
+}

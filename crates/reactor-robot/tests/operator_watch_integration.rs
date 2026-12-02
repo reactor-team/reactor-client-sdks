@@ -7,6 +7,8 @@
 //! the runtime does. Like the runtime, it starts every output paused and sends
 //! media on an output only once the client resumes it.
 
+mod support;
+
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -203,7 +205,8 @@ impl PeerTransport for Connection {
         Ok(())
     }
 
-    fn send_data(&self, _: &[u8], _: bool) -> Result<(), CoreError> {
+    fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
+        support::answer_join(&self.events, payload);
         Ok(())
     }
 

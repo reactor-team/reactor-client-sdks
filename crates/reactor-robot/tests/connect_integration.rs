@@ -7,6 +7,8 @@
 //! only once a client resumes it, so a robot that resumes nothing receives
 //! nothing.
 
+mod support;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -210,7 +212,8 @@ impl PeerTransport for EchoTransport {
         Ok(())
     }
 
-    fn send_data(&self, _: &[u8], _: bool) -> Result<(), CoreError> {
+    fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
+        support::answer_join(&self.events, payload);
         Ok(())
     }
 
