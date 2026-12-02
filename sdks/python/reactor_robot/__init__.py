@@ -17,6 +17,11 @@ stamp of the capture it answers. Example::
                 robot.send(cap)
             robot.dispatch(timeout=0.05)
 
+`send` returns a future of that capture's actions, and `send_observation`
+does a capture and its send in one call::
+
+    actions = robot.send_observation({"scene": image}, {"joints": q}).result(timeout=1)
+
 A call that goes over the network returns a `RobotFuture`, awaited from async
 code or blocked on with ``result(timeout)``, and cancelled with ``cancel()``;
 no call has a blocking and an async twin. `Robot.connect` is one, and tries
@@ -77,6 +82,7 @@ from ._operator import Operator, OperatorActions, OperatorEpisode, ViewFrame
 from ._robot import (
     Actions,
     Capture,
+    CaptureSkippedError,
     Episode,
     EpisodeEnded,
     EpisodeRecording,
@@ -114,6 +120,7 @@ __all__ = [
     "MediaReceived",
     "now_us",
     "RobotError",
+    "CaptureSkippedError",
     "InvalidArgumentError",
     "NotConnectedError",
     "UnknownCameraError",
