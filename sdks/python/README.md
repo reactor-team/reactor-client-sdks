@@ -477,6 +477,48 @@ with Robot("my-policy", api_key="...") as robot:   # connects; closes on the way
 - `send()` consumes the capture, whether or not it succeeds. Leaving the `with`
   block closes it to more frames; leaving it on an exception releases it unsent.
 
+Or let the SDK run the loop. Register what to read, as calls or decorators, and
+`run()` ticks at a fixed rate, one stamp per tick, reading every camera and the
+state in parallel:
+
+```python
+robot = Robot("my-policy", api_key="...", hz=30)
+
+@robot.camera("scene")
+def scene():
+    return camera.read()                   # (height, width, 3) uint8 RGB, or None
+
+@robot.state
+def state():
+    return {"joints": arm.joints()}
+
+@robot.on_actions
+def act(actions):
+    arm.play(actions.chunk)
+
+robot.set(task_description="pick the cube")
+robot.run()                                # connects, runs until Ctrl-C, closes
+
+# or all in one call
+Robot("my-policy", api_key="...", hz=30, cameras={"scene": camera.read},
+      state=state, on_actions=act).run()
+```
+
+- The ticks never drift: tick `n` is due at `start + n / hz`, and those the loop
+  falls a whole period behind on are skipped. `hz` defaults to the rate the model
+  states.
+- Each reader runs on a thread of its own and has half a period to return; what is
+  late is left out of that tick, and a reader that raises is logged and asked again
+  at the next one. `run_stats` counts what each did.
+- A camera with a reader must be one the model declares and the robot publishes:
+  `connect()` fails with `UnknownCameraError`, naming the camera and the ones it
+  could be. `cameras={...}` publishes just the cameras it names.
+- `robot.set(**fields)` sets each field as the model's `set_<field>` command, at
+  every connect, before the cameras are published, and at once while connected. A
+  field the model does not have fails the connect.
+- `run()` runs the actions callback on its own thread, as `dispatch()` does. Ctrl-C
+  stops the run and is raised again. From async code, use `start()` and `stop()`.
+
 Each attempt at a task runs as an episode, for the length of a `with` (or
 `async with`) block:
 

@@ -85,6 +85,10 @@ expects the model to return. `test_operator_e2e.py` adds a
 camera's view, against the same model, which must show the camera on
 `scene_view`.
 
+`test_robot_run_e2e.py` builds a `Robot` in one call, with a reader for `scene`
+and one for the state, and has `run()` tick against the same model until enough
+actions came back: each frame must pair with the state of its own tick.
+
 `test_operator_episodes_e2e.py` has an operator end the episode a robot runs,
 and start and end one of its own, against a variant of the reference policy
 whose episodes a client starts, `reactor/robot-echo-episodes` by default; point
