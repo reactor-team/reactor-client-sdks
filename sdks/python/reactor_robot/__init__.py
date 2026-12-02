@@ -20,6 +20,12 @@ stamp of the capture it answers. Example::
     finally:
         robot.close()
 
+Each attempt at a task runs as an episode; leaving the block on an exception
+ends it as aborted, and no chunk of another episode reaches the callback::
+
+    with robot.episode(task="pick the cube", seed=7) as ep:
+        ...
+
 An `Operator` joins the session a robot started and watches what the model
 shows: a camera by its name, which resumes the camera's view
 (``<camera>_view``), or any other output. Everything else stays paused::
@@ -38,6 +44,8 @@ from ._operator import Operator, OperatorActions, ViewFrame
 from ._robot import (
     Actions,
     Capture,
+    Episode,
+    EpisodeScope,
     InvalidArgumentError,
     MediaReceived,
     NotConnectedError,
@@ -55,6 +63,8 @@ __all__ = [
     "ViewFrame",
     "Capture",
     "Actions",
+    "Episode",
+    "EpisodeScope",
     "MediaReceived",
     "now_us",
     "RobotError",

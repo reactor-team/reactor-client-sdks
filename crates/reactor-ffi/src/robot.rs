@@ -29,7 +29,8 @@ use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
-    Actions, Capture, CaptureError, Clock, Image, Mode, Robot, RobotConfig, RobotError, SendError,
+    Actions, Capture, CaptureError, Clock, EpisodeError, EpisodeStart, Image, Mode, Robot,
+    RobotConfig, RobotError, SendError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -134,6 +135,9 @@ pub struct ReactorRobotActions {
     pub generate_ms: f64,
     /// Milliseconds from the runtime receiving the capture to sending the chunk.
     pub observation_age_ms: f64,
+    /// The episode the step ran in, numbered from 1 in the session; 0 from a
+    /// model that runs no episodes.
+    pub episode_id: u64,
 }
 
 /// The callback actions are handed to.
@@ -226,6 +230,15 @@ fn send_failure(error: SendError) -> Failure {
         SendError::NotConnected => REACTOR_ROBOT_NOT_CONNECTED,
         SendError::UnknownCamera { .. } => REACTOR_ROBOT_UNKNOWN_CAMERA,
         SendError::Core(_) => REACTOR_ROBOT_CORE_ERROR,
+    };
+    (status, error.to_string())
+}
+
+fn episode_failure(error: EpisodeError) -> Failure {
+    use reactor_robot::CommandError;
+    let status = match error {
+        EpisodeError::Command(CommandError::NotConnected) => REACTOR_ROBOT_NOT_CONNECTED,
+        _ => REACTOR_ROBOT_CORE_ERROR,
     };
     (status, error.to_string())
 }
@@ -640,6 +653,132 @@ pub unsafe extern "C" fn reactor_robot_send(
     }
 }
 
+/// What [`reactor_robot_start_episode`] reads from its JSON.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartConfig {
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    seed: Option<i64>,
+    #[serde(default)]
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl StartConfig {
+    fn parse(raw: &str) -> Result<EpisodeStart, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| format!("episode start is not JSON: {e}"))?;
+        if !value.is_object() {
+            return Err("episode start must be a JSON object".into());
+        }
+        let config: StartConfig = serde_json::from_value(value)
+            .map_err(|e| format!("episode start is not valid: {e}"))?;
+        Ok(EpisodeStart {
+            task: config.task,
+            seed: config.seed,
+            metadata: config.metadata,
+        })
+    }
+}
+
+/// Start an episode of `robot`, and store its id in `*episode_id_out`.
+///
+/// `start_json` is null, for an episode with nothing asked of it, or a JSON
+/// object: `task` (string), `seed` (integer) and `metadata` (object), each
+/// optional. An unknown key is refused. Blocks until the model announced the
+/// episode. From then on until it ends, the actions callback gets only chunks
+/// computed in it: one of an earlier episode still on its way is dropped.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `episode_id_out`,
+/// or a `start_json` that does not parse. `REACTOR_ROBOT_NOT_CONNECTED`
+/// before the robot joined its session. `REACTOR_ROBOT_CORE_ERROR` when the
+/// robot's role may not start episodes, the model refused it (an episode
+/// already runs, or a field it cannot take), or it announced no episode.
+/// `*episode_id_out` is untouched on error.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `start_json` must be null or a
+/// NUL-terminated string. `episode_id_out` and `error_out` must be null or
+/// writable. Must not be called from a thread of this library's async
+/// runtime, nor from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_start_episode(
+    robot: *mut ReactorRobot,
+    start_json: *const c_char,
+    episode_id_out: *mut u64,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        if episode_id_out.is_null() {
+            return Err(invalid("episode_id_out is null"));
+        }
+        let start = if start_json.is_null() {
+            EpisodeStart::default()
+        } else {
+            StartConfig::parse(required_str(start_json, "start_json")?).map_err(invalid)?
+        };
+        let episode = runtime()
+            .block_on(robot.robot.start_episode(&start))
+            .map_err(episode_failure)?;
+        *episode_id_out = episode.id;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// End episode `episode_id` of `robot`, as aborted when `aborted` is not 0,
+/// if it still runs.
+///
+/// Stores 1 in `*ended_out` when this call ended it, and 0 when it no longer
+/// ran: it already ended by the model's step limit, another client or a
+/// reset. Nothing is sent then, so an episode another client started since is
+/// never ended in its place. Blocks until the model announced the end; once
+/// this returns, the actions callback gets no chunk of the episode.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `ended_out`.
+/// `REACTOR_ROBOT_NOT_CONNECTED` before the robot joined its session.
+/// `REACTOR_ROBOT_CORE_ERROR` when the robot's role may not end episodes,
+/// the model refused it, or it announced no end. `*ended_out` is untouched
+/// on error.
+///
+/// # Safety
+///
+/// As [`reactor_robot_start_episode`]; `ended_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_end_episode(
+    robot: *mut ReactorRobot,
+    episode_id: u64,
+    aborted: c_int,
+    ended_out: *mut c_int,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        if ended_out.is_null() {
+            return Err(invalid("ended_out is null"));
+        }
+        let ended = runtime()
+            .block_on(robot.robot.end_episode(episode_id, aborted != 0))
+            .map_err(episode_failure)?;
+        *ended_out = c_int::from(ended.is_some());
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
 /// The C view of `actions`, with the storage its pointers point into.
 pub(crate) struct ActionsView {
     names: Option<(Vec<CString>, Vec<*const c_char>)>,
@@ -678,6 +817,7 @@ impl ActionsView {
             extra_json: self.extra.as_ptr(),
             generate_ms: actions.generate_ms,
             observation_age_ms: actions.observation_age_ms,
+            episode_id: actions.episode_id.unwrap_or(0),
         }
     }
 }

@@ -35,6 +35,11 @@
 //! how long a capture took to become actions
 //! ([`clock_offset`](crate::clock_offset)).
 //!
+//! A robot runs its attempts at a task as episodes, started with
+//! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
+//! chunk names the episode it was computed in, and a robot never hands on a
+//! chunk of an episode other than the one running ([`episode`](crate::episode)).
+//!
 //! A recorded robot can be played back to a model at its original rate and
 //! stamps, with faults injected on the way, to see what the model makes of a
 //! late camera, lost frames, a clock jump or a link that drops
@@ -45,6 +50,7 @@ pub mod capture;
 pub mod clock;
 pub mod clock_offset;
 pub mod config;
+pub mod episode;
 pub mod join;
 pub mod join_role;
 pub mod operator;
@@ -63,6 +69,10 @@ pub use clock_offset::{
     ClockOffset, ClockOffsetError, ClockOffsetEstimator, OffsetSample, OFFSET_ROUNDS, OFFSET_WINDOW,
 };
 pub use config::{Mode, RobotConfig};
+pub use episode::{
+    Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeState,
+    EpisodeTracker, EPISODE_ANNOUNCE_TIMEOUT,
+};
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
 pub use operator::{
