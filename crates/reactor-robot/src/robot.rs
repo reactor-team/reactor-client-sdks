@@ -13,6 +13,7 @@ use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps};
 use reactor_core::state::ReactorStatus;
 use reactor_core::SharedPeer;
 
+use crate::actions::{Actions, ActionsDelivery};
 use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::config::RobotConfig;
@@ -50,6 +51,8 @@ pub struct Robot {
     clock: Clock,
     /// One send queue per published camera, while connected.
     queues: Mutex<Option<FrameQueues>>,
+    /// The thread that hands the policy's actions to the robot.
+    actions: ActionsDelivery,
 }
 
 impl Robot {
@@ -57,12 +60,14 @@ impl Robot {
     pub fn new(deps: ReactorDeps, config: RobotConfig) -> Self {
         let peer = deps.peer.clone();
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
+        let actions = ActionsDelivery::start(reactor.subscribe());
         Self {
             reactor,
             peer,
             config,
             clock: Clock::new(),
             queues: Mutex::new(None),
+            actions,
         }
     }
 
@@ -157,6 +162,23 @@ impl Robot {
             .as_ref()
             .map(FrameQueues::stats)
             .unwrap_or_default()
+    }
+
+    /// Sets the callback that receives the policy's [`Actions`], replacing
+    /// the one set before.
+    ///
+    /// The callback runs on one thread of the SDK, never the caller's, once
+    /// for each `actions` message, in the order they arrived; one call ends
+    /// before the next begins. It holds that thread while it runs, so actions
+    /// that arrive meanwhile wait their turn: a callback that must do slow
+    /// work hands it off. Actions that arrive while no callback is set are
+    /// dropped. A malformed `actions` message, and `actions_failed` for a
+    /// step whose policy failed, are logged and never reach the callback.
+    ///
+    /// The callback may be set before [`Robot::connect`], and stays set across
+    /// connections.
+    pub fn on_actions(&self, callback: impl Fn(Actions) + Send + Sync + 'static) {
+        self.actions.set(Arc::new(callback));
     }
 
     /// The session this robot is connected to, if any.

@@ -1440,6 +1440,7 @@ name = "reactor-robot"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "log",
  "prost",
  "reactor-core",
  "serde_json",
