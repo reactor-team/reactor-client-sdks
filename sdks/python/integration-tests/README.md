@@ -77,6 +77,11 @@ REACTOR_LOCAL=true REACTOR_API_URL=http://localhost:8080 REACTOR_MODEL_NAME=my-m
   uv run --group dev pytest integration-tests/tests -v
 ```
 
+`test_robot_streamed_e2e.py` drives `reactor_robot.Robot` instead, against
+the reference robot policy, `reactor/robot-echo` by default; point it at
+another with `REACTOR_ROBOT_MODEL_NAME`. Its module docstring says what it
+expects the model to return.
+
 `REACTOR_LOCAL=true` skips auth entirely (`Reactor(local=True)`'s own docs:
 "relaxes TLS verification and skips auth") — the same permanent gap the JS
 suite documents: nothing here can exercise the API-key-to-JWT exchange or an
