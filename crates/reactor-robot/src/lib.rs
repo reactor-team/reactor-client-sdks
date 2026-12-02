@@ -34,6 +34,11 @@
 //! between its clock and the runtime's, and reports it, so the model can tell
 //! how long a capture took to become actions
 //! ([`clock_offset`](crate::clock_offset)).
+//!
+//! A recorded robot can be played back to a model at its original rate and
+//! stamps, with faults injected on the way, to see what the model makes of a
+//! late camera, lost frames, a clock jump or a link that drops
+//! ([`replay`](crate::replay)).
 
 pub mod actions;
 pub mod capture;
@@ -43,6 +48,7 @@ pub mod config;
 pub mod join;
 pub mod join_role;
 pub mod operator;
+pub mod replay;
 pub mod robot;
 pub mod send;
 pub mod status;
