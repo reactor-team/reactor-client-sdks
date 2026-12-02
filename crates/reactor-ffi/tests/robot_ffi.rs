@@ -39,15 +39,17 @@ use reactor_core::runtime::TokioPlatform;
 use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_ffi::robot::{
     connect_with_deps, connect_with_media, MediaReceived, REACTOR_PIXEL_FORMAT_RGB8,
-    REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_OK, REACTOR_ROBOT_UNKNOWN_CAMERA,
+    REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK,
+    REACTOR_ROBOT_UNKNOWN_CAMERA,
 };
 use reactor_ffi::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
-    reactor_capture_time_us, reactor_free_string, reactor_robot_capture_begin,
-    reactor_robot_clock_now_us, reactor_robot_connect, reactor_robot_destroy,
-    reactor_robot_end_episode, reactor_robot_media_received, reactor_robot_on_actions,
-    reactor_robot_send, reactor_robot_session_id, reactor_robot_start_episode, ReactorRobot,
-    ReactorRobotActions,
+    reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
+    reactor_free_string, reactor_robot_capture_begin, reactor_robot_clock_now_us,
+    reactor_robot_connect, reactor_robot_destroy, reactor_robot_end_episode,
+    reactor_robot_episode_run, reactor_robot_media_received, reactor_robot_on_actions,
+    reactor_robot_send, reactor_robot_session_id, reactor_robot_start_episode, ReactorEpisodeRun,
+    ReactorRobot, ReactorRobotActions,
 };
 use reactor_robot::RobotConfig;
 use serde_json::{json, Value};
@@ -548,6 +550,94 @@ fn episodes_start_and_end_through_the_c_abi_and_a_chunk_of_another_is_dropped() 
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
         assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+/// Waits on `run` on a thread of its own, as a host does while it keeps
+/// sending, and returns the status and the result or error message.
+fn wait_on(run: *mut ReactorEpisodeRun) -> thread::JoinHandle<(c_int, String)> {
+    let run = run as usize;
+    thread::spawn(move || unsafe {
+        let run = run as *mut ReactorEpisodeRun;
+        let (mut result, mut error): (*mut c_char, *mut c_char) =
+            (ptr::null_mut(), ptr::null_mut());
+        let status = reactor_episode_run_wait(run, &mut result, &mut error);
+        reactor_episode_run_free(run);
+        let text = if status == REACTOR_ROBOT_OK {
+            take_message(result)
+        } else {
+            take_message(error)
+        };
+        (status, text)
+    })
+}
+
+#[test]
+fn an_episode_runs_through_the_c_abi_until_its_max_steps() {
+    let (robot, transport) = connected();
+    let seen = Box::new(Seen::default());
+    let user_data = &*seen as *const Seen as *mut c_void;
+    unsafe {
+        assert_eq!(
+            reactor_robot_on_actions(robot, Some(record), user_data),
+            REACTOR_ROBOT_OK
+        );
+        let mut episode = 0_u64;
+        let mut error: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_start_episode(robot, ptr::null(), &mut episode, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        let waiting = wait_on(reactor_robot_episode_run(robot, episode, 2));
+        for step in 0..2 {
+            let mut message = actions(step);
+            message["data"]["episode_id"] = json!(episode);
+            transport.broadcast(message);
+        }
+        let (status, result) = waiting.join().unwrap();
+        assert_eq!(status, REACTOR_ROBOT_OK, "{result}");
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["episode_id"], json!(episode));
+        assert_eq!(result["outcome"], json!("end_episode"));
+        assert_eq!(result["reached_max_steps"], json!(true));
+        assert!(result["steps"].is_u64() && result["duration_ms"].is_f64());
+        assert_eq!(seen.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            transport.sent.lock().unwrap().last().unwrap(),
+            &json!({"type": "end_episode", "data": {}})
+        );
+
+        // An episode that is not the newest to run or end is refused.
+        let waiting = wait_on(reactor_robot_episode_run(robot, 9, -1));
+        assert_eq!(waiting.join().unwrap().0, REACTOR_ROBOT_INVALID_ARGUMENT);
+
+        assert!(reactor_robot_episode_run(ptr::null_mut(), 1, -1).is_null());
+        let mut result: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            reactor_episode_run_wait(ptr::null_mut(), &mut result, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        reactor_episode_run_free(ptr::null_mut());
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn destroy_ends_the_wait_on_a_running_episode() {
+    let (robot, _transport) = connected();
+    unsafe {
+        let mut episode = 0_u64;
+        let mut error: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_start_episode(robot, ptr::null(), &mut episode, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        let waiting = wait_on(reactor_robot_episode_run(robot, episode, -1));
+        thread::sleep(Duration::from_millis(20));
+        assert!(!waiting.is_finished());
+        assert_eq!(reactor_robot_destroy(robot), 0);
+        let (status, message) = waiting.join().unwrap();
+        assert_eq!(status, REACTOR_ROBOT_NOT_CONNECTED, "{message}");
     }
 }
 

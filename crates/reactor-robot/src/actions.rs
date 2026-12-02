@@ -385,8 +385,9 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// `actions_failed` are logged and not handed on. Each episode boundary is
 /// told to the episode tracker as it comes, and actions the tracker does not
 /// admit, of an episode that ended or of one before the running one, are
-/// dropped. A callback that panics is logged and delivery goes on with the
-/// next message. The thread ends when the core client is dropped.
+/// dropped; those it admits are counted as steps of their episode. A callback
+/// that panics is logged and delivery goes on with the next message. The
+/// thread ends when the core client is dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     episodes: Arc<EpisodeTracker>,
@@ -460,8 +461,14 @@ fn deliver(
             Some(Ok(PolicyMessage::Actions(actions))) => {
                 // Taken out of the lock, so the callback may set another.
                 let current = callback.lock().unwrap().clone();
+                let episode_id = actions.episode_id;
                 if let Some(current) = current {
                     call_guarded(&current, actions);
+                }
+                // Counted once the callback returned, so a robot waiting for
+                // an episode's last step finds it played.
+                if let Some(id) = episode_id {
+                    episodes.count_step(id);
                 }
             }
             Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(
