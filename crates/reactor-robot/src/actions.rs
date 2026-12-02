@@ -394,6 +394,7 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Option<ActionsCallback>>>,
+    newest_step: Arc<Mutex<Option<u64>>>,
     episodes: Arc<EpisodeTracker>,
     pending: Arc<PendingCaptures>,
 }
@@ -408,11 +409,13 @@ impl ActionsDelivery {
     pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
         let player = Arc::new(Mutex::new(None));
+        let newest_step = Arc::new(Mutex::new(None));
         let episodes = Arc::new(EpisodeTracker::default());
         let pending = Arc::new(PendingCaptures::default());
         let slots = Slots {
             callback: Arc::clone(&callback),
             player: Arc::clone(&player),
+            newest_step: Arc::clone(&newest_step),
         };
         let tracker = Arc::clone(&episodes);
         let captures = Arc::clone(&pending);
@@ -423,6 +426,7 @@ impl ActionsDelivery {
         ActionsDelivery {
             callback,
             player,
+            newest_step,
             episodes,
             pending,
         }
@@ -452,12 +456,26 @@ impl ActionsDelivery {
     pub fn set_player(&self, player: ActionsCallback) {
         *self.player.lock().unwrap() = Some(player);
     }
+
+    /// The step of the newest chunk handed on since [`ActionsDelivery::forget_steps`],
+    /// if any.
+    pub fn newest_step(&self) -> Option<u64> {
+        *self.newest_step.lock().unwrap()
+    }
+
+    /// Forgets the steps handed on, for a new session, whose steps count
+    /// from 0 again.
+    pub fn forget_steps(&self) {
+        self.newest_step.lock().unwrap().take();
+    }
 }
 
 /// What the actions thread hands each chunk to.
 struct Slots {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Option<ActionsCallback>>>,
+    /// The step of the newest chunk handed on.
+    newest_step: Arc<Mutex<Option<u64>>>,
 }
 
 /// The actions thread: one event at a time, until the core client is gone.
@@ -494,6 +512,7 @@ fn deliver(
             }
             Some(Ok(PolicyMessage::Actions(actions))) => {
                 pending.answer(&actions);
+                *slots.newest_step.lock().unwrap() = Some(actions.step);
                 // Taken out of the lock, so the callback may set another.
                 let player = slots.player.lock().unwrap().clone();
                 if let Some(player) = player {

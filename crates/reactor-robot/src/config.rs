@@ -39,6 +39,12 @@ pub struct RobotConfig {
     pub cameras: Vec<String>,
     /// Talk to a local runtime's HTTP API instead of the coordinator.
     pub local: bool,
+    /// Report each chunk [`Robot::execute`](crate::Robot::execute) played to
+    /// the model with `executed`, as soon as every row of it was reached.
+    /// On by default; off, the robot reports with
+    /// [`Robot::executed`](crate::Robot::executed) itself, or not at all
+    /// ([`executed`](crate::executed)).
+    pub auto_executed: bool,
 }
 
 impl RobotConfig {
@@ -50,6 +56,7 @@ impl RobotConfig {
             mode: Mode::Streamed,
             cameras: Vec::new(),
             local: false,
+            auto_executed: true,
         }
     }
 
@@ -72,6 +79,13 @@ impl RobotConfig {
     /// Talks to a local runtime (`true`) or to the coordinator (`false`).
     pub fn with_local(mut self, local: bool) -> Self {
         self.local = local;
+        self
+    }
+
+    /// Reports each chunk [`Robot::execute`](crate::Robot::execute) played
+    /// (`true`, the default), or leaves the reports to the caller (`false`).
+    pub fn with_auto_executed(mut self, auto_executed: bool) -> Self {
+        self.auto_executed = auto_executed;
         self
     }
 
@@ -111,6 +125,8 @@ mod tests {
         assert!(config.cameras.is_empty());
         assert_eq!(config.mode, Mode::Streamed);
         assert!(!config.local);
+        assert!(config.auto_executed);
+        assert!(!config.clone().with_auto_executed(false).auto_executed);
         let config = config.with_cameras(["scene", "wrist"]);
         assert_eq!(config.cameras, ["scene", "wrist"]);
     }
