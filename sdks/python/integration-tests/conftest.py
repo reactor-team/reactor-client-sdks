@@ -91,6 +91,19 @@ _session_create_lock = asyncio.Lock()
 _last_session_create_at = 0.0
 
 
+async def pace_session_create() -> None:
+    """Wait for this process's turn to create a session, against every other
+    session creation paced here — for a client that is not a `Reactor`, such
+    as a `reactor_robot.Robot`, whose own `connect` creates one."""
+    global _last_session_create_at
+    async with _session_create_lock:
+        now = asyncio.get_running_loop().time()
+        wait = _last_session_create_at + _SESSION_CREATE_INTERVAL - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_session_create_at = asyncio.get_running_loop().time()
+
+
 async def paced_connect(client: Reactor, /, **kwargs: Any) -> None:
     """`await client.connect(**kwargs)`, paced against every other call to
     this function in the process — not just other calls on `client` itself.
@@ -99,13 +112,7 @@ async def paced_connect(client: Reactor, /, **kwargs: Any) -> None:
     existing session rather than creating a new one (see its own docstring),
     so it isn't what the quota this paces against is even counted against.
     """
-    global _last_session_create_at
-    async with _session_create_lock:
-        now = asyncio.get_running_loop().time()
-        wait = _last_session_create_at + _SESSION_CREATE_INTERVAL - now
-        if wait > 0:
-            await asyncio.sleep(wait)
-        _last_session_create_at = asyncio.get_running_loop().time()
+    await pace_session_create()
     await client.connect(**kwargs)
 
 
