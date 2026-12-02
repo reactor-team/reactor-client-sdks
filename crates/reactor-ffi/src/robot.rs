@@ -922,8 +922,10 @@ pub unsafe extern "C" fn reactor_robot_send(
     let Some(capture) = capture else {
         return fail(error_out, invalid("capture is null"));
     };
+    // The C ABI takes actions through its callback; the capture's pending
+    // actions are let go, which stops their wait.
     match robot.robot.send(capture.capture) {
-        Ok(()) => REACTOR_ROBOT_OK,
+        Ok(_) => REACTOR_ROBOT_OK,
         Err(error) => fail(error_out, send_failure(error)),
     }
 }
