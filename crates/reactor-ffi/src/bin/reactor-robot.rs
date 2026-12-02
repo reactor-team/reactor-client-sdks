@@ -407,7 +407,7 @@ fn replay_on(
     let report = replay::play(recording, schedule, &robot.clock(), |scheduled, capture| {
         let newest = scheduled.first_capture() + 1;
         sent.fetch_max(newest, Ordering::Relaxed);
-        robot.send(capture)
+        robot.send(capture).map(drop)
     })
     .map_err(|error| format!("the replay stopped: {error}"))?;
 

@@ -41,6 +41,7 @@ use crate::config::RobotConfig;
 use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeResult, EpisodeStart};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
+use crate::pending::PendingActions;
 use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
@@ -204,8 +205,15 @@ impl Robot {
     /// Never blocks on an encoder: each camera holds at most
     /// [`FRAME_QUEUE_DEPTH`](crate::send::FRAME_QUEUE_DEPTH) frames, and a
     /// frame sent to a full queue drops the oldest one waiting, counted in
-    /// [`Robot::send_stats`]. Nothing tells yet which actions answered the
-    /// capture.
+    /// [`Robot::send_stats`].
+    ///
+    /// Returns the [`PendingActions`] of the capture: the first actions the
+    /// policy computes from it, to await, to block on with
+    /// [`PendingActions::result`], or to drop when the robot takes its
+    /// actions from [`Robot::on_actions`] instead. Those actions reach that
+    /// callback all the same. A capture the model never steps on, as it
+    /// skips older ones for the newest, is told so once a newer capture is
+    /// answered; see [`pending`](crate::pending).
     ///
     /// # Errors
     ///
@@ -214,7 +222,7 @@ impl Robot {
     /// frame of a camera the robot did not publish; either way nothing of the
     /// capture was sent. [`SendError::Core`] when the data channel refused the
     /// state; the frames were queued all the same.
-    pub fn send(&self, capture: Capture) -> Result<(), SendError> {
+    pub fn send(&self, capture: Capture) -> Result<PendingActions, SendError> {
         let guard = self.queues.lock().unwrap();
         let queues = match guard.as_ref() {
             Some(queues) if self.reactor.status() == ReactorStatus::Ready => queues,
@@ -227,6 +235,8 @@ impl Robot {
             });
         }
         let capture_time_us = capture.capture_time_us();
+        // Noted before anything leaves, so no answer can come first.
+        let pending = self.actions.pending().register(capture_time_us);
         let (frames, state) = capture.into_parts();
         for frame in frames {
             queues.enqueue(frame);
@@ -235,7 +245,14 @@ impl Robot {
         if let Some(state) = state {
             send_observe(&self.peer, capture_time_us, &state)?;
         }
-        Ok(())
+        Ok(pending)
+    }
+
+    /// How many captures sent with [`Robot::send`] still wait for their
+    /// actions: those whose [`PendingActions`] is kept, not cancelled, and
+    /// not answered yet.
+    pub fn waiting_captures(&self) -> usize {
+        self.actions.pending().waiting()
     }
 
     /// What each camera's send queue has done since the robot connected: the
@@ -629,8 +646,12 @@ impl Robot {
     }
 
     /// Ends the session this robot created, or leaves the one it joined.
+    ///
+    /// Every capture still waiting for its actions ends with
+    /// [`PendingError::Disconnected`](crate::pending::PendingError::Disconnected).
     pub async fn disconnect(&self) {
         self.queues.lock().unwrap().take();
+        self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().take();
         let _ = self.reactor.disconnect(false).await;
