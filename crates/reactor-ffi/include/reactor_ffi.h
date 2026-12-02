@@ -1289,6 +1289,11 @@ void reactor_push_audio_frame(
  * actions message, in the order they arrived and one call at a time.  Every
  * callback set, and its user_data, stays callable until reactor_robot_destroy()
  * returns 0 — the same teardown rule as reactor_destroy().
+ *
+ * A robot may have the SDK run its loop: give a reader for each camera with
+ * reactor_robot_camera() and one for the state with reactor_robot_state(),
+ * then reactor_robot_start() and reactor_robot_stop().  Readers are callbacks
+ * too, kept to the same teardown rule.
  */
 
 typedef struct ReactorRobot        ReactorRobot;
@@ -1365,6 +1370,27 @@ typedef struct ReactorPendingOutcome {
 typedef void (*reactor_robot_on_pending_fn)(const ReactorPendingOutcome *outcome, void *user_data);
 
 /*
+ * A camera frame a reader hands back.  data stays the reader's own: the SDK
+ * copies it as soon as the reader returns.
+ */
+typedef struct ReactorRobotFrame {
+    uint32_t       format;   /* REACTOR_PIXEL_FORMAT_RGB8 */
+    uint32_t       width;
+    uint32_t       height;
+    const uint8_t *data;     /* width * height * 3 bytes */
+    size_t         len;      /* bytes at data */
+} ReactorRobotFrame;
+
+/* A camera's reader: fill *frame_out and return 1; 0 for no frame this tick;
+ * negative when the read failed. */
+typedef int (*reactor_robot_read_frame_fn)(ReactorRobotFrame *frame_out, void *user_data);
+
+/* The state's reader: store a NUL-terminated JSON object, kept readable until
+ * it returns, in *state_json_out and return 1; 0 for no state this tick;
+ * negative when the read failed. */
+typedef int (*reactor_robot_read_state_fn)(const char **state_json_out, void *user_data);
+
+/*
  * Start connecting a robot, without waiting, and store the pending connect in
  * *connect_out.
  *
@@ -1375,6 +1401,12 @@ typedef void (*reactor_robot_on_pending_fn)(const ReactorPendingOutcome *outcome
  *   local    bool, default false: talk to a local runtime's HTTP API
  *   cameras  array of camera track names; empty (default) = every video input
  *   mode     "streamed" (default, the only mode)
+ *   readers  array of the cameras you give a reader with reactor_robot_camera()
+ *            once connected; each must be a camera the robot publishes, or the
+ *            connect fails with REACTOR_ROBOT_UNKNOWN_CAMERA
+ *   set      object of the model's fields to set as the robot connects, each as
+ *            its set_<field> command, and again at every connect; one the
+ *            model refuses fails the connect with REACTOR_ROBOT_CORE_ERROR
  * An unknown key is refused with REACTOR_ROBOT_INVALID_ARGUMENT, and nothing
  * is started.
  *
@@ -1397,8 +1429,10 @@ int reactor_robot_connect(const char *config_json, ReactorRobotConnect **connect
  *
  * REACTOR_ROBOT_PENDING when it still runs at the timeout (it goes on);
  * REACTOR_ROBOT_CANCELLED once it was cancelled; REACTOR_ROBOT_UNKNOWN_CAMERA
- * for a camera the model does not declare; REACTOR_ROBOT_CORE_ERROR when the
- * session, the transport, a publish or the join failed for good.
+ * for a camera, to publish or with a reader, the model does not declare, or
+ * one with a reader the robot does not publish (the message names it and the
+ * cameras it could be); REACTOR_ROBOT_CORE_ERROR when the session, the
+ * transport, a publish, the join or a field to set failed for good.
  * *robot_out is untouched on error.  Do not call from inside a callback of
  * this library.
  */
@@ -1607,8 +1641,72 @@ int reactor_robot_episode_steps(ReactorRobot *robot, uint64_t episode_id, char *
 int reactor_robot_episode_record(ReactorRobot *robot, uint64_t episode_id, const char *dir, char **recording_json_out, char **error_out);
 
 /*
- * Disconnect and release a robot.  Blocks while a callback in flight returns,
- * then while the session ends.  0: no callback runs or will start, so release
+ * Read camera `name` with callback at each tick of reactor_robot_start(),
+ * replacing the reader it had.  The reader runs on a thread of the SDK of its
+ * own, one read at a time, and must return within half a period or its frame
+ * is left out of that tick; the frame it hands back is copied as soon as it
+ * returns.  A frame the capture refuses is logged and left out; a negative
+ * return is counted as failed.  A run already started keeps its readers.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot, name or callback; a camera
+ * the robot does not publish is refused by reactor_robot_start().
+ */
+int reactor_robot_camera(ReactorRobot *robot, const char *name, reactor_robot_read_frame_fn callback, void *user_data, char **error_out);
+
+/*
+ * Read the robot's state with callback at each tick of reactor_robot_start(),
+ * replacing the reader it had; as reactor_robot_camera().  The JSON it hands
+ * back is parsed as soon as it returns, and must be an object.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or callback.
+ */
+int reactor_robot_state(ReactorRobot *robot, reactor_robot_read_state_fn callback, void *user_data, char **error_out);
+
+/*
+ * Set fields of the model, fields_json a JSON object of each field and its
+ * value: each goes as its set_<field> command, with {<field>: value}.  They
+ * are recorded, sent again at every connect, and sent now, in order; blocks
+ * until the model took them.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot, JSON that is not an object,
+ * or a field with no name (nothing is recorded); REACTOR_ROBOT_NOT_CONNECTED
+ * once the robot is no longer connected; REACTOR_ROBOT_CORE_ERROR for a field
+ * the robot's role may not set, as one the model does not have, or that the
+ * model refused (the fields after it are not sent; all stay recorded).
+ * Do not call from inside a callback of this library.
+ */
+int reactor_robot_set(ReactorRobot *robot, const char *fields_json, char **error_out);
+
+/*
+ * Start the robot's loop on a thread of the SDK and return at once.  At hz
+ * ticks a second, or the rate the model states when hz is 0, each tick stamps
+ * one capture, reads every camera and the state into it in parallel, each
+ * within half a period, and sends it as reactor_robot_send() does.  The ticks
+ * never drift; those the loop fell a whole period behind on are skipped.  The
+ * actions reach the actions callback.  Runs until reactor_robot_stop() or
+ * reactor_robot_destroy().
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot, hz below zero or NaN, hz 0
+ * for a model that states no rate, no reader, or a run already running;
+ * REACTOR_ROBOT_NOT_CONNECTED once the robot is no longer connected;
+ * REACTOR_ROBOT_UNKNOWN_CAMERA for a reader of a camera it did not publish.
+ */
+int reactor_robot_start(ReactorRobot *robot, double hz, char **error_out);
+
+/* Stop the robot's loop, if it runs, without waiting: no tick fires after the
+ * one in flight.  REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL. */
+int reactor_robot_stop(ReactorRobot *robot);
+
+/*
+ * Store what the robot's newest loop did in *stats_json_out, a JSON object to
+ * release with reactor_free_string(), or the JSON null before it ever ran:
+ * running, hz, ticks, missed_ticks, sent, send_errors, empty_ticks, and
+ * readers (cameras first, then the state), each with kind ("camera" or
+ * "state"), name (the camera, or null), read, empty, late, busy and failed.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or stats_json_out.
+ */
+int reactor_robot_run_stats(ReactorRobot *robot, char **stats_json_out, char **error_out);
+
+/*
+ * Disconnect and release a robot; its loop, if one runs, stops first.  Blocks
+ * while a callback in flight (the actions callback or a reader) returns, then
+ * while the session ends.  0: no callback runs or will start, so release
  * your callback context.  -1: a callback is still running (wedged, or this was
  * called from inside it); keep the context alive.  NULL returns 0.
  */

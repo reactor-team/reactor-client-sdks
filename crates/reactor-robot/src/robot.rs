@@ -23,7 +23,10 @@
 //!
 //! A robot runs its loop itself, with [`Robot::capture`] and [`Robot::send`],
 //! or has the SDK run it at a fixed rate with [`Robot::start`]
-//! ([`run`](crate::run)).
+//! ([`run`](crate::run)), reading the cameras and the state it registered
+//! with [`Robot::camera`] and [`Robot::state`]. The model's fields it sets
+//! with [`Robot::set`] are sent at every connect
+//! ([`registry`](crate::registry)).
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -50,8 +53,9 @@ use crate::episode::{
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::pending::{PendingActions, PendingCaptures};
+use crate::registry::{set_command, set_data, CameraMismatch, Registry, SetError};
 use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
-use crate::run::{self, Readers, RunError, RunHandle, RunStats};
+use crate::run::{self, CameraFrame, Readers, RunError, RunHandle, RunStats};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
 
@@ -64,7 +68,8 @@ pub enum RobotError {
     /// The core client failed: the session, the transport or a publish.
     #[error(transparent)]
     Core(#[from] CoreError),
-    /// A camera in [`RobotConfig::cameras`] is not a video input of the model.
+    /// A camera in [`RobotConfig::cameras`], or one with a reader
+    /// ([`Robot::camera`]), is not a video input of the model.
     #[error("the model has no camera {camera:?}; its cameras are {available:?}")]
     UnknownCamera {
         /// The camera that was asked for.
@@ -72,6 +77,24 @@ pub enum RobotError {
         /// The video inputs the model declares.
         available: Vec<String>,
     },
+    /// A camera with a reader ([`Robot::camera`]) is a video input of the
+    /// model that [`RobotConfig::cameras`] leaves out, so the robot does not
+    /// publish it.
+    #[error(
+        "camera {camera:?} has a reader, but the robot does not publish it; it publishes \
+         {published:?}: add it to the cameras to publish"
+    )]
+    CameraNotPublished {
+        /// The camera with a reader.
+        camera: String,
+        /// The cameras the robot publishes.
+        published: Vec<String>,
+    },
+    /// A field set with [`Robot::set`] could not be set as the robot
+    /// connected: the robot's role may not send its `set_<field>`, as for a
+    /// field the model does not have, or the model refused it.
+    #[error(transparent)]
+    Set(#[from] SetError),
     /// The robot could not join its session as [`ROBOT_ROLE`].
     #[error(transparent)]
     Join(#[from] JoinError),
@@ -91,6 +114,7 @@ impl RobotError {
             RobotError::Core(error) | RobotError::Join(JoinError::Core(error)) => {
                 error.recoverable()
             }
+            RobotError::Set(error) => error.recoverable(),
             _ => false,
         }
     }
@@ -157,8 +181,9 @@ pub struct Robot {
     /// The newest session the robot connected to, and the cameras it
     /// published there: kept once it disconnects, as its step results are.
     last_session: Mutex<Option<(String, Vec<String>)>>,
-    /// What [`Robot::start`] asks at each tick.
-    readers: Mutex<Readers>,
+    /// The readers [`Robot::start`] asks at each tick, and the fields sent at
+    /// every connect.
+    registry: Mutex<Registry>,
     /// The run [`Robot::start`] started last.
     run: Mutex<Option<RunHandle>>,
 }
@@ -203,7 +228,7 @@ impl Robot {
             auth,
             platform,
             last_session: Mutex::new(None),
-            readers: Mutex::new(Readers::new()),
+            registry: Mutex::new(Registry::new()),
             run: Mutex::new(None),
         }
     }
@@ -346,7 +371,129 @@ impl Robot {
     /// set before. A run already started keeps the readers it started with.
     #[doc(hidden)]
     pub fn set_readers(&self, readers: Readers) {
-        *self.readers.lock().unwrap() = readers;
+        self.registry.lock().unwrap().set_readers(readers);
+    }
+
+    /// Reads camera `name` with `reader` at each tick of [`Robot::start`],
+    /// replacing the reader it had.
+    ///
+    /// `reader` returns the camera's newest frame, or `None` when it has none
+    /// this tick; it runs on a thread of its own, one read at a time, within
+    /// half a period ([`run`](crate::run)). May be called before
+    /// [`Robot::connect`] or after; a run already started keeps the readers
+    /// it started with.
+    ///
+    /// `name` is checked as the robot connects, and as a run starts: a
+    /// camera the model does not declare, or that the robot does not publish,
+    /// fails [`Robot::connect`] with [`RobotError::UnknownCamera`] or
+    /// [`RobotError::CameraNotPublished`].
+    pub fn camera(&self, name: &str, reader: impl FnMut() -> Option<CameraFrame> + Send + 'static) {
+        self.registry
+            .lock()
+            .unwrap()
+            .readers_mut()
+            .camera(name, reader);
+    }
+
+    /// [`Robot::camera`] with a reader that may fail: a read that fails is
+    /// logged with its reason and counted in
+    /// [`ReaderStats::failed`](crate::run::ReaderStats::failed).
+    pub fn try_camera(
+        &self,
+        name: &str,
+        reader: impl FnMut() -> Result<Option<CameraFrame>, String> + Send + 'static,
+    ) {
+        self.registry
+            .lock()
+            .unwrap()
+            .readers_mut()
+            .try_camera(name, reader);
+    }
+
+    /// Reads the robot's state with `reader` at each tick of
+    /// [`Robot::start`], replacing the reader it had.
+    ///
+    /// `reader` returns the state as a JSON object, or `None` when it has none
+    /// this tick; it runs as a camera's reader does ([`Robot::camera`]).
+    pub fn state(&self, reader: impl FnMut() -> Option<Value> + Send + 'static) {
+        self.registry.lock().unwrap().readers_mut().state(reader);
+    }
+
+    /// [`Robot::state`] with a reader that may fail, as
+    /// [`Robot::try_camera`].
+    pub fn try_state(
+        &self,
+        reader: impl FnMut() -> Result<Option<Value>, String> + Send + 'static,
+    ) {
+        self.registry
+            .lock()
+            .unwrap()
+            .readers_mut()
+            .try_state(reader);
+    }
+
+    /// The cameras with a reader, in the order they were first given one.
+    pub fn reader_cameras(&self) -> Vec<String> {
+        self.registry.lock().unwrap().readers().cameras()
+    }
+
+    /// Sets `fields` of the model: each as its `set_<field>` command, with
+    /// `{<field>: value}`; returns a [`RobotFuture`] that ends once the model
+    /// took them.
+    ///
+    /// The fields are recorded at once, each replacing the value it had, and
+    /// all of them are sent again at every [`Robot::connect`], once the robot
+    /// joined and before its cameras are published. While connected, those
+    /// given here are also sent now, in order, one after the other; while
+    /// not, the future ends at once and they wait for the connect.
+    ///
+    /// # Errors
+    ///
+    /// [`SetError::EmptyName`] for a field with no name, and nothing is
+    /// recorded. [`SetError::Command`] for the first field the robot's role
+    /// may not set, as for a field the model does not have, or that the model
+    /// refused; the fields after it are not sent now, and all of them stay
+    /// recorded, so the next connect fails on that field the same way.
+    pub fn set<I, K>(self: &Arc<Self>, fields: I) -> RobotFuture<(), SetError>
+    where
+        I: IntoIterator<Item = (K, Value)>,
+        K: Into<String>,
+    {
+        let recorded = self.registry.lock().unwrap().set(fields);
+        let robot = Arc::clone(self);
+        RobotFuture::new(move |_cancel| async move {
+            let fields = recorded?;
+            match robot.joined() {
+                Some(joined) => robot.send_fields(joined, fields).await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// The fields set with [`Robot::set`], in the order each was first set,
+    /// with its newest value: what every connect sends.
+    pub fn fields(&self) -> Vec<(String, Value)> {
+        self.registry.lock().unwrap().fields()
+    }
+
+    /// Sends `fields`, one after the other, as `joined` lets the robot.
+    async fn send_fields(
+        &self,
+        joined: Joined,
+        fields: Vec<(String, Value)>,
+    ) -> Result<(), SetError> {
+        for (field, value) in fields {
+            let data = set_data(&field, &value);
+            send_allowed(
+                &self.reactor,
+                Some(joined.clone()),
+                &set_command(&field),
+                data,
+            )
+            .await
+            .map_err(|source| SetError::Command { field, source })?;
+        }
+        Ok(())
     }
 
     /// The rate the model's session states, in ticks a second, if it does:
@@ -397,7 +544,8 @@ impl Robot {
             return Err(RunError::NotConnected);
         };
         let hz = hz.or_else(|| self.model_hz()).ok_or(RunError::NoRate)?;
-        let readers = self.readers.lock().unwrap();
+        let registry = self.registry.lock().unwrap();
+        let readers = registry.readers();
         if let Some(camera) = readers
             .cameras()
             .into_iter()
@@ -406,7 +554,7 @@ impl Robot {
             return Err(RunError::UnknownCamera { camera, published });
         }
         let robot = Arc::downgrade(self);
-        let handle = run::start(&readers, hz, self.clock, sink(robot))?;
+        let handle = run::start(readers, hz, self.clock, sink(robot))?;
         *running = Some(handle.clone());
         Ok(handle)
     }
@@ -420,6 +568,12 @@ impl Robot {
     /// The errors of [`Robot::start`].
     pub fn run(self: &Arc<Self>, hz: Option<f64>) -> Result<RunStats, RunError> {
         Ok(self.start(hz)?.wait())
+    }
+
+    /// The run [`Robot::start`] started last, running or ended, to wait for
+    /// and to read its [`RunStats`]; `None` before the robot ever ran.
+    pub fn last_run(&self) -> Option<RunHandle> {
+        self.run.lock().unwrap().clone()
     }
 
     /// Stops the run [`Robot::start`] started, if one runs, without waiting
@@ -797,7 +951,9 @@ impl Robot {
     ///
     /// The offer carries every input of the model `sendonly` and every output
     /// `recvonly`, and no output is resumed, so no media reaches the robot.
-    /// The cameras are published once the robot has joined: those in
+    /// Once the robot has joined, the cameras with a reader
+    /// ([`Robot::camera`]) are checked against the model, the fields set with
+    /// [`Robot::set`] are sent, and the cameras are published: those in
     /// [`RobotConfig::cameras`], or every video input of the model when that
     /// is empty.
     ///
@@ -815,10 +971,12 @@ impl Robot {
     /// episode running in it, stay as they were. [`RobotError::Join`] when the model refused the robot's
     /// role, gave it without the right to step the policy, or answered it
     /// with something this SDK cannot read, as a model that is no robot
-    /// policy does. [`RobotError::UnknownCamera`] when a
-    /// camera asked for is not a video input of the model.
-    /// [`RobotError::Future`] when the connect was cancelled. Except when it
-    /// was already connected, the robot is disconnected again.
+    /// policy does. [`RobotError::UnknownCamera`] when a camera asked for, or
+    /// one with a reader, is not a video input of the model;
+    /// [`RobotError::CameraNotPublished`] when one with a reader is, but the
+    /// robot does not publish it. [`RobotError::Set`] when a field set could
+    /// not be. [`RobotError::Future`] when the connect was cancelled. Except
+    /// when it was already connected, the robot is disconnected again.
     pub fn connect(self: &Arc<Self>) -> RobotFuture<(), RobotError> {
         let robot = Arc::clone(self);
         RobotFuture::new(move |cancel| async move { robot.connect_until_ready(cancel).await })
@@ -874,7 +1032,7 @@ impl Robot {
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().next_connection();
         match self.join_and_publish().await {
-            Ok((joined, cameras)) => {
+            Ok((_, cameras)) => {
                 if let Some(session_id) = self.reactor.results_session_id() {
                     *self.last_session.lock().unwrap() = Some((session_id, cameras.clone()));
                 }
@@ -882,10 +1040,10 @@ impl Robot {
                 match FrameQueues::try_start(&cameras, sink) {
                     Ok(queues) => {
                         *self.queues.lock().unwrap() = Some(queues);
-                        *self.joined.lock().unwrap() = Some(joined);
                         Ok(())
                     }
                     Err(error) => {
+                        self.joined.lock().unwrap().take();
                         let _ = self.reactor.disconnect(false).await;
                         Err(RobotError::Core(CoreError::InvalidState(format!(
                             "could not start a camera's send thread: {error}"
@@ -894,6 +1052,7 @@ impl Robot {
                 }
             }
             Err(error) => {
+                self.joined.lock().unwrap().take();
                 let _ = self.reactor.disconnect(false).await;
                 Err(error)
             }
@@ -922,18 +1081,36 @@ impl Robot {
         let _ = self.reactor.disconnect(false).await;
     }
 
+    /// Joins, checks the cameras with a reader, sends the fields set, and
+    /// publishes the cameras.
+    ///
+    /// The robot's `joined` is kept as soon as the model answers, so a field
+    /// set meanwhile is sent by [`Robot::set`] itself if this already read
+    /// the fields: none is left out.
     async fn join_and_publish(&self) -> Result<(Joined, Vec<String>), RobotError> {
         let joined = join(&self.reactor, ROBOT_ROLE).await?;
-        let cameras = self.publish_cameras().await?;
-        Ok((joined, cameras))
-    }
-
-    async fn publish_cameras(&self) -> Result<Vec<String>, RobotError> {
-        let cameras = select_cameras(&self.reactor.tracks(), &self.config.cameras)?;
+        *self.joined.lock().unwrap() = Some(joined.clone());
+        let tracks = self.reactor.tracks();
+        let cameras = select_cameras(&tracks, &self.config.cameras)?;
+        let checked = self
+            .registry
+            .lock()
+            .unwrap()
+            .check_cameras(&video_inputs(&tracks), &cameras);
+        checked.map_err(|mismatch| match mismatch {
+            CameraMismatch::Unknown { camera, available } => {
+                RobotError::UnknownCamera { camera, available }
+            }
+            CameraMismatch::NotPublished { camera, published } => {
+                RobotError::CameraNotPublished { camera, published }
+            }
+        })?;
+        let fields = self.fields();
+        self.send_fields(joined.clone(), fields).await?;
         for camera in &cameras {
             self.reactor.publish_track(camera).await?;
         }
-        Ok(cameras)
+        Ok((joined, cameras))
     }
 }
 
@@ -961,17 +1138,23 @@ fn sink(robot: Weak<Robot>) -> impl FnMut(Capture) -> ControlFlow<(), bool> + Se
     }
 }
 
+/// The video inputs of `tracks`, the model's cameras, in the order `tracks`
+/// declares them.
+fn video_inputs(tracks: &[TrackCapability]) -> Vec<String> {
+    tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video && t.direction == TrackDirection::Sendonly)
+        .map(|t| t.name.clone())
+        .collect()
+}
+
 /// The cameras to publish: those `wanted`, or every video input of `tracks`
 /// when `wanted` is empty, in the order `tracks` declares them.
 fn select_cameras(
     tracks: &[TrackCapability],
     wanted: &[String],
 ) -> Result<Vec<String>, RobotError> {
-    let available: Vec<String> = tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Video && t.direction == TrackDirection::Sendonly)
-        .map(|t| t.name.clone())
-        .collect();
+    let available = video_inputs(tracks);
     if let Some(camera) = wanted.iter().find(|c| !available.contains(c)) {
         return Err(RobotError::UnknownCamera {
             camera: camera.clone(),

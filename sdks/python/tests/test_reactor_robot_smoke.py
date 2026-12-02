@@ -297,6 +297,26 @@ class FakeRobotLib:
         self._json_out(out, recording)
         return _ffi.ROBOT_OK
 
+    # -- the run, which tests/test_robot_registration.py covers ---------------
+
+    def reactor_robot_camera(self, robot, name, callback, user_data, error_out) -> int:
+        raise AssertionError("no reader is registered here")
+
+    def reactor_robot_state(self, robot, callback, user_data, error_out) -> int:
+        raise AssertionError("no reader is registered here")
+
+    def reactor_robot_set(self, robot, fields_json, error_out) -> int:
+        raise AssertionError("no field is set here")
+
+    def reactor_robot_start(self, robot, hz, error_out) -> int:
+        raise AssertionError("no run is started here")
+
+    def reactor_robot_stop(self, robot) -> int:
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_run_stats(self, robot, out, error_out) -> int:
+        raise AssertionError("no run is read here")
+
     # -- the policy ----------------------------------------------------------
 
     def deliver(
@@ -371,6 +391,8 @@ class TestConnect:
             "local": False,
             "cameras": ["scene"],
             "mode": "streamed",
+            "readers": [],
+            "set": {},
         }
         assert lib.connect_threads[-1] is not threading.current_thread()
         assert lib.freed_connects == [7]
