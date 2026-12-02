@@ -18,12 +18,16 @@
 //! resumes the camera's view, or any other output. Everything it does not
 //! watch stays paused. The frames of what it watches reach the callback set
 //! with [`Operator::on_frame`], each frame of a view with the stamp of the
-//! capture it shows.
+//! capture it shows. The model's actions reach the callback set with
+//! [`Operator::on_actions`] as [`JoinedActions`]: each joined to the frames of
+//! the capture its step observed, and naming the cameras whose frame is
+//! missing.
 
 pub mod actions;
 pub mod capture;
 pub mod clock;
 pub mod config;
+pub mod join;
 pub mod operator;
 pub mod robot;
 pub mod send;
@@ -33,9 +37,10 @@ pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
 pub use config::{Mode, RobotConfig};
+pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use operator::{
-    view_of, FrameCallback, Operator, OperatorConfig, OperatorError, ViewFrame,
-    FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
+    view_of, FrameCallback, JoinedActionsCallback, Operator, OperatorConfig, OperatorError,
+    ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
 };
 pub use robot::{Robot, RobotError};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};

@@ -1432,7 +1432,13 @@ typedef struct ReactorOperator ReactorOperator;
  *   jwt         string or null: the token that authorizes joining (null for a
  *               local runtime)
  *   local       bool, default false: talk to a local runtime's HTTP API
+ *   frame_window_ms
+ *               number >= 0, default 2000: how far back, in capture time, the
+ *               frames of each watched view are kept to join actions to
  * An unknown key is refused.
+ *
+ * The frames decoded on the watched camera views feed the operator, for
+ * reactor_operator_on_actions() to join.
  *
  * Every output stays paused until reactor_operator_watch().  On success stores
  * the operator in *operator_out; otherwise leaves it untouched.
@@ -1458,8 +1464,60 @@ int reactor_operator_watch(
     char           **error_out
 );
 
-/* Leave the session and release an operator; the session goes on.  Blocks
- * while the operator leaves.  Returns 0.  NULL returns 0. */
+/*
+ * A frame of a watched camera's view.  Borrowed for the duration of the
+ * callback: copy what you keep.
+ */
+typedef struct ReactorViewFrame {
+    const char    *track;            /* the camera's name */
+    uint32_t       width;
+    uint32_t       height;
+    const uint8_t *data;             /* BGRA, 4 bytes per pixel, no padding */
+    size_t         len;              /* bytes at data */
+    int64_t        capture_time_us;  /* the actions' capture_time_us */
+} ReactorViewFrame;
+
+/*
+ * A step's actions joined to the frames of the capture it observed.  Borrowed
+ * for the duration of the callback: copy what you keep.
+ */
+typedef struct ReactorOperatorActions {
+    ReactorRobotActions      actions;
+    const ReactorViewFrame  *frames;         /* one per watched camera found,
+                                                by name; NULL when none */
+    size_t                   frame_count;
+    const char *const       *missing;        /* watched cameras with no frame of
+                                                the observation (lost, never
+                                                arrived, too old), by name;
+                                                NULL when none */
+    size_t                   missing_count;
+} ReactorOperatorActions;
+
+typedef void (*reactor_operator_on_actions_fn)(const ReactorOperatorActions *actions, void *user_data);
+
+/*
+ * Set the callback that receives the model's actions, each joined to the
+ * frames of the capture its step observed; NULL stops delivery.  For each
+ * watched camera, the frame stamped with the actions' capture_time_us is
+ * looked up among that view's frames of the last frame_window_ms: found, it
+ * is in frames; otherwise the camera is in missing.
+ *
+ * Runs on one SDK thread, never the caller's, once per actions message, in
+ * the order they arrived, one call at a time.  Up to 64 actions wait for it;
+ * one more drops the oldest.  Actions arriving while no callback is set are
+ * dropped.  The callback and user_data stay callable until
+ * reactor_operator_destroy() returns 0.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when op is NULL.
+ */
+int reactor_operator_on_actions(ReactorOperator *op, reactor_operator_on_actions_fn callback, void *user_data);
+
+/*
+ * Leave the session and release an operator; the session goes on.  Blocks
+ * while a callback in flight returns, then while the operator leaves.
+ * 0: no callback runs or will start, so release your callback context.
+ * -1: a callback is still running (wedged, or this was called from inside
+ * it); keep the context alive.  NULL returns 0.
+ */
 int reactor_operator_destroy(ReactorOperator *op);
 
 #ifdef __cplusplus

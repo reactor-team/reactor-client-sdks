@@ -495,13 +495,13 @@ pub unsafe extern "C" fn reactor_robot_send(
 }
 
 /// The C view of `actions`, with the storage its pointers point into.
-struct ActionsView {
+pub(crate) struct ActionsView {
     names: Option<(Vec<CString>, Vec<*const c_char>)>,
     extra: CString,
 }
 
 impl ActionsView {
-    fn new(actions: &Actions) -> ActionsView {
+    pub(crate) fn new(actions: &Actions) -> ActionsView {
         let names = actions.names.as_ref().map(|names| {
             let owned: Vec<CString> = names
                 .iter()
@@ -517,7 +517,7 @@ impl ActionsView {
         }
     }
 
-    fn raw(&self, actions: &Actions) -> ReactorRobotActions {
+    pub(crate) fn raw(&self, actions: &Actions) -> ReactorRobotActions {
         ReactorRobotActions {
             step: actions.step,
             capture_time_us: actions.capture_time_us,
