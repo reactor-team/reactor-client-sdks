@@ -20,9 +20,14 @@
 //! [`Robot::connect`] returns a [`RobotFuture`], to await or to block on, and
 //! tries again until the session is ready
 //! ([`future`](crate::future)).
+//!
+//! A robot runs its loop itself, with [`Robot::capture`] and [`Robot::send`],
+//! or has the SDK run it at a fixed rate with [`Robot::start`]
+//! ([`run`](crate::run)).
 
+use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::{select, Either};
@@ -46,6 +51,7 @@ use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::pending::{PendingActions, PendingCaptures};
 use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
+use crate::run::{self, Readers, RunError, RunHandle, RunStats};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
 
@@ -151,6 +157,10 @@ pub struct Robot {
     /// The newest session the robot connected to, and the cameras it
     /// published there: kept once it disconnects, as its step results are.
     last_session: Mutex<Option<(String, Vec<String>)>>,
+    /// What [`Robot::start`] asks at each tick.
+    readers: Mutex<Readers>,
+    /// The run [`Robot::start`] started last.
+    run: Mutex<Option<RunHandle>>,
 }
 
 /// The clock offset of the current connection, and which connection that is.
@@ -193,6 +203,8 @@ impl Robot {
             auth,
             platform,
             last_session: Mutex::new(None),
+            readers: Mutex::new(Readers::new()),
+            run: Mutex::new(None),
         }
     }
 
@@ -328,6 +340,91 @@ impl Robot {
             capture.state(state)?;
         }
         Ok(self.send(capture)?)
+    }
+
+    /// Sets the readers [`Robot::start`] asks at each tick, replacing those
+    /// set before. A run already started keeps the readers it started with.
+    #[doc(hidden)]
+    pub fn set_readers(&self, readers: Readers) {
+        *self.readers.lock().unwrap() = readers;
+    }
+
+    /// The rate the model's session states, in ticks a second, if it does:
+    /// what [`Robot::start`] runs at when given no `hz`.
+    pub fn model_hz(&self) -> Option<f64> {
+        self.reactor.capabilities().and_then(|c| c.emission_fps)
+    }
+
+    /// Starts the robot's loop on a thread of the SDK, and returns at once
+    /// with its [`RunHandle`].
+    ///
+    /// At `hz` ticks a second, or the model's rate ([`Robot::model_hz`])
+    /// when `hz` is `None`, each tick stamps one capture on
+    /// [`Robot::clock`], reads every camera and the state into it in
+    /// parallel, within half a period, and sends it as [`Robot::send`] does.
+    /// The ticks never drift, and a slow reader costs its own frames only:
+    /// see [`run`](crate::run). The actions reach [`Robot::on_actions`].
+    ///
+    /// The run lasts until [`Robot::stop`], [`RunHandle::stop`] or
+    /// [`Robot::disconnect`]. A send that fails, as one does while the
+    /// session is not ready, is logged and counted in
+    /// [`RunStats::send_errors`], and the run goes on.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::NotConnected`] before [`Robot::connect`] succeeds;
+    /// [`RunError::AlreadyRunning`] while a run started before has not
+    /// ended; [`RunError::NoRate`] with no `hz` for a model that states no
+    /// rate, and [`RunError::InvalidRate`] for a rate not above zero;
+    /// [`RunError::NoReaders`] with nothing to read;
+    /// [`RunError::UnknownCamera`] for a camera reader of a camera the robot
+    /// did not publish.
+    pub fn start(self: &Arc<Self>, hz: Option<f64>) -> Result<RunHandle, RunError> {
+        let mut running = self.run.lock().unwrap();
+        if running.as_ref().is_some_and(|run| !run.stopped()) {
+            return Err(RunError::AlreadyRunning);
+        }
+        let Some(published) = self
+            .queues
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(FrameQueues::cameras)
+        else {
+            return Err(RunError::NotConnected);
+        };
+        let hz = hz.or_else(|| self.model_hz()).ok_or(RunError::NoRate)?;
+        let readers = self.readers.lock().unwrap();
+        if let Some(camera) = readers
+            .cameras()
+            .into_iter()
+            .find(|c| !published.contains(c))
+        {
+            return Err(RunError::UnknownCamera { camera, published });
+        }
+        let robot = Arc::downgrade(self);
+        let handle = run::start(&readers, hz, self.clock, sink(robot))?;
+        *running = Some(handle.clone());
+        Ok(handle)
+    }
+
+    /// Runs the robot's loop as [`Robot::start`] does, and blocks until it
+    /// ends, by [`Robot::stop`] from another thread or by
+    /// [`Robot::disconnect`]; returns what it did.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Robot::start`].
+    pub fn run(self: &Arc<Self>, hz: Option<f64>) -> Result<RunStats, RunError> {
+        Ok(self.start(hz)?.wait())
+    }
+
+    /// Stops the run [`Robot::start`] started, if one runs, without waiting
+    /// for it: no tick fires after the one in flight.
+    pub fn stop(&self) {
+        if let Some(run) = self.run.lock().unwrap().as_ref() {
+            run.stop();
+        }
     }
 
     /// How many captures sent with [`Robot::send`] still wait for their
@@ -805,6 +902,7 @@ impl Robot {
     /// Every capture still waiting for its actions ends with
     /// [`PendingError::Disconnected`](crate::pending::PendingError::Disconnected).
     pub async fn disconnect(&self) {
+        self.stop();
         self.queues.lock().unwrap().take();
         self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
@@ -824,6 +922,30 @@ impl Robot {
             self.reactor.publish_track(camera).await?;
         }
         Ok(cameras)
+    }
+}
+
+/// Where a run of the robot sends each tick's capture: to the robot, while
+/// it is alive. A failed send is logged once, until a send succeeds again.
+fn sink(robot: Weak<Robot>) -> impl FnMut(Capture) -> ControlFlow<(), bool> + Send + 'static {
+    let mut failing = false;
+    move |capture| {
+        let Some(robot) = robot.upgrade() else {
+            return ControlFlow::Break(());
+        };
+        match robot.send(capture) {
+            Ok(_) => {
+                failing = false;
+                ControlFlow::Continue(true)
+            }
+            Err(error) => {
+                if !failing {
+                    log::warn!("the robot's run could not send a capture: {error}");
+                }
+                failing = true;
+                ControlFlow::Continue(false)
+            }
+        }
     }
 }
 
