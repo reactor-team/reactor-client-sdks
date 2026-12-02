@@ -21,10 +21,13 @@ import pytest
 
 import reactor_robot
 from reactor_robot import (
+    Episode,
+    EpisodeEnded,
     InvalidArgumentError,
     NotConnectedError,
     Operator,
     OperatorActions,
+    OperatorEpisode,
     RobotError,
     UnknownTrackError,
     ViewFrame,
@@ -53,9 +56,16 @@ class FakeOperatorLib:
         self.freed_strings: list[int] = []
         self._strings: list[Any] = []
         self.on_actions: Any = None
+        self.on_episode: Any = None
         self.destroy_status = 0
+        self.episode_status = _ffi.ROBOT_OK
+        self.episode_commands: list[tuple[str, Any]] = []
+        self.started = 0
+        self.running = False
 
-    def deliver(self, step: int, frames: dict[str, bytes], missing: list[str]) -> None:
+    def deliver(
+        self, step: int, frames: dict[str, bytes], missing: list[str], episode_id: int = 0
+    ) -> None:
         """Hand the operator's callback the actions of `step`, joined to
         `frames` (camera to pixels) and naming `missing`, as the library's
         thread does: on another thread, with every pointer borrowed."""
@@ -83,6 +93,7 @@ class FakeOperatorLib:
                 extra_json=b"{}",
                 generate_ms=1.0,
                 observation_age_ms=2.0,
+                episode_id=episode_id,
             ),
             frames=native_frames if frames else None,
             frame_count=len(frames),
@@ -93,6 +104,66 @@ class FakeOperatorLib:
         thread.start()
         thread.join()
         del keep
+
+    def boundary(self, boundary: dict[str, Any]) -> None:
+        """Hand the operator's episode callback `boundary`, as the library's
+        thread does."""
+        raw = json.dumps(boundary).encode()
+        thread = threading.Thread(target=self.on_episode, args=(raw, None))
+        thread.start()
+        thread.join()
+
+    def started_json(self, episode_id: int, task: str | None = None) -> dict[str, Any]:
+        return {
+            "type": "episode_started",
+            "episode_id": episode_id,
+            "task": task,
+            "seed": None,
+            "metadata": {},
+        }
+
+    def ended_json(self, episode_id: int, outcome: str = "aborted") -> dict[str, Any]:
+        return {
+            "type": "episode_ended",
+            "episode_id": episode_id,
+            "outcome": outcome,
+            "ended_by": "end_episode",
+            "reason": None,
+            "steps": 3,
+            "duration_ms": 120.5,
+        }
+
+    def reactor_operator_on_episode(self, operator: Any, callback: Any, user_data: Any) -> int:
+        assert _value(operator) == 7
+        self.on_episode = callback
+        return _ffi.ROBOT_OK
+
+    def reactor_operator_start_episode(
+        self, operator: Any, start_json: bytes, episode_id_out: Any, error_out: Any
+    ) -> int:
+        assert _value(operator) == 7
+        self.episode_commands.append(("start_episode", json.loads(start_json)))
+        if self.episode_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.episode_status)
+        self.started += 1
+        self.running = True
+        episode_id_out._obj.value = self.started
+        return _ffi.ROBOT_OK
+
+    def reactor_operator_end_episode(
+        self, operator: Any, end_json: bytes, ended_out: Any, error_out: Any
+    ) -> int:
+        assert _value(operator) == 7
+        data = json.loads(end_json)
+        self.episode_commands.append(("end_episode", data))
+        if self.episode_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.episode_status)
+        if self.running:
+            self.running = False
+            ended = self.ended_json(self.started, data.get("outcome", "aborted"))
+            ended["reason"] = data.get("reason")
+            self._string(ended_out, json.dumps(ended).encode())
+        return _ffi.ROBOT_OK
 
     def reactor_operator_on_actions(self, operator: Any, callback: Any, user_data: Any) -> int:
         assert _value(operator) == 7
@@ -418,6 +489,134 @@ class TestActions:
         assert operator._trampoline in reactor_robot._robot._WEDGED
 
 
+class TestEpisodes:
+    def test_start_and_end_send_only_the_fields_given_and_return_what_the_model_said(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        episode = operator.start_episode(task="pick the cube", seed=7, metadata={"k": 1})
+        assert episode == Episode(id=1, task="pick the cube", seed=7, metadata={"k": 1})
+
+        ended = operator.end_episode("success", reason="cube in the bin")
+        assert ended == EpisodeEnded(
+            id=1,
+            outcome="success",
+            ended_by="end_episode",
+            reason="cube in the bin",
+            steps=3,
+            duration_ms=120.5,
+        )
+        assert lib.episode_commands == [
+            ("start_episode", {"task": "pick the cube", "seed": 7, "metadata": {"k": 1}}),
+            ("end_episode", {"outcome": "success", "reason": "cube in the bin"}),
+        ]
+        assert len(lib.freed_strings) == 1
+
+        # Nothing runs any more: nothing ends, and nothing declared is sent.
+        assert operator.end_episode() is None
+        assert lib.episode_commands[-1] == ("end_episode", {})
+
+    def test_a_refusal_is_raised_with_the_models_message(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        lib.episode_status = _ffi.ROBOT_CORE_ERROR
+        lib.error_message = b"episode_running: an episode is already running"
+        with pytest.raises(RobotError, match="episode_running"):
+            operator.start_episode()
+
+    def test_a_closed_operator_refuses(self, operator: Operator) -> None:
+        operator.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            operator.start_episode()
+        with pytest.raises(RuntimeError, match="closed"):
+            operator.end_episode()
+
+    def test_on_episode_runs_in_order_with_the_actions_callback(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        seen: list[Any] = []
+        operator.on_actions(lambda a: seen.append(("actions", a.step, a.episode_id)))
+        operator.on_episode(seen.append)
+
+        lib.boundary(lib.started_json(1, task="pick the cube"))
+        lib.deliver(0, {}, [], episode_id=1)
+        lib.deliver(1, {}, [], episode_id=1)
+        lib.boundary(lib.ended_json(1, "failure"))
+        assert seen == []  # not on the library's thread
+        assert operator.dispatch() == 4
+
+        assert seen == [
+            Episode(id=1, task="pick the cube", seed=None, metadata={}),
+            ("actions", 0, 1),
+            ("actions", 1, 1),
+            EpisodeEnded(
+                id=1,
+                outcome="failure",
+                ended_by="end_episode",
+                reason=None,
+                steps=3,
+                duration_ms=120.5,
+            ),
+        ]
+
+    def test_episodes_hands_over_each_episode_with_its_own_actions(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        async def run() -> list[tuple[int, list[int], str | None]]:
+            stream = operator.episodes()
+            # One of an episode that ran before: left out.
+            await asyncio.to_thread(lib.deliver, 0, {}, [], 1)
+            await asyncio.to_thread(lib.boundary, lib.started_json(2))
+            for step in (1, 2):
+                await asyncio.to_thread(lib.deliver, step, {}, [], 2)
+            await asyncio.to_thread(lib.boundary, lib.ended_json(2, "success"))
+            # A third episode whose end the operator never hears: the next
+            # start ends it without an outcome.
+            await asyncio.to_thread(lib.boundary, lib.started_json(3))
+            await asyncio.to_thread(lib.deliver, 3, {}, [], 3)
+            await asyncio.to_thread(lib.boundary, lib.started_json(4))
+            await asyncio.to_thread(lib.deliver, 4, {}, [], 4)
+            await asyncio.sleep(0)
+            operator.close()
+            got = []
+            async for ep in stream:
+                assert isinstance(ep, OperatorEpisode)
+                steps = [a.step async for a in ep]
+                got.append((ep.episode.id, steps, ep.ended.outcome if ep.ended else None))
+            return got
+
+        assert asyncio.run(run()) == [(2, [1, 2], "success"), (3, [3], None), (4, [4], None)]
+
+    def test_episodes_needs_a_running_loop_and_aclose_stops_it(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        with pytest.raises(RuntimeError):
+            operator.episodes()
+        with pytest.raises(ValueError):
+
+            async def bad() -> None:
+                operator.episodes(maxsize=0)
+
+            asyncio.run(bad())
+
+        async def run() -> list[OperatorEpisode]:
+            stream = operator.episodes()
+            await stream.aclose()
+            await asyncio.to_thread(lib.boundary, lib.started_json(1))
+            await asyncio.sleep(0)
+            return [ep async for ep in stream]
+
+        assert asyncio.run(run()) == []
+
+    def test_a_close_with_a_delivery_still_running_keeps_the_episode_callback_alive(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        lib.destroy_status = -1
+
+        operator.close()
+
+        assert operator._episode_trampoline in reactor_robot._robot._WEDGED
+
+
 # ── against the real library ─────────────────────────────────────────────
 
 
@@ -438,6 +637,16 @@ needs_library = pytest.mark.skipif(
 class TestRealLibrary:
     def test_the_library_exports_every_operator_function(self) -> None:
         assert _ffi.has_operator(_ffi.get_lib())
+        assert _ffi.has_operator_episodes(_ffi.get_lib())
+
+    def test_an_end_with_an_unknown_outcome_is_an_invalid_argument(self) -> None:
+        lib = _ffi.get_lib()
+        error = ctypes.c_void_p()
+
+        assert lib.reactor_operator_on_episode(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        status = lib.reactor_operator_end_episode(None, b"{}", None, ctypes.byref(error))
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_robot._robot._check(lib, status, error)
 
     def test_a_config_without_a_session_is_an_invalid_argument(self) -> None:
         lib = _ffi.get_lib()

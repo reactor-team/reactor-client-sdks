@@ -43,14 +43,27 @@ shows: a camera by its name, which resumes the camera's view
     async for a in op.actions():  # each step's actions, joined to its frames
         print(a.step, a.frames.get("scene"), a.missing)
 
+An operator may also start an episode and end the one running with how it
+turned out; the robot sees that end as any other. `episodes()` hands over each
+episode with its actions::
+
+    op.start_episode(task="pick the cube")
+    async for ep in op.episodes():
+        async for a in ep:  # the actions of this episode, until it ends
+            if done(a):
+                await asyncio.to_thread(op.end_episode, outcome="success")
+        print(ep.episode.id, ep.ended.outcome)
+
 Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
 """
 
-from ._operator import Operator, OperatorActions, ViewFrame
+from ._operator import Operator, OperatorActions, OperatorEpisode, ViewFrame
 from ._robot import (
     Actions,
     Capture,
     Episode,
+    EpisodeEnded,
+    EpisodeResult,
     EpisodeScope,
     EpisodeSummary,
     InvalidArgumentError,
@@ -67,11 +80,13 @@ __all__ = [
     "Robot",
     "Operator",
     "OperatorActions",
+    "OperatorEpisode",
     "ViewFrame",
     "Capture",
     "Actions",
     "Episode",
-    "EpisodeSummary",
+    "EpisodeEnded",
+    "EpisodeResult",
     "EpisodeScope",
     "MediaReceived",
     "now_us",

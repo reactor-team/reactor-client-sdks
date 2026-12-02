@@ -1,5 +1,6 @@
 """The operator: joins a robot's running session, watches what the model
-shows, and receives each step's actions joined to the frames they came from.
+shows, receives each step's actions joined to the frames they came from, and
+follows, starts and ends its episodes.
 
 A thin layer over the operator's C ABI in libreactor_ffi, reached through the
 same ctypes bindings as `reactor_sdk`. The library is loaded on first use, not
@@ -17,20 +18,32 @@ import logging
 import queue
 import threading
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL
 
-from ._robot import _WEDGED, Actions, RobotError, _check
+from ._robot import _WEDGED, Actions, Episode, EpisodeEnded, RobotError, _check
 
 _log = logging.getLogger("reactor_robot")
 
 #: What `Operator.on_actions` accepts: a plain function, or an `async def` one
 #: when the actions are delivered on an event loop.
 OperatorActionsCallback = Callable[["OperatorActions"], Coroutine[Any, Any, None] | None]
+
+#: What `Operator.on_episode` accepts: a plain function, or an `async def` one
+#: when the boundaries are delivered on an event loop. It gets an `Episode`
+#: when one starts and an `EpisodeEnded` when one ends.
+EpisodeCallback = Callable[[Episode | EpisodeEnded], Coroutine[Any, Any, None] | None]
+
+#: How an episode turned out, as `Operator.end_episode` declares it.
+Outcome = Literal["success", "failure", "aborted"]
+
+#: A callback waiting to run: the generation it was queued in, the callback,
+#: and what it is called with.
+_Call = tuple[int, Callable[[Any], Coroutine[Any, Any, None] | None], Any]
 
 #: How many actions one `Operator.actions()` iterator holds by default before
 #: dropping the oldest.
@@ -45,6 +58,30 @@ def _lib() -> Any:
             "`cargo build -p reactor-ffi --release`"
         )
     return lib
+
+
+def _boundary(raw: bytes) -> Episode | EpisodeEnded:
+    """The episode boundary the library hands over as JSON."""
+    data = json.loads(raw)
+    if data["type"] == "episode_started":
+        return Episode(
+            id=int(data["episode_id"]),
+            task=data.get("task"),
+            seed=None if data.get("seed") is None else int(data["seed"]),
+            metadata=dict(data.get("metadata") or {}),
+        )
+    return _ended(data)
+
+
+def _ended(data: Mapping[str, Any]) -> EpisodeEnded:
+    return EpisodeEnded(
+        id=int(data["episode_id"]),
+        outcome=str(data["outcome"]),
+        ended_by=data.get("ended_by"),
+        reason=data.get("reason"),
+        steps=int(data["steps"]),
+        duration_ms=float(data["duration_ms"]),
+    )
 
 
 @dataclass(frozen=True)
@@ -147,6 +184,112 @@ class _ActionsStream:
         self._close()
 
 
+class OperatorEpisode:
+    """One episode, as `Operator.episodes()` hands it over, with its actions.
+
+    Iterate over it on the event loop of `episodes()` to get the actions of
+    this episode, in the order they arrived; the iteration ends once the
+    episode ended, after its last actions::
+
+        async for ep in op.episodes():
+            async for a in ep:
+                ...
+            print(ep.ended.outcome)
+
+    It holds up to the `maxsize` of `episodes()` actions not yet taken, and
+    drops the oldest when one more arrives.
+
+    Attributes:
+        episode: The episode, as the model announced its start.
+    """
+
+    def __init__(self, episode: Episode, maxsize: int) -> None:
+        self.episode = episode
+        self._ended: EpisodeEnded | None = None
+        self._actions = _ActionsStream(maxsize, lambda _stream: None)
+
+    @property
+    def ended(self) -> EpisodeEnded | None:
+        """How it ended, once the model announced it; None until then, and
+        when the operator closed or the next episode started before its end
+        was heard."""
+        return self._ended
+
+    def _end(self, ended: EpisodeEnded | None) -> None:
+        self._ended = ended
+        self._actions._close()
+
+    def __aiter__(self) -> OperatorEpisode:
+        return self
+
+    async def __anext__(self) -> OperatorActions:
+        return await self._actions.__anext__()
+
+    def __repr__(self) -> str:
+        return f"OperatorEpisode(episode={self.episode!r}, ended={self._ended!r})"
+
+
+class _EpisodesStream:
+    """The async iterator `Operator.episodes()` returns.
+
+    Fed on its event loop, in the order the model sent boundaries and actions:
+    each start makes an `OperatorEpisode`, the actions of the episode running
+    go to it, and its end closes it.
+    """
+
+    def __init__(self, maxsize: int, detach: Callable[[_EpisodesStream], None]) -> None:
+        self._maxsize = maxsize
+        self._started: collections.deque[OperatorEpisode] = collections.deque()
+        self._current: OperatorEpisode | None = None
+        self._ready = asyncio.Event()
+        self._closed = False
+        self._detach = detach
+
+    def _boundary(self, boundary: Episode | EpisodeEnded) -> None:
+        if self._closed:
+            return
+        current = self._current
+        if isinstance(boundary, Episode):
+            if current is not None:
+                current._end(None)
+            self._current = OperatorEpisode(boundary, self._maxsize)
+            self._started.append(self._current)
+            self._ready.set()
+        elif current is not None and current.episode.id == boundary.id:
+            current._end(boundary)
+            self._current = None
+
+    def _put(self, actions: OperatorActions) -> None:
+        current = self._current
+        if current is not None and actions.episode_id == current.episode.id:
+            current._actions._put(actions)
+
+    def _close(self) -> None:
+        self._closed = True
+        if self._current is not None:
+            self._current._end(None)
+            self._current = None
+        self._ready.set()
+
+    def __aiter__(self) -> _EpisodesStream:
+        return self
+
+    async def __anext__(self) -> OperatorEpisode:
+        while not self._started:
+            if self._closed:
+                raise StopAsyncIteration
+            self._ready.clear()
+            await self._ready.wait()
+        return self._started.popleft()
+
+    async def aclose(self) -> None:
+        """Stop receiving episodes; the episode running stops receiving
+        actions, and those not taken are dropped."""
+        self._detach(self)
+        self._started.clear()
+        self._close()
+
+
 class Operator:
     """An operator joined to the session a robot started.
 
@@ -167,6 +310,16 @@ class Operator:
     frames (`frame_window_ms`), is in `frames`; otherwise the camera is in
     `missing`.
 
+    The operator follows the session's episodes: `on_episode` gets each start
+    and end, in order with the actions, and `episodes()` hands over each
+    episode with its actions. It may start an episode with `start_episode`,
+    and end the one running with `end_episode`, saying how it turned out; the
+    robot sees that end as it sees any other::
+
+        op.start_episode(task="pick the cube")
+        ...
+        op.end_episode(outcome="success", reason="cube in the bin")
+
     Build one with `Operator.connect`; release it with `close()`, which leaves
     the session without ending it.
     """
@@ -180,22 +333,24 @@ class Operator:
         self._lock = threading.Lock()
         self._watched: tuple[str, ...] = ()
         self._route: tuple[OperatorActionsCallback, asyncio.AbstractEventLoop | None] | None = None
-        # Each queued actions carries the generation it was queued in; close()
+        self._episode_route: tuple[EpisodeCallback, asyncio.AbstractEventLoop | None] | None = None
+        # Each queued call carries the generation it was queued in; close()
         # moves to the next, so nothing queued before it runs after it.
         self._generation = 0
-        self._pending: queue.SimpleQueue[tuple[int, OperatorActionsCallback, OperatorActions]] = (
-            queue.SimpleQueue()
-        )
+        # The actions and episode callbacks share one queue, so that on one
+        # thread, or one loop, they run in the order the model sent both.
+        self._pending: queue.SimpleQueue[_Call] = queue.SimpleQueue()
         # Held by the thread running dispatch(), so callbacks run one at a time.
         self._dispatch_lock = threading.Lock()
         # Touched only on the loop the callback was set with.
-        self._on_loop: collections.deque[tuple[int, OperatorActionsCallback, OperatorActions]] = (
-            collections.deque()
-        )
+        self._on_loop: collections.deque[_Call] = collections.deque()
         self._drain: asyncio.Task[None] | None = None
         self._streams: weakref.WeakKeyDictionary[_ActionsStream, asyncio.AbstractEventLoop] = (
             weakref.WeakKeyDictionary()
         )
+        self._episode_streams: weakref.WeakKeyDictionary[
+            _EpisodesStream, asyncio.AbstractEventLoop
+        ] = weakref.WeakKeyDictionary()
         weak = weakref.ref(self)
 
         def deliver(raw: Any, _user_data: Any) -> None:
@@ -211,6 +366,25 @@ class Operator:
         status = lib.reactor_operator_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
         if status != _ffi.ROBOT_OK:
             raise RobotError(status, "could not set the actions callback")
+
+        def deliver_episode(raw: bytes, _user_data: Any) -> None:
+            # On the library's thread, the one actions arrive on: never raise
+            # into it.
+            try:
+                operator = weak()
+                if operator is not None:
+                    operator._deliver_episode(_boundary(raw))
+            except Exception:
+                _log.exception("could not deliver an episode boundary")
+
+        self._episode_trampoline: Any = None
+        if _ffi.has_operator_episodes(lib):
+            self._episode_trampoline = _ffi.OPERATOR_ON_EPISODE_FN(deliver_episode)
+            status = lib.reactor_operator_on_episode(
+                ctypes.c_void_p(handle), self._episode_trampoline, None
+            )
+            if status != _ffi.ROBOT_OK:
+                raise RobotError(status, "could not set the episode callback")
 
     @classmethod
     def connect(
@@ -334,16 +508,203 @@ class Operator:
                 loop = None
         self._route = (callback, loop)
 
+    def on_episode(
+        self,
+        callback: EpisodeCallback | None,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Set the callback that receives each boundary of an episode,
+        replacing the one before; None stops delivery. Boundaries arriving
+        while none is set are dropped.
+
+        The callback gets an `Episode` when one starts and an `EpisodeEnded`
+        when one ends, in the order the model sent them and the actions: on
+        the same thread or loop as the `on_actions` callback, an episode's
+        start comes before its first actions and its end after its last. An
+        operator that joins while an episode runs hears its end, not its
+        start.
+
+        Called with an event loop running, or with `loop`, it runs on that
+        loop, and may be an `async def`. Otherwise it runs on whichever
+        thread calls `dispatch`. An exception it raises is logged.
+
+        Raises:
+            RuntimeError: The loaded libreactor_ffi has no operator episode
+                functions.
+        """
+        self._require_episodes("on_episode()")
+        if callback is None:
+            self._episode_route = None
+            return
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+        self._episode_route = (callback, loop)
+
+    def _require_episodes(self, what: str) -> None:
+        if self._episode_trampoline is None:
+            raise RuntimeError(
+                f"{what}: the loaded libreactor_ffi has no operator episode functions; "
+                "rebuild it with `cargo build -p reactor-ffi --release`"
+            )
+
+    def start_episode(
+        self,
+        task: str | None = None,
+        seed: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Episode:
+        """Start an episode, and return it once the model announced it.
+
+        Blocks for a round trip to the model; from async code, run it with
+        `asyncio.to_thread`.
+
+        Args:
+            task: The task the policy is asked to perform; left out when None.
+            seed: An integer seed; left out when None.
+            metadata: A JSON-serializable mapping; left out when None.
+
+        Raises:
+            InvalidArgumentError: A field of the wrong type.
+            NotConnectedError: The operator left its session.
+            RobotError: The model refused: an episode already runs, or a field
+                it cannot take; or the operator's role may not start episodes.
+            TypeError: `metadata` is not JSON-serializable.
+            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+                has no operator episode functions.
+        """
+        self._require_episodes("start_episode()")
+        fields: dict[str, Any] = {}
+        if task is not None:
+            fields["task"] = task
+        if seed is not None:
+            fields["seed"] = seed
+        if metadata is not None:
+            fields["metadata"] = dict(metadata)
+        start = json.dumps(fields).encode()
+        lib = self._lib
+        episode_id = ctypes.c_uint64()
+        error = ctypes.c_void_p()
+        with self._lock:
+            if self._handle is None:
+                raise RuntimeError("start_episode(): the operator is closed")
+            status = lib.reactor_operator_start_episode(
+                ctypes.c_void_p(self._handle), start, ctypes.byref(episode_id), ctypes.byref(error)
+            )
+        _check(lib, status, error)
+        return Episode(
+            id=int(episode_id.value),
+            task=task,
+            seed=seed,
+            metadata=dict(metadata) if metadata is not None else {},
+        )
+
+    def end_episode(
+        self, outcome: Outcome | None = None, reason: str | None = None
+    ) -> EpisodeEnded | None:
+        """End the episode running, whichever it is, with how it turned out.
+
+        The robot sees the end as it sees any other: its `run_episode` returns
+        with this outcome, and it plays no chunk of the episode after it.
+        Blocks for a round trip to the model; from async code, run it with
+        `asyncio.to_thread`.
+
+        Args:
+            outcome: ``"success"``, ``"failure"`` or ``"aborted"``; None, the
+                default, declares nothing, and the model records ``aborted``.
+            reason: Why, for a person to read; left out when None.
+
+        Returns:
+            How the episode ended, as the model announced it; None when no
+            episode ran, and nothing ended.
+
+        Raises:
+            InvalidArgumentError: An outcome other than the three above, or a
+                reason that is not a string.
+            NotConnectedError: The operator left its session.
+            RobotError: The model refused for another reason than no episode
+                running, or the operator's role may not end episodes.
+            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+                has no operator episode functions.
+        """
+        self._require_episodes("end_episode()")
+        fields: dict[str, Any] = {}
+        if outcome is not None:
+            fields["outcome"] = outcome
+        if reason is not None:
+            fields["reason"] = reason
+        lib = self._lib
+        ended = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        with self._lock:
+            if self._handle is None:
+                raise RuntimeError("end_episode(): the operator is closed")
+            status = lib.reactor_operator_end_episode(
+                ctypes.c_void_p(self._handle),
+                json.dumps(fields).encode(),
+                ctypes.byref(ended),
+                ctypes.byref(error),
+            )
+        _check(lib, status, error)
+        if not ended.value:
+            return None
+        try:
+            return _ended(json.loads(ctypes.string_at(ended.value)))
+        finally:
+            lib.reactor_free_string(ended)
+
+    def episodes(self, *, maxsize: int = DEFAULT_ACTIONS_QUEUE) -> AsyncIterator[OperatorEpisode]:
+        """Iterate over the episodes that start from this call on, each with
+        its actions, on the running event loop::
+
+            async for ep in op.episodes():
+                async for a in ep:  # until the episode ends
+                    print(ep.episode.id, a.step)
+                print(ep.ended.outcome)
+
+        Each episode is handed over as it starts; iterating over it gives the
+        actions computed in it, in the order they arrived, until its end,
+        which is then in `OperatorEpisode.ended`. Actions of no episode whose
+        start this iterator heard, such as those of an episode that ran when
+        it was made, are left out. Each episode holds up to `maxsize` actions
+        not yet taken, and drops the oldest when one more arrives. The
+        iterator ends once the operator is closed, and `aclose()` stops it
+        earlier.
+
+        Raises:
+            RuntimeError: No event loop is running, or the loaded
+                libreactor_ffi has no operator episode functions.
+            ValueError: `maxsize` is below one.
+        """
+        self._require_episodes("episodes()")
+        if maxsize < 1:
+            raise ValueError("episodes(): maxsize must be at least 1")
+        loop = asyncio.get_running_loop()
+        stream = _EpisodesStream(maxsize, self._detach_episodes)
+        with self._lock:
+            if self._handle is None:
+                stream._close()
+            else:
+                self._episode_streams[stream] = loop
+        return stream
+
+    def _detach_episodes(self, stream: _EpisodesStream) -> None:
+        with self._lock:
+            self._episode_streams.pop(stream, None)
+
     def dispatch(self, timeout: float | None = 0.0) -> int:
-        """Run the actions callbacks waiting for a thread, on this one.
+        """Run the actions and episode callbacks waiting for a thread, on this
+        one.
 
         For a callback set without an event loop. Waits up to `timeout` seconds
-        (None: for ever) for the first actions, then runs every one already
-        waiting, and returns how many ran.
+        (None: for ever) for the first, then runs every one already waiting,
+        in the order they arrived, and returns how many ran.
 
-        Threads calling it at once take turns: the callbacks run one at a time,
-        in the order the actions arrived in. Actions queued before `close()`
-        never run.
+        Threads calling it at once take turns: the callbacks run one at a time.
+        Calls queued before `close()` never run.
         """
         with self._dispatch_lock:
             ran = 0
@@ -355,15 +716,15 @@ class Operator:
             except queue.Empty:
                 return 0
             while True:
-                generation, callback, actions = item
+                generation, callback, argument = item
                 if generation == self._generation:
                     try:
-                        result = callback(actions)
+                        result = callback(argument)
                         if asyncio.iscoroutine(result):
                             result.close()
-                            _log.error("async actions callback %r needs an event loop", callback)
+                            _log.error("async callback %r needs an event loop", callback)
                     except Exception:
-                        _log.exception("error in actions callback %r", callback)
+                        _log.exception("error in callback %r", callback)
                     ran += 1
                 try:
                     item = self._pending.get_nowait()
@@ -404,61 +765,90 @@ class Operator:
     def _deliver(self, actions: OperatorActions) -> None:
         with self._lock:
             streams = list(self._streams.items())
+            episode_streams = list(self._episode_streams.items())
         for stream, stream_loop in streams:
             try:
                 stream_loop.call_soon_threadsafe(stream._put, actions)
             except RuntimeError:
                 _log.debug("actions arrived after an iterator's event loop closed")
-        route = self._route
+        for episodes, stream_loop in episode_streams:
+            try:
+                stream_loop.call_soon_threadsafe(episodes._put, actions)
+            except RuntimeError:
+                _log.debug("actions arrived after an iterator's event loop closed")
+        self._route_call(self._route, actions)
+
+    def _deliver_episode(self, boundary: Episode | EpisodeEnded) -> None:
+        with self._lock:
+            episode_streams = list(self._episode_streams.items())
+        for episodes, stream_loop in episode_streams:
+            try:
+                stream_loop.call_soon_threadsafe(episodes._boundary, boundary)
+            except RuntimeError:
+                _log.debug("an episode boundary arrived after an iterator's event loop closed")
+        self._route_call(self._episode_route, boundary)
+
+    def _route_call(
+        self,
+        route: tuple[Callable[[Any], Coroutine[Any, Any, None] | None], Any] | None,
+        argument: Any,
+    ) -> None:
+        """Hand `argument` to the callback of `route`, on its loop or for
+        `dispatch`, behind every call queued before it there."""
         if route is None:
             return
         callback, loop = route
         generation = self._generation
         if loop is None:
-            self._pending.put((generation, callback, actions))
+            self._pending.put((generation, callback, argument))
             return
         try:
-            loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, actions)
+            loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, argument)
         except RuntimeError:
-            _log.debug("actions arrived after the event loop closed; dropping them")
+            _log.debug("a callback's argument arrived after the event loop closed; dropping it")
 
     def _enqueue_on_loop(
-        self, generation: int, callback: OperatorActionsCallback, actions: OperatorActions
+        self,
+        generation: int,
+        callback: Callable[[Any], Coroutine[Any, Any, None] | None],
+        argument: Any,
     ) -> None:
-        """On the loop: queue the actions for the one task that runs callbacks
+        """On the loop: queue the call for the one task that runs callbacks
         there, so an `async def` callback finishes before the next one starts."""
         if generation != self._generation:
             return
-        self._on_loop.append((generation, callback, actions))
+        self._on_loop.append((generation, callback, argument))
         if self._drain is None or self._drain.done():
             self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
 
     async def _drain_on_loop(self) -> None:
         while self._on_loop:
-            generation, callback, actions = self._on_loop.popleft()
+            generation, callback, argument = self._on_loop.popleft()
             if generation != self._generation:
                 continue
             try:
-                result = callback(actions)
+                result = callback(argument)
                 if asyncio.iscoroutine(result):
                     await result
             except Exception:
-                _log.exception("error in actions callback %r", callback)
+                _log.exception("error in callback %r", callback)
 
     def close(self) -> None:
         """Leave the session and release the operator; the session goes on.
         Idempotent.
 
-        Blocks while an actions delivery in flight returns, then while the
-        operator leaves. Actions queued for a callback and not run yet never
-        run. Every `actions()` iterator ends once it has handed
-        out what it holds.
+        Blocks while a delivery in flight returns, then while the operator
+        leaves. Actions and episode boundaries queued for a callback and not
+        run yet never run. Every `actions()` and `episodes()` iterator ends once
+        it has handed out what it holds.
         """
         with self._lock:
             handle, self._handle = self._handle, None
             self._watched = ()
             streams = list(self._streams.items())
             self._streams.clear()
+            episode_streams = list(self._episode_streams.items())
+            self._episode_streams.clear()
         if handle is None:
             return
         # Actions queued for a thread or a loop and not run yet are dropped;
@@ -470,14 +860,21 @@ class Operator:
             except queue.Empty:
                 break
         if self._lib.reactor_operator_destroy(ctypes.c_void_p(handle)) != 0:
-            # The library may still call it: keep it alive for good.
+            # The library may still call them: keep them alive for good.
             _WEDGED.append(self._trampoline)
-            _log.warning("operator closed while an actions delivery was still running")
+            if self._episode_trampoline is not None:
+                _WEDGED.append(self._episode_trampoline)
+            _log.warning("operator closed while a delivery was still running")
         for stream, loop in streams:
             try:
                 loop.call_soon_threadsafe(stream._close)
             except RuntimeError:
                 stream._closed = True
+        for episodes, loop in episode_streams:
+            try:
+                loop.call_soon_threadsafe(episodes._close)
+            except RuntimeError:
+                episodes._closed = True
 
     def __del__(self) -> None:
         try:

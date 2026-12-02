@@ -1604,6 +1604,49 @@ typedef void (*reactor_operator_on_actions_fn)(const ReactorOperatorActions *act
  */
 int reactor_operator_on_actions(ReactorOperator *op, reactor_operator_on_actions_fn callback, void *user_data);
 
+typedef void (*reactor_operator_on_episode_fn)(const char *boundary_json, void *user_data);
+
+/*
+ * Set the callback that receives each boundary of an episode the model
+ * announces; NULL stops delivery.  boundary_json is a JSON object borrowed
+ * for the call: {"type": "episode_started", episode_id, task, seed,
+ * metadata} or {"type": "episode_ended", episode_id, outcome, ended_by,
+ * reason, steps, duration_ms}; absent fields are null.
+ *
+ * Runs on the thread of the actions callback, one call at a time, in the
+ * order the model sent boundaries and actions: an episode's start before its
+ * first actions, its end after its last.  A boundary is never dropped to make
+ * room for actions; one arriving while no callback is set is dropped.  The
+ * callback and user_data stay callable until reactor_operator_destroy()
+ * returns 0.  REACTOR_ROBOT_INVALID_ARGUMENT when op is NULL.
+ */
+int reactor_operator_on_episode(ReactorOperator *op, reactor_operator_on_episode_fn callback, void *user_data);
+
+/*
+ * Start an episode and store its id in *episode_id_out.  start_json is NULL
+ * or a JSON object with task (string), seed (integer) and metadata (object),
+ * each optional.  Blocks until the model announced it.
+ *
+ * REACTOR_ROBOT_CORE_ERROR: the role may not start episodes, the model refused
+ * (an episode already runs, a field it cannot take), or announced none.
+ */
+int reactor_operator_start_episode(ReactorOperator *op, const char *start_json, uint64_t *episode_id_out, char **error_out);
+
+/*
+ * End the episode running, whichever it is.  end_json is NULL, declaring
+ * nothing (the model records it as aborted), or a JSON object with outcome
+ * ("success", "failure" or "aborted") and reason (string), each optional.
+ * Blocks until the model announced the end; the robot hears it as any other
+ * end and plays no chunk of the episode after it.
+ *
+ * When ended_json_out is not NULL, stores there the end as
+ * reactor_operator_on_episode() hands it over, heap-allocated (release with
+ * reactor_free_string()), or NULL when no episode ran.
+ * REACTOR_ROBOT_CORE_ERROR: the role may not end episodes, the model refused
+ * for another reason than no episode running, or announced no end.
+ */
+int reactor_operator_end_episode(ReactorOperator *op, const char *end_json, char **ended_json_out, char **error_out);
+
 /*
  * Leave the session and release an operator; the session goes on.  Blocks
  * while a callback in flight returns, then while the operator leaves.
