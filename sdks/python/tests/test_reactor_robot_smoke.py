@@ -63,6 +63,8 @@ class FakeRobotLib:
         self.runs: dict[int, tuple[int, int]] = {}
         self.freed_runs: list[int] = []
         self.on_wait: Any = None
+        self.results_status = _ffi.ROBOT_OK
+        self.recorded: list[tuple[int, str]] = []
         self._next = 100
         self._strings: list[Any] = []
 
@@ -208,6 +210,56 @@ class FakeRobotLib:
     def reactor_episode_run_free(self, run: Any) -> None:
         self.freed_runs.append(_value(run))
         del self.runs[_value(run)]
+
+    # -- step results --------------------------------------------------------
+
+    def _json_out(self, out: Any, value: Any) -> None:
+        buf = ctypes.create_string_buffer(json.dumps(value).encode())
+        self._strings.append(buf)
+        out._obj.value = ctypes.addressof(buf)
+
+    def reactor_robot_episode_steps(self, robot, episode_id, steps_out, error_out) -> int:
+        assert _value(robot) == 42
+        if self.results_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.results_status)
+        step = {
+            "number": 5,
+            "step": 4,
+            "capture_time_us": 1_000_200,
+            "episode_id": _value(episode_id),
+            "episode_step": 1,
+            "sent": True,
+            "chunk": [[0.5, 1.5]],
+            "dt_ms": 20.0,
+            "names": ["j0", "j1"],
+            "extra": {},
+            "generate_ms": 4.0,
+            "observation_age_ms": 6.0,
+            "capture_to_action_ms": None,
+            "task": "pick the cube",
+            "skew_us": {"scene": 0},
+            "repeated": [],
+            "missing": [],
+            "future_field": 1,
+            "files": [{"name": "step.json", "content_type": "application/json", "size": 300}],
+        }
+        self._json_out(steps_out, [step])
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_episode_record(self, robot, episode_id, path, out, error_out) -> int:
+        assert _value(robot) == 42
+        if self.results_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.results_status)
+        self.recorded.append((_value(episode_id), path.decode()))
+        recording = {
+            "path": path.decode(),
+            "session_id": "sess_1",
+            "episode": {"episode_id": _value(episode_id), "outcome": "success"},
+            "cameras": ["scene"],
+            "steps": [4, 5],
+        }
+        self._json_out(out, recording)
+        return _ffi.ROBOT_OK
 
     # -- the policy ----------------------------------------------------------
 
@@ -716,6 +768,58 @@ class TestRunEpisodes:
             robot.run_episodes(None, -1)
         with pytest.raises(RuntimeError, match="not started by a Robot"):
             reactor_robot.Episode(id=1, task=None, seed=None, metadata={}).run()
+
+
+class TestEpisodeResults:
+    def test_an_episodes_steps_are_read_with_every_field(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        episode = robot.start_episode(task="pick the cube")
+        (step,) = episode.steps()
+        assert isinstance(step, reactor_robot.EpisodeStep)
+        assert (step.number, step.step) == (5, 4)
+        assert (step.capture_time_us, step.episode_id) == (1_000_200, episode.id)
+        assert step.chunk == [[0.5, 1.5]]
+        assert step.names == ["j0", "j1"]
+        assert step.capture_to_action_ms is None
+        assert step.skew_us == {"scene": 0}
+        assert step.files == (reactor_robot.StepFile("step.json", "application/json", 300),)
+        assert step.raw["future_field"] == 1
+        assert "files" not in step.raw and "number" not in step.raw
+        assert lib.freed_strings, "the library's string is released"
+
+    def test_an_episode_is_recorded_to_the_directory_asked_for(
+        self, robot: Robot, lib: FakeRobotLib, tmp_path: Path
+    ) -> None:
+        episode = robot.start_episode()
+        recording = episode.record(tmp_path / "ep")
+        assert lib.recorded == [(episode.id, str(tmp_path / "ep"))]
+        assert recording.path == tmp_path / "ep"
+        assert recording.session_id == "sess_1"
+        assert recording.episode["outcome"] == "success"
+        assert (recording.cameras, recording.steps) == (["scene"], [4, 5])
+        # By its id as well as by the episode.
+        robot.record_episode(7, "elsewhere")
+        assert lib.recorded[-1] == (7, "elsewhere")
+
+    def test_a_failed_read_raises_with_the_library_message(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        lib.results_status = _ffi.ROBOT_CORE_ERROR
+        lib.error_message = b"session sess_1 has no step results"
+        with pytest.raises(RobotError, match="no step results"):
+            robot.episode_steps(1)
+        lib.results_status = _ffi.ROBOT_INVALID_ARGUMENT
+        lib.error_message = b"ep is not empty"
+        with pytest.raises(InvalidArgumentError, match="not empty"):
+            robot.record_episode(1, "ep")
+
+    def test_an_episode_not_started_by_a_robot_has_no_results(self) -> None:
+        episode = reactor_robot.Episode(id=1, task=None, seed=None, metadata={})
+        with pytest.raises(RuntimeError, match="not started by a Robot"):
+            episode.steps()
+        with pytest.raises(RuntimeError, match="not started by a Robot"):
+            episode.record("ep")
 
 
 # ── against the real library ─────────────────────────────────────────────

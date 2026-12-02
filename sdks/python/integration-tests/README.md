@@ -90,6 +90,14 @@ and start and end one of its own, against a variant of the reference policy
 whose episodes a client starts, `reactor/robot-echo-episodes` by default; point
 it at another with `REACTOR_ROBOT_EPISODES_MODEL_NAME`.
 
+`test_episode_results_e2e.py` runs an episode, reads its steps back from the
+model's step results, records them, and exports them with `reactor-robot
+export` as a LeRobot dataset and as an MCAP file, against the same variant with
+explicit episodes, which must save step results and its observations
+(`save_observations`). The tool is built with its `export` feature: `cargo
+build -p reactor-ffi --release --features export`, or point `REACTOR_ROBOT_CLI`
+at the binary.
+
 `test_robot_replay_e2e.py` runs the `reactor-robot replay` command-line tool,
 built with `libreactor_ffi` (`cargo build -p reactor-ffi --release`, or point
 `REACTOR_ROBOT_CLI` at the binary). It replays a recording of three cameras,

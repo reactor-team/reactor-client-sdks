@@ -117,7 +117,11 @@ description = "[Quality] Clippy with warnings denied"
 # libwebrtc archive's own trunk libc++ headers (`-nostdinc++`), which the distro
 # clang++ is generally too old to parse. macOS uses the platform libc++ and needs
 # nothing. On Linux, set CXX to a recent clang++ — see the CI workflow.
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+#
+# reactor-ffi's `export` feature (the command-line tool's `export`, with the
+# Parquet and MCAP writers) is on here and in test:rust, so its code is linted
+# and tested although the library builds for the SDKs leave it off.
+run = "cargo clippy --workspace --all-targets --features reactor-ffi/export -- -D warnings"
 
 [tasks."check:wasm"]
 description = "[Build] cargo check reactor-wasm for the browser target"
@@ -140,7 +144,7 @@ wasm-pack build crates/reactor-wasm   --target web   --out-dir pkg   --out-name 
 [tasks."test:rust"]
 description = "[Testing] Rust workspace tests via nextest + doctests"
 run = [
-    "cargo nextest run --workspace --no-tests=pass",
+    "cargo nextest run --workspace --features reactor-ffi/export --no-tests=pass",
     "cargo test --workspace --doc",
 ]
 
@@ -195,7 +199,8 @@ run = [
     # this suite is nothing but live-session calls, so it needs a real build
     # rather than skipping quietly. Same command build:wheel uses, and same
     # reasoning as test:js:integration-tests's explicit sequential steps below.
-    "cargo build -p reactor-ffi --release",
+    # With `export`, for the reactor-robot tool test_episode_results_e2e runs.
+    "cargo build -p reactor-ffi --release --features export",
     # No --reruns here: retrying a transient failure (the live model's shared
     # session-creation quota, its capacity pool, a session/SDP poll timing
     # out) is scripts/retry.sh's job now, wrapping just this line — not a

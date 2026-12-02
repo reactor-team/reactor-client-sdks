@@ -6,6 +6,11 @@
 //! [`reactor_robot::replay`] for the recording and the faults, and `USAGE`
 //! below for the command line.
 //!
+//! `reactor-robot export` turns episodes a robot recorded from a model's step
+//! results (`Robot::record_episode`) into a LeRobot dataset or an MCAP file.
+//! It is built with this crate's `export` feature; without it, the command
+//! says so. See `reactor_robot::export`.
+//!
 //! What it prints on stdout is one JSON object per line, each with an
 //! `event`:
 //!
@@ -14,11 +19,13 @@
 //!   recording's index of the newest capture sent by then (`null` before
 //!   the first);
 //! - `done`: the replay's `report`, the `actions` received, and the newest
-//!   `status`, asked for once the replay is over.
+//!   `status`, asked for once the replay is over;
+//! - `exported`: the `format`, the `out` path, and the `episodes`, rows or
+//!   messages, and `cameras` written.
 //!
-//! Logs go to stderr. It exits with 0 once the replay is over, 1 when it
-//! could not connect or the replay failed, and 2 for a command line it
-//! cannot read.
+//! Logs go to stderr. It exits with 0 once the replay or the export is over,
+//! 1 when it could not connect, the replay failed or the export failed, and 2
+//! for a command line it cannot read.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,6 +41,7 @@ use serde_json::{json, Map, Value};
 
 const USAGE: &str = "\
 usage: reactor-robot replay <RECORDING> --model <MODEL> [options]
+       reactor-robot export <EPISODE>... --format lerobot|mcap --out <PATH> [options]
 
 Plays the recording in the directory RECORDING (its captures.jsonl and the
 RGB8 frames it names) to a session of MODEL, at the rate and with the stamps
@@ -60,7 +68,16 @@ indexes in the recording, TO excluded; without them a fault applies to every
 capture. Each fault may be given more than once.
 
 A session on the coordinator takes a token from the REACTOR_JWT environment
-variable.";
+variable.
+
+export writes the episodes recorded in the directories EPISODE, in that order,
+as one LeRobot dataset (a new directory OUT) or one MCAP file (a new file OUT).
+A model keeps each step's results for 300 s: record an episode before then.
+
+export options:
+  --fps N               the rate of the dataset's rows and videos (default: the
+                        median rate of the captures)
+  --robot-type NAME     the robot_type of a LeRobot dataset (default: unknown)";
 
 const DEFAULT_API_URL: &str = "https://api.reactor.inc";
 const JWT_ENV: &str = "REACTOR_JWT";
@@ -73,6 +90,14 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("replay") => match ReplayArgs::parse(&args[1..]) {
             Ok(Some(replay)) => run_replay(replay),
+            Ok(None) => {
+                println!("{USAGE}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => usage_error(&message),
+        },
+        Some("export") => match ExportArgs::parse(&args[1..]) {
+            Ok(Some(export)) => run_export(export),
             Ok(None) => {
                 println!("{USAGE}");
                 ExitCode::SUCCESS
@@ -155,6 +180,143 @@ impl ReplayArgs {
             settle: Duration::from_millis(settle_ms),
         }))
     }
+}
+
+/// What `reactor-robot export` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    LeRobot,
+    Mcap,
+}
+
+/// The command line of `reactor-robot export`.
+#[derive(Debug)]
+struct ExportArgs {
+    episodes: Vec<PathBuf>,
+    format: ExportFormat,
+    out: PathBuf,
+    fps: Option<u32>,
+    robot_type: Option<String>,
+}
+
+impl ExportArgs {
+    /// Reads the arguments after `export`; `None` when help was asked for.
+    fn parse(args: &[String]) -> Result<Option<ExportArgs>, String> {
+        let mut episodes = Vec::new();
+        let mut format = None;
+        let mut out = None;
+        let mut fps = None;
+        let mut robot_type = None;
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) if arg.starts_with("--") => (flag, Some(value.to_owned())),
+                _ => (arg.as_str(), None),
+            };
+            let mut value = || {
+                inline
+                    .clone()
+                    .or_else(|| rest.next().cloned())
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
+            match flag {
+                "-h" | "--help" => return Ok(None),
+                "--format" => {
+                    format = Some(match value()?.as_str() {
+                        "lerobot" => ExportFormat::LeRobot,
+                        "mcap" => ExportFormat::Mcap,
+                        other => return Err(format!("--format {other:?}: lerobot or mcap")),
+                    });
+                }
+                "--out" => out = Some(PathBuf::from(value()?)),
+                "--fps" => {
+                    let raw = value()?;
+                    fps = Some(
+                        raw.parse()
+                            .ok()
+                            .filter(|fps| *fps > 0)
+                            .ok_or_else(|| format!("--fps {raw:?} is not a rate above 0"))?,
+                    );
+                }
+                "--robot-type" => robot_type = Some(value()?),
+                _ if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
+                _ => episodes.push(PathBuf::from(arg)),
+            }
+        }
+        if episodes.is_empty() {
+            return Err("no episode directory".into());
+        }
+        Ok(Some(ExportArgs {
+            episodes,
+            format: format.ok_or("--format is required")?,
+            out: out.ok_or("--out is required")?,
+            fps,
+            robot_type,
+        }))
+    }
+}
+
+#[cfg(feature = "export")]
+fn run_export(args: ExportArgs) -> ExitCode {
+    use reactor_robot::export::{lerobot, mcap, ExportOptions};
+    use reactor_robot::EpisodeRecording;
+
+    let mut recordings = Vec::with_capacity(args.episodes.len());
+    for dir in &args.episodes {
+        match EpisodeRecording::load(dir) {
+            Ok(recording) => recordings.push(recording),
+            Err(error) => return failed(&format!("{}: {error}", dir.display())),
+        }
+    }
+    let written = match args.format {
+        ExportFormat::LeRobot => {
+            let options = ExportOptions {
+                fps: args.fps,
+                robot_type: args.robot_type,
+            };
+            lerobot::write(&recordings, &args.out, &options).map(|done| {
+                json!({
+                    "format": "lerobot",
+                    "episodes": done.episodes,
+                    "frames": done.frames,
+                    "fps": done.fps,
+                    "cameras": done.cameras,
+                })
+            })
+        }
+        ExportFormat::Mcap => mcap::write(&recordings, &args.out).map(|done| {
+            json!({
+                "format": "mcap",
+                "episodes": done.episodes,
+                "messages": done.messages,
+                "cameras": done.cameras,
+            })
+        }),
+    };
+    match written {
+        Ok(mut line) => {
+            line["event"] = "exported".into();
+            line["out"] = args.out.display().to_string().into();
+            emit(line);
+            ExitCode::SUCCESS
+        }
+        Err(error) => failed(&format!("the export failed: {error}")),
+    }
+}
+
+#[cfg(not(feature = "export"))]
+fn run_export(args: ExportArgs) -> ExitCode {
+    let _ = (
+        args.episodes,
+        args.format,
+        args.out,
+        args.fps,
+        args.robot_type,
+    );
+    failed(
+        "this reactor-robot was built without export: \
+         cargo build -p reactor-ffi --release --features export",
+    )
 }
 
 /// Prints one JSON object on its own line of stdout.
@@ -390,6 +552,48 @@ mod tests {
         assert!(args.faults.is_empty());
         assert_eq!(args.settle, Duration::from_millis(DEFAULT_SETTLE_MS));
         assert!(parse(&["--help"]).unwrap().is_none());
+    }
+
+    fn parse_export(args: &[&str]) -> Result<Option<ExportArgs>, String> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        ExportArgs::parse(&args)
+    }
+
+    #[test]
+    fn the_export_command_line_is_read_with_its_episodes() {
+        let args = parse_export(&[
+            "ep1",
+            "ep2",
+            "--format=lerobot",
+            "--out",
+            "dataset",
+            "--fps",
+            "15",
+            "--robot-type",
+            "so100",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(args.episodes, [PathBuf::from("ep1"), PathBuf::from("ep2")]);
+        assert_eq!(args.format, ExportFormat::LeRobot);
+        assert_eq!(args.out, PathBuf::from("dataset"));
+        assert_eq!(args.fps, Some(15));
+        assert_eq!(args.robot_type.as_deref(), Some("so100"));
+        let args = parse_export(&["ep", "--format", "mcap", "--out", "ep.mcap"])
+            .unwrap()
+            .unwrap();
+        assert_eq!((args.format, args.fps), (ExportFormat::Mcap, None));
+        assert!(parse_export(&["--help"]).unwrap().is_none());
+        for bad in [
+            &["--format", "mcap", "--out", "x"][..],
+            &["ep", "--out", "x"],
+            &["ep", "--format", "csv", "--out", "x"],
+            &["ep", "--format", "mcap"],
+            &["ep", "--format", "mcap", "--out", "x", "--fps", "0"],
+            &["ep", "--format", "mcap", "--out", "x", "--bogus"],
+        ] {
+            assert!(parse_export(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
