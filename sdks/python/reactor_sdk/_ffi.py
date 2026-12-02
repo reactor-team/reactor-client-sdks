@@ -323,6 +323,7 @@ def _load() -> ctypes.CDLL:
     _bind_step_result_data(lib)
     _bind_step_codecs(lib)
     _bind_robot(lib)
+    _bind_operator(lib)
     return lib
 
 
@@ -348,6 +349,7 @@ ROBOT_INVALID_ARGUMENT = 1
 ROBOT_NOT_CONNECTED = 2
 ROBOT_UNKNOWN_CAMERA = 3
 ROBOT_CORE_ERROR = 4
+ROBOT_UNKNOWN_TRACK = 5
 
 #: A frame's pixel layout: three bytes per pixel, rows top to bottom, no padding.
 PIXEL_FORMAT_RGB8 = 0
@@ -404,6 +406,45 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
     lib.reactor_robot_destroy.restype = ctypes.c_int
     lib.reactor_robot_destroy.argtypes = [ctypes.c_void_p]
+
+
+#: The operator's functions, which `reactor_robot.Operator` is built on. Added
+#: without an ABI bump, so bound only when present; `has_operator()` is what a
+#: caller asks before using one. They return the `ROBOT_*` statuses.
+OPERATOR_FUNCTIONS = (
+    "reactor_operator_connect",
+    "reactor_operator_watch",
+    "reactor_operator_destroy",
+)
+
+
+def has_operator(lib: object) -> bool:
+    """Whether `lib` exports every operator function."""
+    return all(hasattr(lib, name) for name in OPERATOR_FUNCTIONS)
+
+
+def _bind_operator(lib: ctypes.CDLL) -> None:
+    if not has_operator(lib):
+        return
+    # Heap strings to free with reactor_free_string, as in _bind_robot.
+    string_out = ctypes.POINTER(ctypes.c_void_p)
+
+    lib.reactor_operator_connect.restype = ctypes.c_int
+    lib.reactor_operator_connect.argtypes = [
+        ctypes.c_char_p,  # config_json
+        ctypes.POINTER(ctypes.c_void_p),  # operator_out
+        string_out,  # error_out
+    ]
+    lib.reactor_operator_watch.restype = ctypes.c_int
+    lib.reactor_operator_watch.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_char_p,  # names_json
+        string_out,  # watched_json_out (NULL = not wanted)
+        string_out,  # error_out
+    ]
+    # Always 0 (see reactor_ffi.h).
+    lib.reactor_operator_destroy.restype = ctypes.c_int
+    lib.reactor_operator_destroy.argtypes = [ctypes.c_void_p]
 
 
 #: The functions stepped generation added. They arrived without an ABI bump —

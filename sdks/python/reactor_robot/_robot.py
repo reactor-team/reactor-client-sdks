@@ -62,10 +62,16 @@ class UnknownCameraError(RobotError):
     """A camera the model does not declare, or that the robot did not publish."""
 
 
+class UnknownTrackError(RobotError, LookupError):
+    """A name to watch is neither a camera of the model with a view nor one of
+    its outputs."""
+
+
 _ERRORS: dict[int, type[RobotError]] = {
     _ffi.ROBOT_INVALID_ARGUMENT: InvalidArgumentError,
     _ffi.ROBOT_NOT_CONNECTED: NotConnectedError,
     _ffi.ROBOT_UNKNOWN_CAMERA: UnknownCameraError,
+    _ffi.ROBOT_UNKNOWN_TRACK: UnknownTrackError,
 }
 
 
