@@ -15,9 +15,12 @@
 //! [`Robot::on_actions`](crate::Robot::on_actions) on one thread of its own, in
 //! the order the messages arrived, one call at a time. It reads the episode
 //! boundaries on that same thread, in the same order, and drops a chunk of
-//! an episode other than the one running ([`episode`](crate::episode)).
+//! an episode other than the one running ([`episode`](crate::episode)). It
+//! tells the robot's holds, in that order too, of every chunk handed on and
+//! of every reason to hold that arrives with the session's events
+//! ([`hold`](crate::hold)).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -27,7 +30,8 @@ use reactor_core::events::ReactorEvent;
 use reactor_core::state::ReactorStatus;
 use serde_json::{Map, Value};
 
-use crate::episode::{EpisodeMessage, EpisodeTracker};
+use crate::episode::{EpisodeMessage, EpisodeState, EpisodeTracker};
+use crate::hold::{policy_disabled, HoldMonitor, HoldReason};
 use crate::pending::PendingCaptures;
 
 /// The message a step's actions arrive as.
@@ -390,9 +394,14 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// dropped; those it admits are counted as steps of their episode. Each
 /// message also answers the captures sent with
 /// [`Robot::send`](crate::Robot::send) that wait for it, before the callback
-/// runs, and the session ending ends every capture still waiting. A callback
-/// that panics is logged and delivery goes on with the next message. The
-/// thread ends when the core client is dropped.
+/// runs, and the session ending ends every capture still waiting.
+///
+/// Every chunk handed on ends the robot's hold, before the callback runs;
+/// an `actions_failed`, the session leaving ready after it was, the running
+/// episode's end and a `robot_status` with the policy off each start one
+/// ([`hold`](crate::hold)). A callback that panics is logged and delivery
+/// goes on with the next message. The thread ends when the core client is
+/// dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Player>>,
@@ -403,13 +412,17 @@ pub struct ActionsDelivery {
 }
 
 impl ActionsDelivery {
-    /// Starts the thread on `events`, a subscription to the core client.
+    /// Starts the thread on `events`, a subscription to the core client,
+    /// telling `holds` of each chunk and each reason to hold while it lives.
     ///
     /// # Panics
     ///
     /// When the operating system cannot start a thread, as
     /// [`std::thread::spawn`] does.
-    pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
+    pub fn start(
+        events: UnboundedReceiver<ReactorEvent>,
+        holds: Weak<HoldMonitor>,
+    ) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
         let player = Arc::new(Mutex::new(Player::default()));
         let stop_player = Arc::new(Mutex::new(None));
@@ -421,6 +434,7 @@ impl ActionsDelivery {
             player: Arc::clone(&player),
             stop_player: Arc::clone(&stop_player),
             newest_step: Arc::clone(&newest_step),
+            holds,
         };
         let tracker = Arc::clone(&episodes);
         let captures = Arc::clone(&pending);
@@ -506,6 +520,16 @@ struct Slots {
     stop_player: Arc<Mutex<Option<StopCallback>>>,
     /// The step of the newest chunk handed on.
     newest_step: Arc<Mutex<Option<u64>>>,
+    /// What follows the robot's holds.
+    holds: Weak<HoldMonitor>,
+}
+
+impl Slots {
+    fn hold(&self, reason: HoldReason, detail: Option<String>) {
+        if let Some(holds) = self.holds.upgrade() {
+            holds.hold(reason, detail);
+        }
+    }
 }
 
 /// What plays the actions, and whether it may be offered a chunk now.
@@ -576,15 +600,29 @@ fn deliver(
                     if let Some(stop) = stop {
                         stop();
                     }
+                    slots.hold(HoldReason::Disconnected, None);
                 }
                 continue;
             }
             _ => continue,
         };
         match EpisodeMessage::parse(&message) {
-            Some(Ok(boundary)) => episodes.observe(&boundary),
+            Some(Ok(boundary)) => {
+                episodes.observe(&boundary);
+                // Only the end of the newest episode: one that ended before
+                // another started holds nothing up.
+                if let EpisodeMessage::Ended(ended) = &boundary {
+                    if episodes.state() == EpisodeState::Ended(ended.id) {
+                        let detail = format!("episode {} ended as {}", ended.id, ended.outcome);
+                        slots.hold(HoldReason::EpisodeEnded, Some(detail));
+                    }
+                }
+            }
             Some(Err(error)) => log::warn!("refused an episode boundary from the policy: {error}"),
             None => {}
+        }
+        if policy_disabled(&message) {
+            slots.hold(HoldReason::PolicyDisabled, None);
         }
         match PolicyMessage::parse(&message) {
             None => {}
@@ -604,6 +642,9 @@ fn deliver(
                 let mut newest = slots.newest_step.lock().unwrap();
                 *newest = Some(newest.map_or(actions.step, |n| n.max(actions.step)));
                 drop(newest);
+                if let Some(holds) = slots.holds.upgrade() {
+                    holds.chunk(&actions);
+                }
                 // Called under the lock, so once close_player returns no chunk
                 // reaches the player until it is opened again.
                 let played = {
@@ -632,6 +673,8 @@ fn deliver(
             }
             Some(Ok(PolicyMessage::Failed(failed))) => {
                 pending.fail(&failed);
+                let detail = format!("step {}: {}", failed.step, failed.reason);
+                slots.hold(HoldReason::ActionsFailed, Some(detail));
                 log::warn!(
                     "the policy failed on step {} (capture {} us): {}",
                     failed.step,
@@ -653,7 +696,7 @@ mod tests {
     #[test]
     fn a_callback_that_panics_never_stops_delivery() {
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        let delivery = Arc::new(ActionsDelivery::start(rx));
+        let delivery = Arc::new(ActionsDelivery::start(rx, Weak::new()));
         let (seen_tx, seen) = std::sync::mpsc::channel();
         let replace = Arc::clone(&delivery);
         delivery.set(Arc::new(move |_| {
@@ -690,7 +733,7 @@ mod tests {
     #[test]
     fn the_player_is_stopped_after_the_chunks_before_a_lost_session() {
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        let delivery = ActionsDelivery::start(rx);
+        let delivery = ActionsDelivery::start(rx, Weak::new());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let played = Arc::clone(&seen);
         delivery.set_player(Arc::new(move |actions: Actions| {
@@ -720,7 +763,7 @@ mod tests {
     #[test]
     fn a_closed_player_is_offered_nothing_until_a_new_connection_is_ready() {
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        let delivery = ActionsDelivery::start(rx);
+        let delivery = ActionsDelivery::start(rx, Weak::new());
         let offered = Arc::new(Mutex::new(Vec::new()));
         let player = Arc::clone(&offered);
         delivery.set_player(Arc::new(move |actions: Actions| {
@@ -770,7 +813,7 @@ mod tests {
     #[test]
     fn an_older_chunk_after_a_newer_one_keeps_the_newest_step() {
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        let delivery = ActionsDelivery::start(rx);
+        let delivery = ActionsDelivery::start(rx, Weak::new());
         for step in [5, 3] {
             let mut message = actions();
             message["data"]["step"] = json!(step);
