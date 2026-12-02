@@ -1325,6 +1325,8 @@ typedef struct ReactorRobotActions {
     const char        *extra_json;         /* JSON object; "{}" when nothing */
     double             generate_ms;
     double             observation_age_ms;
+    uint64_t           episode_id;         /* from 1 in the session; 0 when the
+                                              model runs no episodes */
 } ReactorRobotActions;
 
 typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, void *user_data);
@@ -1421,6 +1423,37 @@ int reactor_robot_send(ReactorRobot *robot, ReactorCapture *capture, char **erro
  * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
  */
 int reactor_robot_on_actions(ReactorRobot *robot, reactor_robot_on_actions_fn callback, void *user_data);
+
+/*
+ * Start an episode and store its id (from 1 in the session) in
+ * *episode_id_out.  Blocks until the model announced it.
+ *
+ * start_json is NULL, for an episode with nothing asked of it, or a JSON
+ * object, every key optional:
+ *   task      string: the task the policy is asked to perform
+ *   seed      integer
+ *   metadata  object kept with the episode
+ * An unknown key is refused.
+ *
+ * Until it ends, the actions callback gets only chunks of this episode; one
+ * of an earlier episode still on its way is dropped.
+ * REACTOR_ROBOT_NOT_CONNECTED before the robot joined its session.
+ * REACTOR_ROBOT_CORE_ERROR: the role may not start episodes, the model refused
+ * (an episode already runs, a field it cannot take), or announced none.
+ * Do not call from inside a callback of this library.
+ */
+int reactor_robot_start_episode(ReactorRobot *robot, const char *start_json, uint64_t *episode_id_out, char **error_out);
+
+/*
+ * End episode episode_id, as aborted when aborted is not 0, if it still runs.
+ * Stores 1 in *ended_out when this call ended it, 0 when it no longer ran
+ * (the model's step limit, another client or a reset ended it): nothing is
+ * sent then, so an episode started since is never ended in its place.
+ * Blocks until the model announced the end; from then on the actions
+ * callback gets no chunk of it.  Statuses as reactor_robot_start_episode().
+ * Do not call from inside a callback of this library.
+ */
+int reactor_robot_end_episode(ReactorRobot *robot, uint64_t episode_id, int aborted, int *ended_out, char **error_out);
 
 /*
  * Disconnect and release a robot.  Blocks while a callback in flight returns,

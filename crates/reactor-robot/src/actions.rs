@@ -13,7 +13,9 @@
 //!
 //! [`ActionsDelivery`] hands the parsed actions to the callback set with
 //! [`Robot::on_actions`](crate::Robot::on_actions) on one thread of its own, in
-//! the order the messages arrived, one call at a time.
+//! the order the messages arrived, one call at a time. It reads the episode
+//! boundaries on that same thread, in the same order, and drops a chunk of
+//! an episode other than the one running ([`episode`](crate::episode)).
 
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,6 +25,8 @@ use futures::executor::block_on;
 use futures::StreamExt;
 use reactor_core::events::ReactorEvent;
 use serde_json::{Map, Value};
+
+use crate::episode::{EpisodeMessage, EpisodeTracker};
 
 /// The message a step's actions arrive as.
 pub const ACTIONS: &str = "actions";
@@ -114,6 +118,10 @@ pub struct Actions {
     pub step: u64,
     /// The stamp of the capture the step observed, as the robot sent it.
     pub capture_time_us: i64,
+    /// The episode the step ran in, numbered from 1 in the session as
+    /// `episode_started` numbers it, or `None` from a model that runs no
+    /// episodes.
+    pub episode_id: Option<u64>,
     /// The actions. Row `i` is meant to play `i * dt_ms` after the capture.
     pub chunk: Chunk,
     /// Milliseconds between two consecutive rows; finite and above zero.
@@ -195,6 +203,7 @@ impl Actions {
         Ok(Actions {
             step: fields.unsigned("step")?,
             capture_time_us: fields.integer("capture_time_us")?,
+            episode_id: fields.optional_unsigned("episode_id")?,
             chunk,
             dt_ms,
             names,
@@ -285,6 +294,13 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| self.invalid(field, "an integer of zero or more", value))
     }
 
+    fn optional_unsigned(&self, field: &'static str) -> Result<Option<u64>, ActionsError> {
+        match self.optional(field) {
+            None => Ok(None),
+            Some(_) => self.unsigned(field).map(Some),
+        }
+    }
+
     fn chunk(&self, field: &'static str) -> Result<Chunk, ActionsError> {
         let expected = "a non-empty list of rows of numbers, every row as long";
         let value = self.required(field)?;
@@ -366,11 +382,14 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// The thread reads the core client's events in order, parses each `actions`
 /// message and calls the callback with it, so calls follow the order the
 /// messages arrived and never overlap. A malformed `actions` message and every
-/// `actions_failed` are logged and not handed on. A callback that panics is
-/// logged and delivery goes on with the next message. The thread ends when
-/// the core client is dropped.
+/// `actions_failed` are logged and not handed on. Each episode boundary is
+/// told to the episode tracker as it comes, and actions the tracker does not
+/// admit, of an episode that ended or of one before the running one, are
+/// dropped. A callback that panics is logged and delivery goes on with the
+/// next message. The thread ends when the core client is dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
+    episodes: Arc<EpisodeTracker>,
 }
 
 impl ActionsDelivery {
@@ -382,12 +401,19 @@ impl ActionsDelivery {
     /// [`std::thread::spawn`] does.
     pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
-        let slot = Arc::clone(&callback);
+        let episodes = Arc::new(EpisodeTracker::default());
+        let (slot, tracker) = (Arc::clone(&callback), Arc::clone(&episodes));
         thread::Builder::new()
             .name("reactor-robot-actions".into())
-            .spawn(move || deliver(events, &slot))
+            .spawn(move || deliver(events, &slot, &tracker))
             .expect("failed to start the robot's actions thread");
-        ActionsDelivery { callback }
+        ActionsDelivery { callback, episodes }
+    }
+
+    /// The episodes as this thread follows them, for the robot to tell of a
+    /// boundary it learned first and to read which episode runs.
+    pub fn episodes(&self) -> &Arc<EpisodeTracker> {
+        &self.episodes
     }
 
     /// Sets the callback, replacing the one set before. Actions that arrive
@@ -407,13 +433,30 @@ fn call_guarded(callback: &ActionsCallback, actions: Actions) {
 }
 
 /// The actions thread: one event at a time, until the core client is gone.
-fn deliver(mut events: UnboundedReceiver<ReactorEvent>, callback: &Mutex<Option<ActionsCallback>>) {
+fn deliver(
+    mut events: UnboundedReceiver<ReactorEvent>,
+    callback: &Mutex<Option<ActionsCallback>>,
+    episodes: &EpisodeTracker,
+) {
     while let Some(event) = block_on(events.next()) {
         let ReactorEvent::Message(message) = event else {
             continue;
         };
+        match EpisodeMessage::parse(&message) {
+            Some(Ok(boundary)) => episodes.observe(&boundary),
+            Some(Err(error)) => log::warn!("refused an episode boundary from the policy: {error}"),
+            None => {}
+        }
         match PolicyMessage::parse(&message) {
             None => {}
+            Some(Ok(PolicyMessage::Actions(actions))) if !episodes.admits(actions.episode_id) => {
+                log::debug!(
+                    "dropped the actions of step {}: episode {:?} is not the one running ({:?})",
+                    actions.step,
+                    actions.episode_id,
+                    episodes.state()
+                );
+            }
             Some(Ok(PolicyMessage::Actions(actions))) => {
                 // Taken out of the lock, so the callback may set another.
                 let current = callback.lock().unwrap().clone();
@@ -463,6 +506,8 @@ mod tests {
         json!({"type": "actions", "data": {
             "step": 7,
             "capture_time_us": 1_712_345_678_901_i64,
+            "episode_id": 2,
+            "episode_step": 3,
             "chunk": [[0.1, 0.2], [0.15, 0.25], [0.2, 0.3]],
             "dt_ms": 20.0,
             "names": ["j0", "j1"],
@@ -498,6 +543,7 @@ mod tests {
         let actions = parse_actions(&actions()).unwrap();
         assert_eq!(actions.step, 7);
         assert_eq!(actions.capture_time_us, 1_712_345_678_901);
+        assert_eq!(actions.episode_id, Some(2));
         assert_eq!(actions.chunk.shape(), (3, 2));
         assert_eq!(actions.chunk.as_slice(), [0.1, 0.2, 0.15, 0.25, 0.2, 0.3]);
         assert_eq!(actions.chunk.row(1), Some(&[0.15, 0.25][..]));
@@ -626,6 +672,29 @@ mod tests {
             json!(["joint\u{0}1", "j1"]),
         ] {
             assert_eq!(refused(&with("names", bad.clone())), "names", "{bad}");
+        }
+    }
+
+    #[test]
+    fn episode_id_is_absent_from_a_model_without_episodes_and_an_integer_otherwise() {
+        let mut message = actions();
+        message["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("episode_id");
+        assert_eq!(parse_actions(&message).unwrap().episode_id, None);
+        assert_eq!(
+            parse_actions(&with("episode_id", json!(4.0)))
+                .unwrap()
+                .episode_id,
+            Some(4)
+        );
+        for bad in [json!(-1), json!(1.5), json!("2")] {
+            assert_eq!(
+                refused(&with("episode_id", bad.clone())),
+                "episode_id",
+                "{bad}"
+            );
         }
     }
 

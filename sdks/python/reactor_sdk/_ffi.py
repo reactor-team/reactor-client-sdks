@@ -349,6 +349,8 @@ ROBOT_FUNCTIONS = (
 ROBOT_ACCESSORS = (
     "reactor_robot_session_id",
     "reactor_robot_media_received",
+    "reactor_robot_start_episode",
+    "reactor_robot_end_episode",
 )
 
 #: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_ffi.h).
@@ -429,6 +431,21 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,  # robot
         ctypes.POINTER(ctypes.c_uint64),  # video_frames_out
         ctypes.POINTER(ctypes.c_uint64),  # audio_frames_out
+    ]
+    lib.reactor_robot_start_episode.restype = ctypes.c_int
+    lib.reactor_robot_start_episode.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_char_p,  # start_json (NULL = nothing asked of the episode)
+        ctypes.POINTER(ctypes.c_uint64),  # episode_id_out
+        error_out,
+    ]
+    lib.reactor_robot_end_episode.restype = ctypes.c_int
+    lib.reactor_robot_end_episode.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_uint64,  # episode_id
+        ctypes.c_int,  # aborted
+        ctypes.POINTER(ctypes.c_int),  # ended_out
+        error_out,
     ]
 
 
@@ -747,6 +764,7 @@ class ReactorRobotActions(ctypes.Structure):
         ("extra_json", ctypes.c_char_p),
         ("generate_ms", ctypes.c_double),
         ("observation_age_ms", ctypes.c_double),
+        ("episode_id", ctypes.c_uint64),  # from 1; 0 when the model runs no episodes
     ]
 
 

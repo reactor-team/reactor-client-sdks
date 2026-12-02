@@ -12,6 +12,10 @@
 //! runtime's and reports it ([`Robot::run_clock_offset`]), so the model's
 //! latency figures span both
 //! ([`clock_offset`](crate::clock_offset)).
+//!
+//! A robot runs its attempts at a task as episodes, and never hands on a
+//! chunk computed in an episode other than the one running
+//! ([`episode`](crate::episode)).
 
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +31,7 @@ use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::RobotConfig;
+use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeStart};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
@@ -228,6 +233,8 @@ impl Robot {
     /// work hands it off. Actions that arrive while no callback is set are
     /// dropped. A malformed `actions` message, and `actions_failed` for a
     /// step whose policy failed, are logged and never reach the callback.
+    /// Neither do actions computed in an episode other than the one running:
+    /// once an episode ended, or another started, its chunks are dropped.
     ///
     /// The callback may be set before [`Robot::connect`], and stays set across
     /// connections.
@@ -356,6 +363,56 @@ impl Robot {
         send_allowed(&self.reactor, self.joined(), command, data).await
     }
 
+    /// Starts an episode with `start`'s task, seed and metadata, and returns
+    /// it as the model announced it.
+    ///
+    /// From now on until it ends, only chunks computed in it reach
+    /// [`Robot::on_actions`]: one of an episode before it, still on its way,
+    /// is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::Command`] before [`Robot::connect`] succeeds, when the
+    /// robot's role may not send `start_episode`, or when the model refused
+    /// it: while an episode already runs (`episode_running`), or for a field
+    /// it cannot take (`invalid_episode`). [`EpisodeError::NotAnnounced`] and
+    /// [`EpisodeError::Malformed`] when the model accepted it but did not
+    /// announce the episode in a way this SDK can read.
+    pub async fn start_episode(&self, start: &EpisodeStart) -> Result<Episode, EpisodeError> {
+        let tracker = self.actions.episodes();
+        episode::start(&self.reactor, self.joined(), tracker, start).await
+    }
+
+    /// Ends episode `id`, as `aborted` when the attempt was given up, and
+    /// returns how the model announced its end.
+    ///
+    /// Returns `Ok(None)`, and sends nothing, when episode `id` no longer
+    /// runs: it already ended by the model's step limit, by another client
+    /// or by a reset. So a robot that ends its episode never ends another a
+    /// client started since. Once it returns, no chunk of episode `id`
+    /// reaches [`Robot::on_actions`].
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::Command`] when the command was not sent, or the model
+    /// refused it for another reason than no episode running.
+    /// [`EpisodeError::NotAnnounced`] and [`EpisodeError::Malformed`] as
+    /// [`Robot::start_episode`].
+    pub async fn end_episode(
+        &self,
+        id: u64,
+        aborted: bool,
+    ) -> Result<Option<EpisodeEnded>, EpisodeError> {
+        let tracker = self.actions.episodes();
+        episode::end(&self.reactor, self.joined(), tracker, id, aborted).await
+    }
+
+    /// The episode running, as the robot last heard from the model; `None`
+    /// before one starts, once it ended, and for a model without episodes.
+    pub fn running_episode(&self) -> Option<u64> {
+        self.actions.episodes().running()
+    }
+
     /// Starts a session of the model, waits until it is ready, joins it as
     /// [`ROBOT_ROLE`], and publishes the cameras.
     ///
@@ -381,6 +438,8 @@ impl Robot {
     /// a camera asked for is not a video input of the model. Either way the
     /// robot is disconnected again.
     pub async fn connect(&self) -> Result<(), RobotError> {
+        // Episodes are numbered per session: a new one starts unheard of.
+        self.actions.episodes().reset();
         self.reactor
             .connect(ConnectOptions {
                 auto_resume_tracks: Some(false),

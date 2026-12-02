@@ -130,6 +130,10 @@ class Actions:
         generate_ms: Milliseconds the policy took to compute the chunk.
         observation_age_ms: Milliseconds from the runtime receiving the capture
             to sending the chunk.
+        episode_id: The episode the step ran in, numbered from 1 in the
+            session as `Episode.id` is, or None from a model that runs no
+            episodes. The robot never hands on a chunk of an episode other
+            than the one running.
     """
 
     step: int
@@ -140,6 +144,7 @@ class Actions:
     extra: dict[str, Any]
     generate_ms: float
     observation_age_ms: float
+    episode_id: int | None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -167,7 +172,87 @@ class Actions:
             extra=extra,
             generate_ms=float(raw.generate_ms),
             observation_age_ms=float(raw.observation_age_ms),
+            episode_id=int(raw.episode_id) or None,
         )
+
+
+# ---------------------------------------------------------------------------
+# Episodes
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Episode:
+    """An episode the model started: one attempt at a task.
+
+    Attributes:
+        id: The episode, numbered from 1 in the session; the `episode_id` of
+            every `Actions` computed in it.
+        task: The task it was started with, or None.
+        seed: The seed it was started with, or None.
+        metadata: The metadata it was started with; empty when none.
+    """
+
+    id: int
+    task: str | None
+    seed: int | None
+    metadata: dict[str, Any]
+
+
+class EpisodeScope:
+    """An episode that runs for the length of a ``with`` or ``async with``
+    block, made by `Robot.episode`.
+
+    Entering the block starts the episode and gives the `Episode`; leaving it
+    ends the episode, as aborted when the block raised. An episode that already
+    ended by then (the model's step limit, an operator, a reset) is left as it
+    is. The block's exception, if any, always propagates: a failure to end the
+    episode on the way out is logged instead of hiding it.
+    """
+
+    def __init__(
+        self,
+        robot: Robot,
+        task: str | None,
+        seed: int | None,
+        metadata: Mapping[str, Any] | None,
+    ) -> None:
+        self._robot = robot
+        self._task = task
+        self._seed = seed
+        self._metadata = metadata
+        self._episode: Episode | None = None
+
+    @property
+    def episode(self) -> Episode | None:
+        """The episode, once the block started it."""
+        return self._episode
+
+    def __enter__(self) -> Episode:
+        if self._episode is not None:
+            raise RuntimeError("episode(): the block was already entered")
+        self._episode = self._robot.start_episode(
+            task=self._task, seed=self._seed, metadata=self._metadata
+        )
+        return self._episode
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        episode = self._episode
+        if episode is None:
+            return
+        aborted = exc_type is not None
+        try:
+            self._robot.end_episode(episode, aborted=aborted)
+        except Exception:
+            if not aborted:
+                raise
+            _log.exception("could not end episode %d as aborted", episode.id)
+
+    async def __aenter__(self) -> Episode:
+        return await asyncio.to_thread(self.__enter__)
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await asyncio.to_thread(self.__exit__, exc_type, exc, tb)
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +639,122 @@ class Robot:
                 ctypes.c_void_p(handle), ctypes.c_void_p(ptr), ctypes.byref(error)
             )
         _check(lib, status, error)
+
+    def episode(
+        self,
+        task: str | None = None,
+        seed: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> EpisodeScope:
+        """An episode for the length of a ``with`` or ``async with`` block::
+
+            with robot.episode(task="pick the cube", seed=7) as ep:
+                ...  # capture, send, play the actions of ep.id
+
+            async with robot.episode(task="pick the cube") as ep:
+                ...
+
+        Entering starts it, as `start_episode` does; leaving ends it, as
+        `end_episode` does, with ``aborted=True`` when the block raised. The
+        async form runs both calls on a worker thread, so the loop keeps
+        running while they wait for the model.
+
+        Args:
+            task: The task the policy is asked to perform, the task of every
+                observation in the episode.
+            seed: An integer seed the model keeps with the episode.
+            metadata: A JSON-serializable mapping kept with the episode.
+        """
+        return EpisodeScope(self, task, seed, metadata)
+
+    def start_episode(
+        self,
+        task: str | None = None,
+        seed: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Episode:
+        """Start an episode, and return it once the model announced it.
+
+        Blocks for a round trip to the model; from async code, use
+        ``async with robot.episode(...)`` or `asyncio.to_thread`. Until the
+        episode ends, the actions callback gets only chunks computed in it:
+        one of an earlier episode still on its way is dropped.
+
+        Args:
+            task: The task the policy is asked to perform; left out when None.
+            seed: An integer seed; left out when None.
+            metadata: A JSON-serializable mapping; left out when None.
+
+        Raises:
+            InvalidArgumentError: A field of the wrong type.
+            NotConnectedError: The robot has not joined its session.
+            RobotError: The model refused: an episode already runs, or a field
+                it cannot take; or the robot's role may not start episodes.
+            TypeError: `metadata` is not JSON-serializable.
+            RuntimeError: The robot is closed.
+        """
+        fields: dict[str, Any] = {}
+        if task is not None:
+            fields["task"] = task
+        if seed is not None:
+            fields["seed"] = seed
+        if metadata is not None:
+            fields["metadata"] = dict(metadata)
+        start = json.dumps(fields).encode()
+        lib = self._lib
+        episode_id = ctypes.c_uint64()
+        error = ctypes.c_void_p()
+        with self._lock:
+            handle = self._require_handle("start_episode()")
+            status = lib.reactor_robot_start_episode(
+                ctypes.c_void_p(handle), start, ctypes.byref(episode_id), ctypes.byref(error)
+            )
+        _check(lib, status, error)
+        return Episode(
+            id=int(episode_id.value),
+            task=task,
+            seed=seed,
+            metadata=dict(metadata) if metadata is not None else {},
+        )
+
+    def end_episode(self, episode: Episode | int, *, aborted: bool = False) -> bool:
+        """End `episode`, as aborted when the attempt was given up, if it
+        still runs.
+
+        Blocks for a round trip to the model. Once it returns, the actions
+        callback gets no chunk of the episode.
+
+        Args:
+            episode: The episode, or its id.
+            aborted: End it as ``aborted`` rather than as ``end_episode``.
+
+        Returns:
+            True when this call ended it; False when it no longer ran (the
+            model's step limit, another client or a reset ended it), and
+            nothing was sent, so an episode started since is never ended in
+            its place.
+
+        Raises:
+            NotConnectedError: The robot has not joined its session.
+            RobotError: The model refused, or the robot's role may not end
+                episodes.
+            RuntimeError: The robot is closed.
+        """
+        episode_id = episode.id if isinstance(episode, Episode) else int(episode)
+        lib = self._lib
+        ended = ctypes.c_int()
+        error = ctypes.c_void_p()
+        with self._lock:
+            handle = self._require_handle("end_episode()")
+            status = lib.reactor_robot_end_episode(
+                ctypes.c_void_p(handle),
+                ctypes.c_uint64(episode_id),
+                ctypes.c_int(1 if aborted else 0),
+                ctypes.byref(ended),
+                ctypes.byref(error),
+            )
+        _check(lib, status, error)
+        return bool(ended.value)
 
     def on_actions(
         self,
