@@ -334,3 +334,52 @@ async fn a_new_callback_replaces_the_old_one_even_from_inside_it() {
     assert_eq!(calls.steps(), [1]);
     robot.disconnect().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execute_plays_the_rows_of_each_chunk_the_callback_gets_on_another_thread() {
+    let (robot, transport) = connected().await;
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let (played, player_thread) = (Arc::clone(&rows), Arc::new(Mutex::new(None)));
+    let thread_of_player = Arc::clone(&player_thread);
+    robot.execute(move |row| {
+        *thread_of_player.lock().unwrap() = Some(thread::current().id());
+        played
+            .lock()
+            .unwrap()
+            .push((row.step(), row.index, row.values().to_vec()));
+    });
+    let calls = Arc::new(Calls::default());
+    let seen = Arc::clone(&calls);
+    robot.on_actions(move |a| seen.record(a, Duration::ZERO));
+    assert_eq!(robot.playback_stats().map(|s| s.chunks), Some(0));
+
+    // Captured now on the robot's clock: row 0 is due at once, row 1 in 20 ms.
+    let mut message = actions(4);
+    message["data"]["capture_time_us"] = json!(robot.clock().now_us());
+    transport.broadcast(message);
+    wait_for("the chunk's rows", || {
+        let stats = robot.playback_stats().unwrap();
+        stats.played + stats.late == 2
+    })
+    .await;
+    wait_for("the callback", || calls.steps() == [4]).await;
+
+    let rows = rows.lock().unwrap().clone();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|(step, _, _)| *step == 4), "{rows:?}");
+    if let Some((_, index, values)) = rows.iter().find(|(_, index, _)| *index == 1) {
+        assert_eq!((*index, values.as_slice()), (1, &[4.25, 0.75][..]));
+    }
+    let player = player_thread.lock().unwrap().unwrap();
+    assert_ne!(player, calls.threads.lock().unwrap()[0]);
+    assert_ne!(player, thread::current().id());
+
+    // Step 4 played: an older step is ignored.
+    transport.broadcast(actions(3));
+    wait_for("the older step to reach on_actions", || {
+        calls.steps() == [4, 3]
+    })
+    .await;
+    assert_eq!(robot.playback_stats().unwrap().stale, 1);
+    robot.disconnect().await;
+}

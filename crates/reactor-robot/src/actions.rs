@@ -395,6 +395,7 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// thread ends when the core client is dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
+    player: Arc<Mutex<Option<ActionsCallback>>>,
     episodes: Arc<EpisodeTracker>,
     pending: Arc<PendingCaptures>,
 }
@@ -408,16 +409,22 @@ impl ActionsDelivery {
     /// [`std::thread::spawn`] does.
     pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
+        let player = Arc::new(Mutex::new(None));
         let episodes = Arc::new(EpisodeTracker::default());
         let pending = Arc::new(PendingCaptures::default());
-        let (slot, tracker) = (Arc::clone(&callback), Arc::clone(&episodes));
+        let slots = Slots {
+            callback: Arc::clone(&callback),
+            player: Arc::clone(&player),
+        };
+        let tracker = Arc::clone(&episodes);
         let captures = Arc::clone(&pending);
         thread::Builder::new()
             .name("reactor-robot-actions".into())
-            .spawn(move || deliver(events, &slot, &tracker, &captures))
+            .spawn(move || deliver(events, &slots, &tracker, &captures))
             .expect("failed to start the robot's actions thread");
         ActionsDelivery {
             callback,
+            player,
             episodes,
             pending,
         }
@@ -440,6 +447,19 @@ impl ActionsDelivery {
     pub fn set(&self, callback: ActionsCallback) {
         *self.callback.lock().unwrap() = Some(callback);
     }
+
+    /// Sets what plays the actions, replacing what was set before: handed
+    /// each chunk the callback is, right before it, so a slow callback never
+    /// delays the playback ([`execute`](crate::execute)).
+    pub fn set_player(&self, player: ActionsCallback) {
+        *self.player.lock().unwrap() = Some(player);
+    }
+}
+
+/// What the actions thread hands each chunk to.
+struct Slots {
+    callback: Arc<Mutex<Option<ActionsCallback>>>,
+    player: Arc<Mutex<Option<ActionsCallback>>>,
 }
 
 /// Calls `callback` with `actions`, logging a panic instead of letting it end
@@ -454,7 +474,7 @@ fn call_guarded(callback: &ActionsCallback, actions: Actions) {
 /// The actions thread: one event at a time, until the core client is gone.
 fn deliver(
     mut events: UnboundedReceiver<ReactorEvent>,
-    callback: &Mutex<Option<ActionsCallback>>,
+    slots: &Slots,
     episodes: &EpisodeTracker,
     pending: &PendingCaptures,
 ) {
@@ -496,7 +516,11 @@ fn deliver(
             Some(Ok(PolicyMessage::Actions(actions))) => {
                 pending.answer(&actions);
                 // Taken out of the lock, so the callback may set another.
-                let current = callback.lock().unwrap().clone();
+                let player = slots.player.lock().unwrap().clone();
+                if let Some(player) = player {
+                    player(actions.clone());
+                }
+                let current = slots.callback.lock().unwrap().clone();
                 let episode_id = actions.episode_id;
                 // Counted once the callback returned, so a robot waiting for
                 // an episode's last step finds it played; actions no callback
