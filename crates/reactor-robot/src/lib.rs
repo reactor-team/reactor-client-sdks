@@ -106,6 +106,6 @@ pub use results::{
     EpisodeRecord, EpisodeRecording, EpisodeStep, ResultsError, StepFileInfo, StepRecord,
     StepResults, STEP_RESULTS_RETENTION,
 };
-pub use robot::{Robot, RobotError, CONNECT_RETRY};
+pub use robot::{Robot, RobotError, SendObservationError, CONNECT_RETRY};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};

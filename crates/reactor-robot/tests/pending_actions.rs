@@ -32,7 +32,8 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    Actions, ActionsFailed, Capture, FutureError, PendingActions, PendingError, Robot, RobotConfig,
+    Actions, ActionsFailed, Capture, CaptureError, FutureError, Image, PendingActions,
+    PendingError, Robot, RobotConfig, SendError, SendObservationError,
 };
 use serde_json::{json, Value};
 
@@ -347,6 +348,43 @@ async fn a_failed_step_and_a_disconnect_end_the_wait_with_why() {
         Err(PendingError::Disconnected)
     );
     assert_eq!(robot.waiting_captures(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_observation_sends_one_capture_and_waits_like_send() {
+    let (robot, transport) = connected().await;
+    let before = robot.clock().now_us();
+    let pixels = [0u8; 2 * 2 * 3];
+    let pending = robot
+        .send_observation(
+            [("scene", Image::rgb8(2, 2, &pixels))],
+            Some(json!({"q": [0.5]})),
+        )
+        .unwrap();
+    assert!(pending.capture_time_us() >= before);
+    assert_eq!(robot.waiting_captures(), 1);
+
+    transport.broadcast(actions(0, pending.capture_time_us()));
+    let stamp = pending.capture_time_us();
+    let answered = tokio::task::spawn_blocking(move || pending.result(Some(WAIT)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answered.capture_time_us, stamp);
+
+    // A refused part sends nothing.
+    assert!(matches!(
+        robot.send_observation([], Some(json!([1]))),
+        Err(SendObservationError::Capture(
+            CaptureError::StateNotObject { .. }
+        ))
+    ));
+    assert!(matches!(
+        robot.send_observation([("wrist", Image::rgb8(2, 2, &pixels))], None),
+        Err(SendObservationError::Send(SendError::UnknownCamera { .. }))
+    ));
+    assert_eq!(robot.waiting_captures(), 0);
+    robot.disconnect().await;
 }
 
 async fn support_wait(done: impl Fn() -> bool) {
