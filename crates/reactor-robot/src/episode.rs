@@ -21,16 +21,28 @@
 //! its own has ended, would move the robot for an attempt that is over:
 //! [`EpisodeTracker`] follows the boundaries and the robot drops such a chunk
 //! before it reaches its callback.
+//!
+//! For an evaluation, a robot runs an episode until it ends: by the model
+//! (its step limit, a reset), by another client, or by the robot itself once
+//! it handed on a number of chunks of it ([`Robot::run_episode`]). It can
+//! run a number of them in a row, with a hook before each to set the scene,
+//! and gets back how each turned out: its outcome, its steps and its
+//! duration ([`Robot::run_episodes`], [`EpisodeResult`]).
+//!
+//! [`Robot::run_episode`]: crate::Robot::run_episode
+//! [`Robot::run_episodes`]: crate::Robot::run_episodes
 
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use futures::channel::{mpsc::UnboundedReceiver, oneshot};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+use futures::channel::oneshot;
 use futures::future::{self, Either};
 use futures::StreamExt;
 use reactor_core::events::ReactorEvent;
 use reactor_core::reactor::Reactor;
+use reactor_core::state::ReactorStatus;
 use serde_json::{Map, Value};
 
 use crate::actions::as_integer;
@@ -173,6 +185,50 @@ pub enum EpisodeError {
         /// What is wrong with it.
         why: String,
     },
+    /// Episode `id` is not one the robot can run: it neither runs nor is the
+    /// newest that ended, as far as the robot heard.
+    #[error("episode {id} is not running")]
+    NotRunning {
+        /// The episode asked for.
+        id: u64,
+    },
+    /// The robot lost its session while it ran episode `id`.
+    #[error("the robot disconnected while episode {id} ran")]
+    Disconnected {
+        /// The episode that ran.
+        id: u64,
+    },
+}
+
+/// How an episode a robot ran turned out: one per episode of
+/// [`Robot::run_episodes`](crate::Robot::run_episodes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeResult {
+    /// The episode, as the model announced its start.
+    pub episode: Episode,
+    /// How it ended, as the model announced it in `episode_ended`.
+    pub outcome: String,
+    /// How many steps the policy ran in it, as the model counted them. May
+    /// exceed the `max_steps` the robot ran it for by the steps already on
+    /// their way when the robot ended it.
+    pub steps: u64,
+    /// Milliseconds from its start to its end, on the runtime's clock.
+    pub duration_ms: f64,
+    /// Whether the robot ended it, on handing on its `max_steps`-th chunk,
+    /// rather than the model or another client.
+    pub reached_max_steps: bool,
+}
+
+impl EpisodeResult {
+    fn new(episode: Episode, ended: EpisodeEnded, reached_max_steps: bool) -> Self {
+        Self {
+            episode,
+            outcome: ended.outcome,
+            steps: ended.steps,
+            duration_ms: ended.duration_ms,
+            reached_max_steps,
+        }
+    }
 }
 
 impl EpisodeMessage {
@@ -299,10 +355,11 @@ fn parse_ended(data: &Value) -> Result<EpisodeEnded, EpisodeError> {
 }
 
 /// Where the session stands in its episodes, as far as the robot has heard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EpisodeState {
     /// No boundary heard since the robot connected: a model without episodes,
     /// or one whose episode started before the robot heard it.
+    #[default]
     Unknown,
     /// The episode with this id is running.
     Running(u64),
@@ -317,23 +374,76 @@ pub enum EpisodeState {
 /// heard is ignored. So the robot may tell it of a boundary as soon as it
 /// learns of one, ahead of the thread that reads them in order, and that
 /// thread catching up later changes nothing.
-#[derive(Debug)]
+///
+/// It also counts the chunks of the running episode the robot handed on,
+/// keeps the newest episode that started and how the newest one ended, and
+/// wakes those [`watch`](Self::watch)ing it on every change, so a robot can
+/// wait for an episode to reach a number of steps or to end.
+#[derive(Debug, Default)]
 pub struct EpisodeTracker {
-    state: Mutex<EpisodeState>,
+    inner: Mutex<Tracked>,
 }
 
-impl Default for EpisodeTracker {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(EpisodeState::Unknown),
-        }
+#[derive(Debug, Default)]
+struct Tracked {
+    state: EpisodeState,
+    /// The newest episode heard to start.
+    started: Option<Episode>,
+    /// How the newest episode heard to end ended.
+    ended: Option<EpisodeEnded>,
+    /// Chunks of the running episode handed on.
+    steps: u64,
+    watchers: Vec<UnboundedSender<()>>,
+}
+
+impl Tracked {
+    fn wake(&mut self) {
+        self.watchers.retain(|tx| tx.unbounded_send(()).is_ok());
     }
 }
 
 impl EpisodeTracker {
     /// Where the session stands.
     pub fn state(&self) -> EpisodeState {
-        *self.state.lock().unwrap()
+        self.inner.lock().unwrap().state
+    }
+
+    /// How many chunks of episode `id` the robot handed on, while it runs;
+    /// `None` when it does not.
+    pub fn steps(&self, id: u64) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        (inner.state == EpisodeState::Running(id)).then_some(inner.steps)
+    }
+
+    /// Episode `id` as `episode_started` announced it, if it is the newest
+    /// heard to start.
+    pub fn episode(&self, id: u64) -> Option<Episode> {
+        let inner = self.inner.lock().unwrap();
+        inner.started.clone().filter(|episode| episode.id == id)
+    }
+
+    /// How episode `id` ended, if it is the newest heard to end.
+    pub fn ended(&self, id: u64) -> Option<EpisodeEnded> {
+        let inner = self.inner.lock().unwrap();
+        inner.ended.clone().filter(|ended| ended.id == id)
+    }
+
+    /// A channel that gets a `()` on every change: a boundary, a chunk
+    /// counted, a reset. Dropping it stops them.
+    pub fn watch(&self) -> UnboundedReceiver<()> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        self.inner.lock().unwrap().watchers.push(tx);
+        rx
+    }
+
+    /// Counts a chunk of episode `episode_id` the robot handed on, if that
+    /// episode runs.
+    pub fn count_step(&self, episode_id: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.state == EpisodeState::Running(episode_id) {
+            inner.steps += 1;
+            inner.wake();
+        }
     }
 
     /// The episode running, if the robot heard it start and not end.
@@ -346,22 +456,35 @@ impl EpisodeTracker {
 
     /// Takes in a boundary.
     pub fn observe(&self, boundary: &EpisodeMessage) {
-        let mut state = self.state.lock().unwrap();
-        let newest = match *state {
+        let mut inner = self.inner.lock().unwrap();
+        let newest = match inner.state {
             EpisodeState::Unknown => 0,
             EpisodeState::Running(id) | EpisodeState::Ended(id) => id,
         };
         let id = boundary.id();
-        *state = match boundary {
-            EpisodeMessage::Started(_) if id > newest => EpisodeState::Running(id),
-            EpisodeMessage::Ended(_) if id >= newest => EpisodeState::Ended(id),
+        match boundary {
+            EpisodeMessage::Started(episode) if id > newest => {
+                inner.state = EpisodeState::Running(id);
+                inner.started = Some(episode.clone());
+                inner.steps = 0;
+            }
+            EpisodeMessage::Ended(ended) if id >= newest => {
+                inner.state = EpisodeState::Ended(id);
+                inner.ended = Some(ended.clone());
+            }
             _ => return,
-        };
+        }
+        inner.wake();
     }
 
     /// Forgets every boundary, for a new session.
     pub fn reset(&self) {
-        *self.state.lock().unwrap() = EpisodeState::Unknown;
+        let mut inner = self.inner.lock().unwrap();
+        inner.state = EpisodeState::Unknown;
+        inner.started = None;
+        inner.ended = None;
+        inner.steps = 0;
+        inner.wake();
     }
 
     /// Whether the robot may play a chunk computed in `episode_id`.
@@ -448,6 +571,55 @@ pub(crate) async fn end(
             command: END_EPISODE,
             expected: EPISODE_ENDED,
         }),
+    }
+}
+
+/// Runs episode `id` until it ends, and returns how it turned out.
+///
+/// The episode ends by the model or another client, or by the robot once it
+/// handed on `max_steps` chunks of it: then it is ended with `end_episode`,
+/// not as aborted. With no `max_steps` only the model or another client ends
+/// it. An episode that already ended, if it is the newest that did, returns
+/// at once.
+pub(crate) async fn run(
+    reactor: &Reactor,
+    joined: Option<Joined>,
+    tracker: &EpisodeTracker,
+    id: u64,
+    max_steps: Option<u64>,
+) -> Result<EpisodeResult, EpisodeError> {
+    // Both subscribed before the first check, so no change between a check
+    // and the wait that follows it is missed.
+    let mut changes = tracker.watch();
+    let mut events = reactor.subscribe();
+    let Some(episode) = tracker.episode(id) else {
+        return Err(EpisodeError::NotRunning { id });
+    };
+    let mut reached = false;
+    loop {
+        if let Some(ended) = tracker.ended(id) {
+            return Ok(EpisodeResult::new(episode, ended, reached));
+        }
+        let Some(steps) = tracker.steps(id) else {
+            return Err(EpisodeError::NotRunning { id });
+        };
+        if !reached && max_steps.is_some_and(|max| steps >= max) {
+            reached = true;
+            if let Some(ended) = end(reactor, joined.clone(), tracker, id, false).await? {
+                return Ok(EpisodeResult::new(episode, ended, true));
+            }
+            // It ended meanwhile, by someone else: the tracker has heard how.
+            continue;
+        }
+        if reactor.status() != ReactorStatus::Ready {
+            return Err(EpisodeError::Disconnected { id });
+        }
+        match future::select(changes.next(), events.next()).await {
+            Either::Left((Some(()), _)) | Either::Right((Some(_), _)) => {}
+            Either::Left((None, _)) | Either::Right((None, _)) => {
+                return Err(EpisodeError::Disconnected { id });
+            }
+        }
     }
 }
 
@@ -638,5 +810,41 @@ mod tests {
 
         tracker.reset();
         assert_eq!(tracker.state(), EpisodeState::Unknown);
+    }
+
+    #[test]
+    fn steps_are_counted_for_the_running_episode_only_and_watchers_woken() {
+        let tracker = EpisodeTracker::default();
+        let mut changes = tracker.watch();
+        tracker.count_step(1);
+        assert_eq!(tracker.steps(1), None, "no episode runs");
+        assert!(changes.try_recv().is_err(), "nothing changed");
+
+        tracker.observe(&started(1));
+        tracker.count_step(1);
+        tracker.count_step(2);
+        tracker.count_step(1);
+        assert_eq!(tracker.steps(1), Some(2));
+        assert_eq!(tracker.episode(1).map(|e| e.id), Some(1));
+        assert_eq!(tracker.ended(1), None);
+        // The start and two steps counted.
+        for _ in 0..3 {
+            changes.try_recv().unwrap();
+        }
+        assert!(changes.try_recv().is_err());
+
+        tracker.observe(&ended(1));
+        assert_eq!(tracker.steps(1), None);
+        assert_eq!(tracker.ended(1).map(|e| e.steps), Some(3));
+        changes.try_recv().unwrap();
+
+        tracker.observe(&started(2));
+        assert_eq!(tracker.steps(2), Some(0));
+        assert_eq!(tracker.episode(1), None);
+        // The newest end is still episode 1's until episode 2 ends.
+        assert_eq!(tracker.ended(1).map(|e| e.id), Some(1));
+
+        tracker.reset();
+        assert_eq!((tracker.episode(2), tracker.ended(1)), (None, None));
     }
 }
