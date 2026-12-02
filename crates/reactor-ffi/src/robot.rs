@@ -343,6 +343,30 @@ pub unsafe extern "C" fn reactor_robot_connect(
         Err(failure) => return fail(error_out, failure),
     };
 
+    match connect(config.robot_config(), config.jwt) {
+        Ok(robot) => {
+            *robot_out = Box::into_raw(robot);
+            REACTOR_ROBOT_OK
+        }
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Connect a robot to a policy model over this library's WebRTC transport, and
+/// wait until its cameras are published: [`reactor_robot_connect`] for a Rust
+/// host, such as this library's command-line tools. `jwt` is `None` for a
+/// local runtime.
+///
+/// Must not be called from a thread of this library's async runtime. Release
+/// the robot with [`ReactorRobot::close`].
+///
+/// # Errors
+///
+/// The status and message [`reactor_robot_connect`] would return.
+pub fn connect(
+    config: RobotConfig,
+    jwt: Option<String>,
+) -> Result<Box<ReactorRobot>, (c_int, String)> {
     let media = Arc::new(MediaReceived::default());
     let (video, audio) = (Arc::clone(&media), Arc::clone(&media));
     let (peer_tx, peer_rx) = futures::channel::mpsc::unbounded::<PeerEvent>();
@@ -355,16 +379,33 @@ pub unsafe extern "C" fn reactor_robot_connect(
     .with_audio_callback(move |_, _, _, _| audio.audio_frame());
     let deps = ReactorDeps {
         http: Arc::new(ReqwestHttpClient::new(config.local)),
-        auth: Arc::new(StaticAuth(config.jwt.clone())),
+        auth: Arc::new(StaticAuth(jwt)),
         platform: Arc::new(TokioPlatform::new()),
         peer: Arc::new(peer),
     };
-    match connect_with_media(config.robot_config(), deps, peer_rx, media) {
-        Ok(robot) => {
-            *robot_out = Box::into_raw(robot);
-            REACTOR_ROBOT_OK
-        }
-        Err(failure) => fail(error_out, failure),
+    connect_with_media(config, deps, peer_rx, media)
+}
+
+/// Runs `future` to completion on this library's async runtime, for a Rust
+/// host awaiting a [`Robot`] call. Must not be called from a thread of that
+/// runtime.
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    runtime().block_on(future)
+}
+
+impl ReactorRobot {
+    /// The robot behind this handle.
+    pub fn robot(&self) -> &Arc<Robot> {
+        &self.robot
+    }
+
+    /// Disconnects the robot and stops its tasks: [`reactor_robot_destroy`]
+    /// for a Rust host, which has no C callback to wait for.
+    pub fn close(self) {
+        // The gate guards C callbacks only; a Rust host set none.
+        let _ = self.gate.retire();
+        runtime().block_on(self.robot.disconnect());
+        stop_tasks(&self.tasks);
     }
 }
 
