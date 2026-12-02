@@ -322,14 +322,16 @@ fn the_executor_switches_to_a_newer_chunk_and_survives_a_panicking_callback() {
         Offer::Stale { newest_step: 1 }
     );
     wait_for("step 1", || {
-        executor.stats().played + executor.stats().late == 2
+        let stats = executor.stats();
+        stats.played + stats.late + stats.failed == 2
     });
     let played = played.lock().unwrap().clone();
     assert!(played.iter().all(|(step, _)| *step == 1), "{played:?}");
-    // The panic lost row 0 only: row 1 is still handed on, unless its time
-    // passed first.
+    // The panic lost row 0 only, counted as failed: row 1 is still handed
+    // on, unless its time passed first.
     let stats = executor.stats();
-    assert_eq!(stats.played as usize, played.len());
+    assert_eq!(stats.failed, 1);
+    assert_eq!((stats.played + stats.failed) as usize, played.len());
 
     assert_eq!(executor.clear(), 0);
     drop(executor);
