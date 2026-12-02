@@ -48,6 +48,7 @@ use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFF
 use crate::config::RobotConfig;
 use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeResult, EpisodeStart};
 use crate::execute::{ActionRow, Executor, PlaybackStats};
+use crate::executed::{send_executed, ExecutedError, ExecutedReport};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::pending::PendingActions;
@@ -164,8 +165,9 @@ pub struct Robot {
     queues: Mutex<Option<FrameQueues>>,
     /// The thread that hands the policy's actions to the robot.
     actions: ActionsDelivery,
-    /// The model's answer to the robot's `join`, while connected.
-    joined: Mutex<Option<Joined>>,
+    /// The model's answer to the robot's `join`, while connected; shared
+    /// with what reports each chunk [`Robot::execute`] played.
+    joined: Arc<Mutex<Option<Joined>>>,
     /// The thread that hands the model's `robot_status` to the robot.
     status: StatusDelivery,
     /// The clock offset last reported to the model, while connected.
@@ -202,7 +204,7 @@ impl Robot {
             clock: Clock::new(),
             queues: Mutex::new(None),
             actions,
-            joined: Mutex::new(None),
+            joined: Arc::new(Mutex::new(None)),
             status,
             clock_offset: Mutex::new(None),
             http,
@@ -598,12 +600,37 @@ impl Robot {
     /// late. It plays the same chunks [`Robot::on_actions`] receives, and
     /// each before that callback runs.
     ///
+    /// Once every row of a chunk was reached, the robot reports to the model
+    /// how many of them played, with `executed {step, rows}`, unless
+    /// [`RobotConfig::auto_executed`] is off. Rows skipped as late, dropped
+    /// by a newer chunk, or whose callback panicked are not counted; a chunk
+    /// replaced before its end is not reported ([`executed`](crate::executed)).
+    /// A model whose role list does not offer `executed` gets no report.
+    ///
     /// The callback may be set before [`Robot::connect`], and stays set across
     /// connections; what was queued is dropped at [`Robot::disconnect`].
     pub fn execute(&self, callback: impl Fn(ActionRow) + Send + Sync + 'static) {
         let mut slot = self.executor.lock().unwrap();
         let executor = slot.get_or_insert_with(|| {
             let executor = Arc::new(Executor::start(self.clock));
+            if self.config.auto_executed {
+                let (peer, joined) = (self.peer.clone(), Arc::clone(&self.joined));
+                executor.on_done(Arc::new(move |report| {
+                    let joined = joined.lock().unwrap().clone();
+                    match send_executed(&peer, joined.as_ref(), report) {
+                        Ok(()) => {}
+                        Err(error @ ExecutedError::Core(_)) => log::warn!(
+                            "did not report the {} rows played of step {}: {error}",
+                            report.rows,
+                            report.step
+                        ),
+                        Err(error) => log::debug!(
+                            "did not report the rows played of step {}: {error}",
+                            report.step
+                        ),
+                    }
+                }));
+            }
             let player = Arc::downgrade(&executor);
             self.actions.set_player(Arc::new(move |actions| {
                 if let Some(executor) = player.upgrade() {
@@ -613,6 +640,34 @@ impl Robot {
             executor
         });
         executor.set(Arc::new(callback));
+    }
+
+    /// Reports to the model that the robot played `rows` rows of the newest
+    /// chunk it received, with `executed {step, rows}`, and returns the
+    /// report sent; for a robot that plays its chunks itself, from
+    /// [`Robot::on_actions`].
+    ///
+    /// `rows` counts the rows played, from the chunk's first row on, not
+    /// those received: one the robot skipped or never reached is left out.
+    /// The report is for the newest chunk the robot received in this session,
+    /// so it is sent once the robot is done with that chunk, before the next
+    /// one arrives; a model whose policy waits for it (`trigger =
+    /// "executed"`) sends no other until then. The model ignores a report
+    /// for any other step than the newest it sent. Never waits for the model.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecutedError::NotConnected`] before [`Robot::connect`] succeeds or
+    /// after [`Robot::disconnect`]; [`ExecutedError::NoActions`] before any
+    /// chunk reached the robot in this session; [`ExecutedError::NotAllowed`]
+    /// when the robot's role may not send `executed`; either way nothing was
+    /// sent. [`ExecutedError::Core`] when the data channel refused it.
+    pub fn executed(&self, rows: usize) -> Result<ExecutedReport, ExecutedError> {
+        let joined = self.joined().ok_or(ExecutedError::NotConnected)?;
+        let step = self.actions.newest_step().ok_or(ExecutedError::NoActions)?;
+        let report = ExecutedReport { step, rows };
+        send_executed(&self.peer, Some(&joined), report)?;
+        Ok(report)
     }
 
     /// What [`Robot::execute`] played so far, or `None` before it was set.
@@ -956,8 +1011,10 @@ impl Robot {
 
     /// One attempt at connecting; a failed one leaves the robot disconnected.
     async fn connect_once(&self) -> Result<(), RobotError> {
-        // Episodes are numbered per session: a new one starts unheard of.
+        // Episodes and steps are numbered per session: a new one starts
+        // unheard of.
         self.actions.episodes().reset();
+        self.actions.forget_steps();
         self.reactor
             .connect(ConnectOptions {
                 auto_resume_tracks: Some(false),
