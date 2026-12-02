@@ -27,20 +27,32 @@
 //! as `robot`, an operator as `operator`. The model answers with the commands
 //! that role may send, and the client sends no other
 //! ([`join_role`](crate::join_role)).
+//!
+//! Both follow how the session goes with `robot_status`, typed as
+//! [`RobotStatus`] and handed to the callback set with [`Robot::on_status`]
+//! or [`Operator::on_status`]. A robot measures the offset between its clock
+//! and the runtime's as it connects, and reports it, so the model can tell
+//! how long a capture took to become actions
+//! ([`clock_offset`](crate::clock_offset)).
 
 pub mod actions;
 pub mod capture;
 pub mod clock;
+pub mod clock_offset;
 pub mod config;
 pub mod join;
 pub mod join_role;
 pub mod operator;
 pub mod robot;
 pub mod send;
+pub mod status;
 
 pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
+pub use clock_offset::{
+    ClockOffset, ClockOffsetError, ClockOffsetEstimator, OffsetSample, OFFSET_ROUNDS, OFFSET_WINDOW,
+};
 pub use config::{Mode, RobotConfig};
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
@@ -51,3 +63,4 @@ pub use operator::{
 };
 pub use robot::{Robot, RobotError};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
+pub use status::{ObserveCounts, RobotStatus, StatusError};
