@@ -16,7 +16,9 @@
 //! An [`Operator`] joins the session a robot started, by its id, and watches
 //! what the model shows with [`Operator::watch`]: a camera by its name, which
 //! resumes the camera's view, or any other output. Everything it does not
-//! watch stays paused.
+//! watch stays paused. The frames of what it watches reach the callback set
+//! with [`Operator::on_frame`], each frame of a view with the stamp of the
+//! capture it shows.
 
 pub mod actions;
 pub mod capture;
@@ -25,11 +27,15 @@ pub mod config;
 pub mod operator;
 pub mod robot;
 pub mod send;
+pub mod view_stamps;
 
 pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
 pub use config::{Mode, RobotConfig};
-pub use operator::{view_of, Operator, OperatorConfig, OperatorError, VIEW_SUFFIX};
+pub use operator::{
+    view_of, FrameCallback, Operator, OperatorConfig, OperatorError, ViewFrame,
+    FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
+};
 pub use robot::{Robot, RobotError};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};

@@ -9,14 +9,31 @@
 //! A model shows each camera it reads on an output of its own, the camera's
 //! view, named `<camera>_view`. An operator names cameras by the robot's names
 //! for them: watching `scene` resumes `scene_view`.
+//!
+//! The frames of what it watches reach the operator's callback, set with
+//! [`Operator::on_frame`], under the robot's name for the camera and with the
+//! stamp of the capture each one shows, matched as
+//! [`view_stamps`](crate::view_stamps) describes.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex as SyncMutex};
+use std::thread;
 
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::executor::block_on;
 use futures::lock::Mutex;
+use futures::StreamExt;
 use reactor_core::error::CoreError;
+use reactor_core::events::ReactorEvent;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps, ReactorOptions};
 use reactor_core::state::ReactorStatus;
+
+use crate::view_stamps::{ViewMatcher, ViewStampsMessage, MAX_HELD_FRAMES};
+
+/// How many matched frames wait for the operator's callback. When one more is
+/// matched, the oldest waiting is dropped.
+pub const FRAME_DELIVERY_QUEUE: usize = MAX_HELD_FRAMES;
 
 /// The suffix of the output on which a model shows one of its cameras.
 pub const VIEW_SUFFIX: &str = "_view";
@@ -52,6 +69,28 @@ pub enum OperatorError {
         outputs: Vec<String>,
     },
 }
+
+/// A frame of an output the operator watches, as [`Operator::on_frame`]
+/// hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFrame {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// The pixels, as the host's decoder gave them to
+    /// [`Operator::receive_frame`].
+    pub data: Vec<u8>,
+    /// For a camera's view, the stamp of the capture the frame shows,
+    /// microseconds on the robot's clock. `None` for any other output, for a
+    /// frame the robot sent without a stamp, and for one whose stamp no
+    /// message listed.
+    pub capture_time_us: Option<i64>,
+}
+
+/// The callback the frames of watched outputs are handed to: the track, then
+/// the frame.
+pub type FrameCallback = Arc<dyn Fn(&str, ViewFrame) + Send + Sync + 'static>;
 
 /// The configuration of an [`Operator`].
 ///
@@ -110,16 +149,25 @@ pub struct Operator {
     /// The outputs resumed by the last [`Operator::watch`], in the order the
     /// model declares them. Held across a whole watch, so two never interleave.
     watched: Mutex<Vec<String>>,
+    /// The frames of the watched outputs, on their way to the callback.
+    frames: Arc<Frames>,
 }
 
 impl Operator {
     /// An operator that is not connected yet.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system cannot start a thread, as
+    /// [`std::thread::spawn`] does.
     pub fn new(deps: ReactorDeps, config: OperatorConfig) -> Self {
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
+        let frames = Frames::start(reactor.subscribe());
         Self {
             reactor,
             config,
             watched: Mutex::new(Vec::new()),
+            frames,
         }
     }
 
@@ -150,6 +198,7 @@ impl Operator {
     /// or the transport fails. The operator is then disconnected again.
     pub async fn connect(&self) -> Result<(), OperatorError> {
         self.watched.lock().await.clear();
+        self.frames.watch(&[], &[]);
         self.reactor
             .connect(ConnectOptions {
                 session_id: Some(self.config.session_id.clone()),
@@ -187,21 +236,83 @@ impl Operator {
         if self.reactor.status() != ReactorStatus::Ready {
             return Err(OperatorError::NotConnected);
         }
-        let wanted = resolve_watch(&self.reactor.tracks(), &names)?;
+        let tracks = self.reactor.tracks();
+        let wanted = resolve_watch(&tracks, &names)?;
+        let changed = self.change_watched(&mut watched, &wanted).await;
+        if changed.is_ok() {
+            *watched = wanted.clone();
+        }
+        self.frames.watch(&tracks, &watched);
+        changed.map(|()| wanted)
+    }
+
+    /// Pauses what `watched` lists and `wanted` does not, then resumes what
+    /// `wanted` lists and `watched` does not, keeping `watched` up to date.
+    async fn change_watched(
+        &self,
+        watched: &mut Vec<String>,
+        wanted: &[String],
+    ) -> Result<(), OperatorError> {
         for name in watched.clone() {
             if !wanted.contains(&name) {
                 self.reactor.pause_track(&name).await?;
                 watched.retain(|w| *w != name);
             }
         }
-        for name in &wanted {
+        for name in wanted {
             if !watched.contains(name) {
                 self.reactor.resume_track(name).await?;
                 watched.push(name.clone());
             }
         }
-        *watched = wanted.clone();
-        Ok(wanted)
+        Ok(())
+    }
+
+    /// Sets the callback that receives the frames of the watched outputs,
+    /// replacing the one set before.
+    ///
+    /// The callback is called with the track, then the frame: for a camera's
+    /// view the track is the camera's name, however [`Operator::watch`] named
+    /// it, and the frame carries the stamp of the capture it shows; for any other
+    /// output, the output's name, and no stamp. An output not watched delivers
+    /// nothing.
+    ///
+    /// A view frame carries no stamp of its own, so its stamp comes from the
+    /// `actions` and `robot_status` messages, by the order the frames arrive
+    /// in ([`view_stamps`](crate::view_stamps)); each frame waits for the next
+    /// such message, and the stamps of one track keep increasing. Up to
+    /// [`MAX_HELD_FRAMES`] frames of a view wait; beyond that, the oldest is
+    /// dropped.
+    ///
+    /// The callback runs on one thread of the SDK, never the caller's, in the
+    /// order the frames were matched, one call at a time. Up to
+    /// [`FRAME_DELIVERY_QUEUE`] frames wait for it, and a frame matched
+    /// while that many wait drops the oldest of them, so a slow callback sees
+    /// fewer frames, not older ones. Frames matched while no callback is set
+    /// are dropped.
+    ///
+    /// The callback may be set before [`Operator::connect`], and stays set
+    /// across connections.
+    pub fn on_frame(&self, callback: impl Fn(&str, ViewFrame) + Send + Sync + 'static) {
+        *self.frames.delivery.callback.lock().unwrap() = Some(Arc::new(callback));
+    }
+
+    /// Hands the operator a frame its transport decoded on the output
+    /// `output`, in the order the frames of that output arrive.
+    ///
+    /// The host calls it for every decoded frame of the session's outputs, as
+    /// it feeds the transport's events to [`Operator::reactor`]. A frame of an
+    /// output that is not watched is dropped.
+    pub fn receive_frame(&self, output: &str, width: u32, height: u32, data: Vec<u8>) {
+        self.frames.receive(
+            output,
+            ViewFrame {
+                width,
+                height,
+                data,
+                capture_time_us: None,
+            },
+        );
     }
 
     /// The outputs this operator resumed, in the order the model declares
@@ -214,7 +325,195 @@ impl Operator {
     /// ends it.
     pub async fn disconnect(&self) {
         self.watched.lock().await.clear();
+        self.frames.watch(&[], &[]);
         let _ = self.reactor.disconnect(false).await;
+    }
+}
+
+impl Drop for Operator {
+    fn drop(&mut self) {
+        self.frames.delivery.close();
+    }
+}
+
+/// The frames of an operator's watched outputs: matched to their stamps, then
+/// queued for the callback.
+struct Frames {
+    watching: SyncMutex<Watching>,
+    delivery: Arc<FrameDelivery>,
+}
+
+/// What the operator watches, as the frames see it.
+#[derive(Default)]
+struct Watching {
+    /// Each watched view by its output, with its camera and its matcher.
+    views: HashMap<String, (String, ViewMatcher<ViewFrame>)>,
+    /// The watched outputs that are no camera's view.
+    outputs: Vec<String>,
+}
+
+impl Frames {
+    /// Starts the thread that reads the view stamps from `events`, a
+    /// subscription to the core client, and the one that calls the callback.
+    fn start(events: UnboundedReceiver<ReactorEvent>) -> Arc<Frames> {
+        let frames = Arc::new(Frames {
+            watching: SyncMutex::default(),
+            delivery: FrameDelivery::start(),
+        });
+        let reader = Arc::clone(&frames);
+        thread::Builder::new()
+            .name("reactor-operator-view-stamps".into())
+            .spawn(move || reader.read_stamps(events))
+            .expect("failed to start the operator's view stamps thread");
+        frames
+    }
+
+    /// Matches the frames of `watched`, out of the model's `tracks`, from now
+    /// on. A view watched before keeps its matcher; any other starts anew.
+    fn watch(&self, tracks: &[TrackCapability], watched: &[String]) {
+        let mut watching = self.watching.lock().unwrap();
+        let mut views = std::mem::take(&mut watching.views);
+        let mut outputs = Vec::new();
+        for output in watched {
+            match camera_of_view(tracks, output) {
+                Some(camera) => {
+                    let view = views
+                        .remove(output)
+                        .unwrap_or_else(|| (camera, ViewMatcher::new()));
+                    watching.views.insert(output.clone(), view);
+                }
+                None => outputs.push(output.clone()),
+            }
+        }
+        watching.outputs = outputs;
+    }
+
+    /// A frame of `output`, as the transport decoded it.
+    fn receive(&self, output: &str, frame: ViewFrame) {
+        let mut watching = self.watching.lock().unwrap();
+        if let Some((camera, matcher)) = watching.views.get_mut(output) {
+            let matched = matcher.frame(frame);
+            self.delivery.push_matched(camera, matched);
+        } else if watching.outputs.iter().any(|o| o == output) {
+            self.delivery.push(output.to_string(), frame);
+        }
+    }
+
+    /// The view stamps thread: one event at a time, until the core client is
+    /// gone.
+    fn read_stamps(&self, mut events: UnboundedReceiver<ReactorEvent>) {
+        while let Some(event) = block_on(events.next()) {
+            let ReactorEvent::Message(message) = event else {
+                continue;
+            };
+            match ViewStampsMessage::parse(&message) {
+                None => {}
+                Some(Ok(message)) => self.stamps(&message),
+                Some(Err(error)) => log::warn!("ignored the view stamps of a message: {error}"),
+            }
+        }
+    }
+
+    fn stamps(&self, message: &ViewStampsMessage) {
+        let mut watching = self.watching.lock().unwrap();
+        for (camera, matcher) in watching.views.values_mut() {
+            if let Some(view) = message.views.get(camera.as_str()) {
+                let matched = matcher.stamps(view, message.observation_us);
+                self.delivery.push_matched(camera, matched);
+            }
+        }
+    }
+}
+
+/// The camera whose view `output` is, if it is one: `<camera>_view` for a
+/// camera of the model.
+fn camera_of_view(tracks: &[TrackCapability], output: &str) -> Option<String> {
+    let camera = output.strip_suffix(VIEW_SUFFIX)?;
+    tracks
+        .iter()
+        .any(|t| {
+            t.name == camera
+                && t.kind == TrackKind::Video
+                && t.direction == TrackDirection::Sendonly
+        })
+        .then(|| camera.to_string())
+}
+
+/// Hands matched frames to the operator's callback, on one thread.
+struct FrameDelivery {
+    queue: SyncMutex<DeliveryQueue>,
+    ready: Condvar,
+    callback: SyncMutex<Option<FrameCallback>>,
+}
+
+#[derive(Default)]
+struct DeliveryQueue {
+    frames: VecDeque<(String, ViewFrame)>,
+    closed: bool,
+}
+
+impl FrameDelivery {
+    fn start() -> Arc<FrameDelivery> {
+        let delivery = Arc::new(FrameDelivery {
+            queue: SyncMutex::default(),
+            ready: Condvar::new(),
+            callback: SyncMutex::new(None),
+        });
+        let thread = Arc::clone(&delivery);
+        thread::Builder::new()
+            .name("reactor-operator-frames".into())
+            .spawn(move || thread.deliver())
+            .expect("failed to start the operator's frames thread");
+        delivery
+    }
+
+    fn push_matched(&self, track: &str, matched: Vec<(ViewFrame, Option<i64>)>) {
+        for (mut frame, capture_time_us) in matched {
+            frame.capture_time_us = capture_time_us;
+            self.push(track.to_string(), frame);
+        }
+    }
+
+    fn push(&self, track: String, frame: ViewFrame) {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.closed {
+            return;
+        }
+        if queue.frames.len() == FRAME_DELIVERY_QUEUE {
+            queue.frames.pop_front();
+        }
+        queue.frames.push_back((track, frame));
+        self.ready.notify_one();
+    }
+
+    fn close(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.closed = true;
+        queue.frames.clear();
+        self.ready.notify_one();
+    }
+
+    /// The frames thread: one frame at a time, until the operator is gone.
+    fn deliver(&self) {
+        loop {
+            let (track, frame) = {
+                let mut queue = self.queue.lock().unwrap();
+                loop {
+                    if queue.closed {
+                        return;
+                    }
+                    if let Some(next) = queue.frames.pop_front() {
+                        break next;
+                    }
+                    queue = self.ready.wait(queue).unwrap();
+                }
+            };
+            // Taken out of the lock, so the callback may set another.
+            let current = self.callback.lock().unwrap().clone();
+            if let Some(current) = current {
+                current(&track, frame);
+            }
+        }
     }
 }
 
