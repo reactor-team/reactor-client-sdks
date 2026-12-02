@@ -52,14 +52,9 @@ def _frame(seq: int) -> bytes:
 
 async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> None:
     await pace_session_create()
-    robot = await asyncio.to_thread(
-        Robot.connect,
-        MODEL_NAME,
-        API_KEY,
-        api_url=API_URL,
-        local=LOCAL,
-        cameras=[CAMERA],
-    )
+    robot = await Robot(
+        MODEL_NAME, API_KEY, api_url=API_URL, local=LOCAL, cameras=[CAMERA]
+    ).connect()
     sent: dict[int, dict[str, Any]] = {}
     received: list[Actions] = []
     # Set with this loop running, so every callback runs on it, in order.

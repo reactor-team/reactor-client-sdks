@@ -1284,9 +1284,10 @@ void reactor_push_audio_frame(
  * returns 0 — the same teardown rule as reactor_destroy().
  */
 
-typedef struct ReactorRobot      ReactorRobot;
-typedef struct ReactorCapture    ReactorCapture;
-typedef struct ReactorEpisodeRun ReactorEpisodeRun;
+typedef struct ReactorRobot        ReactorRobot;
+typedef struct ReactorRobotConnect ReactorRobotConnect;
+typedef struct ReactorCapture      ReactorCapture;
+typedef struct ReactorEpisodeRun   ReactorEpisodeRun;
 
 #define REACTOR_ROBOT_OK               0
 /* A null pointer, a string that is not UTF-8, JSON that does not parse, a
@@ -1300,6 +1301,10 @@ typedef struct ReactorEpisodeRun ReactorEpisodeRun;
  * model refused the client's role or answered its join with something the
  * SDK cannot read. */
 #define REACTOR_ROBOT_CORE_ERROR       4
+/* A wait ended at its timeout and the work goes on: wait again, or cancel. */
+#define REACTOR_ROBOT_PENDING          6
+/* The work was cancelled before it finished. */
+#define REACTOR_ROBOT_CANCELLED        7
 
 /* RGB, three bytes per pixel, rows top to bottom, no padding. */
 #define REACTOR_PIXEL_FORMAT_RGB8 0
@@ -1326,7 +1331,8 @@ typedef struct ReactorRobotActions {
 typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, void *user_data);
 
 /*
- * Connect a robot and wait until its cameras are published.  Blocks.
+ * Start connecting a robot, without waiting, and store the pending connect in
+ * *connect_out.
  *
  * config_json is a JSON object:
  *   api_url  string, required
@@ -1335,13 +1341,48 @@ typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, 
  *   local    bool, default false: talk to a local runtime's HTTP API
  *   cameras  array of camera track names; empty (default) = every video input
  *   mode     "streamed" (default, the only mode)
- * An unknown key is refused.
+ * An unknown key is refused with REACTOR_ROBOT_INVALID_ARGUMENT, and nothing
+ * is started.
  *
- * The robot resumes none of the model's outputs, so it receives no media.  On
- * success stores the robot in *robot_out; otherwise leaves it untouched.
- * Do not call from inside a callback of this library.
+ * The connect runs on the library's threads: it starts a session, waits until
+ * it is ready, joins it as robot and publishes the cameras, trying again after
+ * each failure of the moment (the network, a session not ready in time, a
+ * server error) until the session is ready.  Every other failure is reported
+ * by reactor_robot_connect_wait().  The robot resumes none of the model's
+ * outputs, so it receives no media.  Release the connect with
+ * reactor_robot_connect_free().
  */
-int reactor_robot_connect(const char *config_json, ReactorRobot **robot_out, char **error_out);
+int reactor_robot_connect(const char *config_json, ReactorRobotConnect **connect_out, char **error_out);
+
+/*
+ * Wait for connect for at most timeout_ms milliseconds (negative: for as long
+ * as it takes; 0: only look), and on success store its robot in *robot_out,
+ * to release with reactor_robot_destroy().  The robot is handed out once; a
+ * later wait returns REACTOR_ROBOT_INVALID_ARGUMENT.  A failure is returned
+ * again by every later wait.
+ *
+ * REACTOR_ROBOT_PENDING when it still runs at the timeout (it goes on);
+ * REACTOR_ROBOT_CANCELLED once it was cancelled; REACTOR_ROBOT_UNKNOWN_CAMERA
+ * for a camera the model does not declare; REACTOR_ROBOT_CORE_ERROR when the
+ * session, the transport, a publish or the join failed for good.
+ * *robot_out is untouched on error.  Do not call from inside a callback of
+ * this library.
+ */
+int reactor_robot_connect_wait(ReactorRobotConnect *connect, int64_t timeout_ms, ReactorRobot **robot_out, char **error_out);
+
+/*
+ * Cancel connect: the attempt running stops where it stands and what it
+ * started is disconnected; its wait then returns REACTOR_ROBOT_CANCELLED.  A
+ * connect that already ended keeps its outcome.  NULL is accepted.
+ */
+void reactor_robot_connect_cancel(ReactorRobotConnect *connect);
+
+/*
+ * Release connect, cancelling it if it still runs.  A robot it connected and
+ * nobody took is disconnected and released.  NULL is accepted.  Not while
+ * another thread waits on it.
+ */
+void reactor_robot_connect_free(ReactorRobotConnect *connect);
 
 /*
  * The id of the robot's session, for an operator to join, heap-allocated.

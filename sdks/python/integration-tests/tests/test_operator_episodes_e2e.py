@@ -90,14 +90,9 @@ async def _rest(episode: OperatorEpisode) -> list[OperatorActions]:
 
 async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() -> None:
     await pace_session_create()
-    robot = await asyncio.to_thread(
-        Robot.connect,
-        MODEL_NAME,
-        API_KEY,
-        api_url=API_URL,
-        local=LOCAL,
-        cameras=[CAMERA],
-    )
+    robot = await Robot(
+        MODEL_NAME, API_KEY, api_url=API_URL, local=LOCAL, cameras=[CAMERA]
+    ).connect()
     operator: Operator | None = None
     robot_actions: list[Actions] = []
     boundaries: list[Episode | EpisodeEnded] = []

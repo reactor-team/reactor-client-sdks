@@ -326,14 +326,14 @@ impl Host {
         });
     }
 
-    fn robot(&mut self, config: RobotConfig) -> Robot {
-        let robot = Robot::new(self.deps(), config.with_local(true));
+    fn robot(&mut self, config: RobotConfig) -> Arc<Robot> {
+        let robot = Arc::new(Robot::new(self.deps(), config.with_local(true)));
         self.wire(robot.reactor());
         robot
     }
 }
 
-async fn connect(robot: &Robot) -> Result<(), RobotError> {
+async fn connect(robot: &Arc<Robot>) -> Result<(), RobotError> {
     tokio::time::timeout(Duration::from_secs(5), robot.connect())
         .await
         .expect("connect() must not hang")

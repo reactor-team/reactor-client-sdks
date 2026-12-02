@@ -184,7 +184,7 @@ impl Platform for TokioPlatform {
 
 /// A connected robot on the transport, with the transport's events fed to
 /// it in order.
-async fn connected() -> (Robot, Arc<PolicyTransport>) {
+async fn connected() -> (Arc<Robot>, Arc<PolicyTransport>) {
     let (tx, mut rx) = mpsc::unbounded();
     let transport = Arc::new(PolicyTransport { events: tx });
     let deps = reactor_core::reactor::ReactorDeps {
@@ -193,10 +193,10 @@ async fn connected() -> (Robot, Arc<PolicyTransport>) {
         platform: Arc::new(TokioPlatform) as SharedPlatform,
         peer: transport.clone() as SharedPeer,
     };
-    let robot = Robot::new(
+    let robot = Arc::new(Robot::new(
         deps,
         RobotConfig::new(API_URL, "robot-echo").with_local(true),
-    );
+    ));
     let client = robot.reactor().clone();
     tokio::spawn(async move {
         while let Some(event) = rx.next().await {

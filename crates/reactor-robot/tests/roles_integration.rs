@@ -279,12 +279,12 @@ fn wire(client: &Arc<Reactor>, mut events: mpsc::UnboundedReceiver<PeerEvent>) {
     });
 }
 
-fn robot(answer: JoinAnswer) -> (Robot, Arc<Connection>) {
+fn robot(answer: JoinAnswer) -> (Arc<Robot>, Arc<Connection>) {
     let (connection, deps, events) = host(answer);
-    let robot = Robot::new(
+    let robot = Arc::new(Robot::new(
         deps,
         RobotConfig::new(API_URL, "robot-echo").with_local(true),
-    );
+    ));
     wire(robot.reactor(), events);
     (robot, connection)
 }
