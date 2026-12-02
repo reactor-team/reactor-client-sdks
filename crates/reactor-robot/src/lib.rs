@@ -51,6 +51,12 @@
 //! against the model as the robot connects, and the fields sent at every
 //! connect ([`registry`](crate::registry)).
 //!
+//! A robot that plays the chunks as they come has the SDK play them with
+//! [`Robot::execute`]: each row handed on when it is due on the robot's
+//! clock, `dt_ms` apart from the capture it answers, late rows skipped, and
+//! a newer chunk replacing the rows of the one before
+//! ([`execute`](crate::execute)).
+//!
 //! A robot runs its attempts at a task as episodes, started with
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
 //! chunk names the episode it was computed in, and a robot never hands on a
@@ -76,6 +82,7 @@ pub mod clock;
 pub mod clock_offset;
 pub mod config;
 pub mod episode;
+pub mod execute;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod future;
@@ -105,6 +112,7 @@ pub use episode::{
     Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeOutcome, EpisodeResult,
     EpisodeStart, EpisodeState, EpisodeTracker, EPISODE_ANNOUNCE_TIMEOUT,
 };
+pub use execute::{due_us, ActionRow, Executor, Next, Offer, Playback, PlaybackStats, RowCallback};
 pub use future::{CancelToken, Cancelled, FutureError, RobotFuture};
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
