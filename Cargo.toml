@@ -18,6 +18,7 @@ repository = "https://github.com/reactor-team/reactor-client-sdks"
 reactor-protocol = { path = "crates/reactor-protocol" }
 reactor-core     = { path = "crates/reactor-core" }
 reactor-wasm     = { path = "crates/reactor-wasm" }
+reactor-robot    = { path = "crates/reactor-robot" }
 # 0.32: `reactor-webrtc-sys` builds for `aarch64-apple-tvos` (arm64 device,
 # tvOS 17), which the XCFramework's opt-in tvOS slice needs. It publishes no
 # tvOS libwebrtc, so that slice still takes one built locally. libwebrtc p15
