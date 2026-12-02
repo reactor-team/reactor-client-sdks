@@ -25,6 +25,15 @@
 //!
 //! How the session goes reaches the callback set with
 //! [`Operator::on_status`], as [`RobotStatus`].
+//!
+//! Each boundary of an episode, its start and its end, reaches the callback
+//! set with [`Operator::on_episode`], on the same thread as the actions and in
+//! the order the model sent them, so every chunk of an episode is handed over
+//! after its start and before its end. An operator may start an episode with
+//! [`Operator::start_episode`], and end the one running with
+//! [`Operator::end_episode`], saying how it turned out; the robot hears that
+//! end as it hears any other, and drops every chunk of the episode after it
+//! ([`episode`](crate::episode)).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex as SyncMutex};
@@ -42,6 +51,10 @@ use reactor_core::state::ReactorStatus;
 use serde_json::Value;
 
 use crate::actions::PolicyMessage;
+use crate::episode::{
+    self, Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart,
+    EpisodeTracker,
+};
 use crate::join::{join, FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US};
 use crate::join_role::{self, send_allowed, CommandError, JoinError, Joined, OPERATOR_ROLE};
 use crate::status::{RobotStatus, StatusDelivery};
@@ -52,7 +65,8 @@ use crate::view_stamps::{ViewMatcher, ViewStampsMessage, MAX_HELD_FRAMES};
 pub const FRAME_DELIVERY_QUEUE: usize = MAX_HELD_FRAMES;
 
 /// How many joined actions wait for the operator's callback. When one more
-/// arrives, the oldest waiting is dropped.
+/// arrives, the oldest waiting is dropped. Episode boundaries wait on the same
+/// queue, and are never dropped.
 pub const ACTIONS_DELIVERY_QUEUE: usize = 64;
 
 /// The suffix of the output on which a model shows one of its cameras.
@@ -117,6 +131,9 @@ pub type FrameCallback = Arc<dyn Fn(&str, ViewFrame) + Send + Sync + 'static>;
 
 /// The callback the joined actions are handed to.
 pub type JoinedActionsCallback = Arc<dyn Fn(JoinedActions) + Send + Sync + 'static>;
+
+/// The callback the episode boundaries are handed to.
+pub type EpisodeCallback = Arc<dyn Fn(EpisodeMessage) + Send + Sync + 'static>;
 
 /// The configuration of an [`Operator`].
 ///
@@ -247,6 +264,8 @@ impl Operator {
     /// read, as a model that is no robot policy does. Either way the operator
     /// is disconnected again.
     pub async fn connect(&self) -> Result<(), OperatorError> {
+        // Episodes are numbered per session: a new one starts unheard of.
+        self.frames.episodes.reset();
         self.watched.lock().await.clear();
         self.frames.watch(&[], &[]);
         self.joined.lock().unwrap().take();
@@ -418,7 +437,7 @@ impl Operator {
     /// The callback may be set before [`Operator::connect`], and stays set
     /// across connections.
     pub fn on_actions(&self, callback: impl Fn(JoinedActions) + Send + Sync + 'static) {
-        self.frames.actions.set(Arc::new(callback));
+        *self.frames.callbacks.actions.lock().unwrap() = Some(Arc::new(callback));
     }
 
     /// Sets the callback that receives the model's [`RobotStatus`],
@@ -437,6 +456,75 @@ impl Operator {
     /// across connections.
     pub fn on_status(&self, callback: impl Fn(RobotStatus) + Send + Sync + 'static) {
         self.status.set(Arc::new(callback));
+    }
+
+    /// Sets the callback that receives each boundary of an episode the model
+    /// announces, its start and its end, replacing the one set before.
+    ///
+    /// The callback runs on the thread [`Operator::on_actions`] runs on, one
+    /// call at a time, in the order the model sent the boundaries and the
+    /// actions: an episode's start before its first chunk, its end after its
+    /// last. A boundary is never dropped to make room for actions, and one
+    /// that arrives while no callback is set is dropped; a malformed one is
+    /// logged and never reaches the callback.
+    ///
+    /// An operator that joins while an episode runs hears its end, not its
+    /// start. The callback may be set before [`Operator::connect`], and stays
+    /// set across connections.
+    pub fn on_episode(&self, callback: impl Fn(EpisodeMessage) + Send + Sync + 'static) {
+        *self.frames.callbacks.episode.lock().unwrap() = Some(Arc::new(callback));
+    }
+
+    /// Starts an episode with `start`'s task, seed and metadata, and returns
+    /// it as the model announced it.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::Command`] before [`Operator::connect`] succeeds, when
+    /// the operator's role may not send `start_episode`, or when the model
+    /// refused it: while an episode already runs (`episode_running`), or for
+    /// a field it cannot take (`invalid_episode`).
+    /// [`EpisodeError::NotAnnounced`] and [`EpisodeError::Malformed`] when the
+    /// model accepted it but did not announce the episode in a way this SDK
+    /// can read.
+    pub async fn start_episode(&self, start: &EpisodeStart) -> Result<Episode, EpisodeError> {
+        episode::start(&self.reactor, self.joined(), &self.frames.episodes, start).await
+    }
+
+    /// Ends the episode running, with `end`'s outcome and reason, and returns
+    /// how the model announced its end.
+    ///
+    /// Whichever episode runs is ended, whether this operator heard it start
+    /// or not. The robot hears the end as it hears any other: it hands on no
+    /// chunk of the episode after it. Returns `Ok(None)` when the model
+    /// refused it because no episode runs.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::Command`] before [`Operator::connect`] succeeds, when
+    /// the operator's role may not send `end_episode`, or when the model
+    /// refused it for another reason than no episode running, such as an
+    /// outcome it does not know (`invalid_episode`).
+    /// [`EpisodeError::NotAnnounced`] and [`EpisodeError::Malformed`] as
+    /// [`Operator::start_episode`].
+    pub async fn end_episode(
+        &self,
+        end: &EpisodeEnd,
+    ) -> Result<Option<EpisodeEnded>, EpisodeError> {
+        episode::end_running(
+            &self.reactor,
+            self.joined(),
+            &self.frames.episodes,
+            end.data(),
+        )
+        .await
+    }
+
+    /// The episode running, as the operator last heard from the model; `None`
+    /// before one starts, once it ended, for a model without episodes, and
+    /// for one that started before the operator joined.
+    pub fn running_episode(&self) -> Option<u64> {
+        self.frames.episodes.running()
     }
 
     /// Hands the operator a frame its transport decoded on the output
@@ -488,7 +576,46 @@ struct Frames {
     /// capture time.
     window_us: i64,
     delivery: Arc<Delivery<(String, ViewFrame)>>,
-    actions: Arc<Delivery<JoinedActions>>,
+    /// The joined actions and the episode boundaries, in the order the model
+    /// sent them, on their way to their callbacks.
+    actions: Arc<Delivery<PolicyEvent>>,
+    callbacks: Arc<PolicyCallbacks>,
+    /// The episodes, as the operator heard them.
+    episodes: EpisodeTracker,
+}
+
+/// What the operator hands to [`Operator::on_actions`] and
+/// [`Operator::on_episode`], on one thread and in one order.
+enum PolicyEvent {
+    Actions(JoinedActions),
+    Episode(EpisodeMessage),
+}
+
+/// The callbacks [`PolicyEvent`]s are handed to.
+#[derive(Default)]
+struct PolicyCallbacks {
+    actions: SyncMutex<Option<JoinedActionsCallback>>,
+    episode: SyncMutex<Option<EpisodeCallback>>,
+}
+
+impl PolicyCallbacks {
+    fn call(&self, event: PolicyEvent) {
+        // Taken out of the lock, so the callback may set another.
+        match event {
+            PolicyEvent::Actions(actions) => {
+                let callback = self.actions.lock().unwrap().clone();
+                if let Some(callback) = callback {
+                    callback(actions);
+                }
+            }
+            PolicyEvent::Episode(boundary) => {
+                let callback = self.episode.lock().unwrap().clone();
+                if let Some(callback) = callback {
+                    callback(boundary);
+                }
+            }
+        }
+    }
 }
 
 /// What the operator watches, as the frames see it.
@@ -529,11 +656,21 @@ impl Frames {
     /// Starts the thread that reads the view stamps from `events`, a
     /// subscription to the core client, and the one that calls the callback.
     fn start(events: UnboundedReceiver<ReactorEvent>, window_us: i64) -> Arc<Frames> {
+        let callbacks = Arc::new(PolicyCallbacks::default());
+        let actions = Delivery::start_keeping(
+            "reactor-operator-actions",
+            ACTIONS_DELIVERY_QUEUE,
+            |event| matches!(event, PolicyEvent::Episode(_)),
+        );
+        let target = Arc::clone(&callbacks);
+        actions.set(Arc::new(move |event| target.call(event)));
         let frames = Arc::new(Frames {
             watching: SyncMutex::default(),
             window_us,
             delivery: Delivery::start("reactor-operator-frames", FRAME_DELIVERY_QUEUE),
-            actions: Delivery::start("reactor-operator-actions", ACTIONS_DELIVERY_QUEUE),
+            actions,
+            callbacks,
+            episodes: EpisodeTracker::default(),
         });
         let reader = Arc::clone(&frames);
         thread::Builder::new()
@@ -592,11 +729,21 @@ impl Frames {
                 Some(Ok(message)) => self.stamps(&message),
                 Some(Err(error)) => log::warn!("ignored the view stamps of a message: {error}"),
             }
+            match EpisodeMessage::parse(&message) {
+                None => {}
+                Some(Ok(boundary)) => {
+                    self.episodes.observe(&boundary);
+                    self.actions.push(PolicyEvent::Episode(boundary));
+                }
+                Some(Err(error)) => {
+                    log::warn!("refused an episode boundary from the policy: {error}")
+                }
+            }
             match PolicyMessage::parse(&message) {
                 None => {}
                 Some(Ok(PolicyMessage::Actions(actions))) => {
                     let joined = self.join(actions);
-                    self.actions.push(joined);
+                    self.actions.push(PolicyEvent::Actions(joined));
                 }
                 Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(
                     "the policy failed on step {} (capture {} us): {}",
@@ -660,8 +807,10 @@ type DeliveryCallback<T> = Arc<dyn Fn(T) + Send + Sync + 'static>;
 struct Delivery<T> {
     queue: SyncMutex<DeliveryQueue<T>>,
     ready: Condvar,
-    /// The most items waiting; one more drops the oldest.
+    /// The most items waiting; one more drops the oldest that `keep` lets go.
     capacity: usize,
+    /// Whether an item must never be dropped to make room.
+    keep: fn(&T) -> bool,
     callback: SyncMutex<Option<DeliveryCallback<T>>>,
 }
 
@@ -672,6 +821,12 @@ struct DeliveryQueue<T> {
 
 impl<T: Send + 'static> Delivery<T> {
     fn start(name: &str, capacity: usize) -> Arc<Delivery<T>> {
+        Self::start_keeping(name, capacity, |_| false)
+    }
+
+    /// A delivery that never drops an item `keep` holds to, so that while the
+    /// queue is full of those it grows past `capacity`.
+    fn start_keeping(name: &str, capacity: usize, keep: fn(&T) -> bool) -> Arc<Delivery<T>> {
         let delivery = Arc::new(Delivery {
             queue: SyncMutex::new(DeliveryQueue {
                 items: VecDeque::new(),
@@ -679,6 +834,7 @@ impl<T: Send + 'static> Delivery<T> {
             }),
             ready: Condvar::new(),
             capacity,
+            keep,
             callback: SyncMutex::new(None),
         });
         let thread = Arc::clone(&delivery);
@@ -698,8 +854,10 @@ impl<T: Send + 'static> Delivery<T> {
         if queue.closed {
             return;
         }
-        if queue.items.len() == self.capacity {
-            queue.items.pop_front();
+        if queue.items.len() >= self.capacity {
+            if let Some(oldest) = queue.items.iter().position(|item| !(self.keep)(item)) {
+                queue.items.remove(oldest);
+            }
         }
         queue.items.push_back(item);
         self.ready.notify_one();

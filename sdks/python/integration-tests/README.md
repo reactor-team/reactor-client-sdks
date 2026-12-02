@@ -85,6 +85,11 @@ expects the model to return. `test_operator_e2e.py` adds a
 camera's view, against the same model, which must show the camera on
 `scene_view`.
 
+`test_operator_episodes_e2e.py` has an operator end the episode a robot runs,
+and start and end one of its own, against a variant of the reference policy
+whose episodes a client starts, `reactor/robot-echo-episodes` by default; point
+it at another with `REACTOR_ROBOT_EPISODES_MODEL_NAME`.
+
 `test_robot_replay_e2e.py` runs the `reactor-robot replay` command-line tool,
 built with `libreactor_ffi` (`cargo build -p reactor-ffi --release`, or point
 `REACTOR_ROBOT_CLI` at the binary). It replays a recording of three cameras,

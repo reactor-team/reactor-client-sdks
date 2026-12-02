@@ -234,7 +234,7 @@ fn send_failure(error: SendError) -> Failure {
     (status, error.to_string())
 }
 
-fn episode_failure(error: EpisodeError) -> Failure {
+pub(crate) fn episode_failure(error: EpisodeError) -> Failure {
     use reactor_robot::CommandError;
     let status = match error {
         EpisodeError::Command(CommandError::NotConnected) | EpisodeError::Disconnected { .. } => {
@@ -659,7 +659,7 @@ pub unsafe extern "C" fn reactor_robot_send(
 /// What [`reactor_robot_start_episode`] reads from its JSON.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StartConfig {
+pub(crate) struct StartConfig {
     #[serde(default)]
     task: Option<String>,
     #[serde(default)]
@@ -669,7 +669,7 @@ struct StartConfig {
 }
 
 impl StartConfig {
-    fn parse(raw: &str) -> Result<EpisodeStart, String> {
+    pub(crate) fn parse(raw: &str) -> Result<EpisodeStart, String> {
         let value: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| format!("episode start is not JSON: {e}"))?;
         if !value.is_object() {

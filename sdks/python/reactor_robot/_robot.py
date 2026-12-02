@@ -235,6 +235,31 @@ class EpisodeResult:
     reached_max_steps: bool
 
 
+@dataclass(frozen=True)
+class EpisodeEnded:
+    """An episode that ended, as the model announced it to every client.
+
+    Attributes:
+        id: The episode that ended.
+        outcome: How it turned out: ``success``, ``failure`` or ``aborted``,
+            as ``end_episode`` declared it or the model decided.
+        ended_by: What ended it: ``end_episode``, ``reset``, ``robot_left``,
+            ``session_ended``, ``max_episode_steps``, or None from a model
+            that does not say.
+        reason: Why, as ``end_episode`` gave it, or None.
+        steps: How many steps the policy ran in it, as the model counted them.
+        duration_ms: Milliseconds from its start to its end, on the runtime's
+            clock.
+    """
+
+    id: int
+    outcome: str
+    ended_by: str | None
+    reason: str | None
+    steps: int
+    duration_ms: float
+
+
 class EpisodeScope:
     """An episode that runs for the length of a ``with`` or ``async with``
     block, made by `Robot.episode`.
