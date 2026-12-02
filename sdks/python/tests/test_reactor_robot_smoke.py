@@ -53,6 +53,8 @@ class FakeRobotLib:
         self.destroyed: list[int] = []
         self.destroy_status = 0
         self.callback: Any = None
+        self.session_id: bytes | None = b"sess_1"
+        self.media = (0, 0)
         self._next = 100
         self._strings: list[Any] = []
 
@@ -128,6 +130,19 @@ class FakeRobotLib:
     def reactor_robot_destroy(self, robot: Any) -> int:
         self.destroyed.append(_value(robot))
         return self.destroy_status
+
+    def reactor_robot_session_id(self, robot: Any) -> int | None:
+        assert _value(robot) == 42
+        if self.session_id is None:
+            return None
+        buf = ctypes.create_string_buffer(self.session_id)
+        self._strings.append(buf)
+        return ctypes.addressof(buf)
+
+    def reactor_robot_media_received(self, robot: Any, video_out: Any, audio_out: Any) -> int:
+        assert _value(robot) == 42
+        video_out._obj.value, audio_out._obj.value = self.media
+        return _ffi.ROBOT_OK
 
     # -- the policy ----------------------------------------------------------
 
@@ -324,6 +339,30 @@ class TestCaptureAndSend:
         with pytest.raises(RuntimeError, match="closed"):
             robot.capture()
 
+    def test_the_session_id_is_read_and_its_string_released(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        assert robot.session_id == "sess_1"
+        assert len(lib.freed_strings) == 1
+
+        lib.session_id = None
+        assert robot.session_id is None
+
+        robot.close()
+        assert robot.session_id is None
+
+    def test_media_received_reports_the_libraries_counts(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        assert robot.media_received == reactor_robot.MediaReceived(0, 0)
+
+        lib.media = (3, 7)
+        assert robot.media_received == reactor_robot.MediaReceived(video_frames=3, audio_frames=7)
+
+        robot.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            robot.media_received
+
     def test_a_wedged_destroy_keeps_the_callback_alive(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
@@ -463,6 +502,10 @@ class TestRealLibrary:
         assert lib.reactor_capture_time_us(None) == -1
         assert lib.reactor_robot_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_destroy(None) == 0
+        assert lib.reactor_robot_session_id(None) is None
+        video, audio = ctypes.c_uint64(), ctypes.c_uint64()
+        status = lib.reactor_robot_media_received(None, ctypes.byref(video), ctypes.byref(audio))
+        assert status == _ffi.ROBOT_INVALID_ARGUMENT
         error = ctypes.c_void_p()
         status = lib.reactor_robot_send(None, None, ctypes.byref(error))
         with pytest.raises(RobotError, match="null"):
