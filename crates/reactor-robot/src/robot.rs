@@ -35,7 +35,7 @@ use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use serde_json::Value;
 
 use crate::actions::{Actions, ActionsDelivery};
-use crate::capture::Capture;
+use crate::capture::{Capture, CaptureError, Image};
 use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::RobotConfig;
@@ -98,6 +98,18 @@ impl RobotError {
         let ms = error.retry_after_ms()?;
         (ms.is_finite() && ms >= 0.0).then(|| Duration::from_secs_f64(ms / 1000.0))
     }
+}
+
+/// Why [`Robot::send_observation`] sent nothing, or not all of it.
+#[derive(Debug, thiserror::Error)]
+pub enum SendObservationError {
+    /// A frame or the state was refused while building the capture; nothing
+    /// was sent.
+    #[error(transparent)]
+    Capture(#[from] CaptureError),
+    /// [`Robot::send`] failed; see [`SendError`] for what was sent.
+    #[error(transparent)]
+    Send(#[from] SendError),
 }
 
 /// How [`Robot::connect`] spaces its attempts after a failure it may retry,
@@ -286,6 +298,36 @@ impl Robot {
         }
         drop(guard);
         Ok(pending)
+    }
+
+    /// Sends one observation: the frames of `frames`, by camera, and `state`,
+    /// as one capture stamped now on [`Robot::clock`].
+    ///
+    /// A shortcut over [`Robot::capture`], [`Capture::frame`],
+    /// [`Capture::state`] and [`Robot::send`], with nothing of its own: it
+    /// sends exactly what those would, never waits, and returns the same
+    /// [`PendingActions`]. A camera stamped in hardware needs
+    /// [`Capture::frame_at`], so a capture of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`SendObservationError::Capture`] when a frame or the state is refused,
+    /// as [`Capture::frame`] and [`Capture::state`] refuse them; nothing was
+    /// sent. [`SendObservationError::Send`] with the errors of
+    /// [`Robot::send`].
+    pub fn send_observation<'a>(
+        &self,
+        frames: impl IntoIterator<Item = (&'a str, Image<'a>)>,
+        state: Option<Value>,
+    ) -> Result<PendingActions, SendObservationError> {
+        let mut capture = self.capture();
+        for (camera, image) in frames {
+            capture.frame(camera, image)?;
+        }
+        if let Some(state) = state {
+            capture.state(state)?;
+        }
+        Ok(self.send(capture)?)
     }
 
     /// How many captures sent with [`Robot::send`] still wait for their
