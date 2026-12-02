@@ -8,11 +8,13 @@ repository.workspace = true
 
 [lib]
 name       = "reactor_ffi"
-crate-type = ["cdylib", "staticlib"]
+# rlib as well, so the tests under tests/ can call the C ABI as Rust.
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 reactor-core   = { workspace = true, features = ["tokio-platform", "webrtc-codecs"] }
 reactor-webrtc = { workspace = true }
+reactor-robot  = { workspace = true }
 async-trait    = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
@@ -25,6 +27,9 @@ tokio          = { workspace = true }
 rustls         = { workspace = true }
 rustls-webpki  = { workspace = true }
 webpki-roots   = { workspace = true }
+
+[dev-dependencies]
+prost = { workspace = true }
 
 # TLS is pure Rust on every platform. Two reasons, and the mobile targets have
 # always had the first one:
