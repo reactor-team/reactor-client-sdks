@@ -59,6 +59,10 @@ class FakeRobotLib:
         self.episodes_started = 0
         self.running_episode: int | None = None
         self.episode_calls: list[tuple[str, Any]] = []
+        self.run_status = _ffi.ROBOT_OK
+        self.runs: dict[int, tuple[int, int]] = {}
+        self.freed_runs: list[int] = []
+        self.on_wait: Any = None
         self._next = 100
         self._strings: list[Any] = []
 
@@ -170,6 +174,40 @@ class FakeRobotLib:
             self.running_episode = None
         ended_out._obj.value = int(ended)
         return _ffi.ROBOT_OK
+
+    def reactor_robot_episode_run(self, robot, episode_id, max_steps) -> int:
+        assert _value(robot) == 42
+        self._next += 1
+        self.runs[self._next] = (_value(episode_id), _value(max_steps))
+        return self._next
+
+    def reactor_episode_run_wait(self, run, result_out, error_out) -> int:
+        episode_id, max_steps = self.runs[_value(run)]
+        self.episode_calls.append(("run", (episode_id, max_steps)))
+        if self.on_wait is not None:
+            self.on_wait()
+        if self.run_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.run_status)
+        # The robot ends it on its last step when it has a limit; otherwise
+        # an operator declares it a success.
+        reached = max_steps >= 0
+        if self.running_episode == episode_id:
+            self.running_episode = None
+        result = {
+            "episode_id": episode_id,
+            "outcome": "aborted" if reached else "success",
+            "steps": max_steps if reached else 7,
+            "duration_ms": 125.5,
+            "reached_max_steps": reached,
+        }
+        buf = ctypes.create_string_buffer(json.dumps(result).encode())
+        self._strings.append(buf)
+        result_out._obj.value = ctypes.addressof(buf)
+        return _ffi.ROBOT_OK
+
+    def reactor_episode_run_free(self, run: Any) -> None:
+        self.freed_runs.append(_value(run))
+        del self.runs[_value(run)]
 
     # -- the policy ----------------------------------------------------------
 
@@ -590,6 +628,96 @@ class TestEpisodes:
             robot.start_episode()
 
 
+class TestRunEpisodes:
+    def test_run_episodes_sets_the_scene_before_each_and_returns_a_result_per_episode(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        def before_each(index: int) -> None:
+            # The scene is set while no episode runs.
+            assert lib.running_episode is None
+            lib.episode_calls.append(("before_each", index))
+
+        results = robot.run_episodes("pick the cube", 3, before_each, max_steps=20)
+
+        assert [r.episode.id for r in results] == [1, 2, 3]
+        assert all(r.episode.task == "pick the cube" for r in results)
+        assert [(r.outcome, r.steps, r.reached_max_steps) for r in results] == [
+            ("aborted", 20, True)
+        ] * 3
+        assert all(r.duration_ms == 125.5 for r in results)
+        assert lib.episode_calls == [
+            call
+            for i in range(3)
+            for call in (
+                ("before_each", i),
+                ("start", {"task": "pick the cube"}),
+                ("run", (i + 1, 20)),
+            )
+        ]
+        assert lib.runs == {}
+        assert len(lib.freed_runs) == 3
+
+    def test_an_episode_runs_until_it_ends_with_no_limit_of_the_robots_own(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        with robot.episode(task="pick the cube") as ep:
+            result = ep.run()
+        assert lib.episode_calls[1] == ("run", (1, -1))
+        assert (result.episode, result.outcome, result.steps) == (ep, "success", 7)
+        assert result.reached_max_steps is False
+        # The episode had ended: leaving the block sends nothing more.
+        assert lib.episode_calls[-1] == ("end", (1, 0))
+
+    def test_the_robot_keeps_sending_while_an_episode_runs(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        sent = threading.Event()
+
+        def send_from_another_thread() -> None:
+            def send() -> None:
+                with robot.capture() as cap:
+                    cap.state({"q": [0.0]})
+                    robot.send(cap)
+                sent.set()
+
+            thread = threading.Thread(target=send)
+            thread.start()
+            thread.join(timeout=5)
+
+        lib.on_wait = send_from_another_thread
+        robot.start_episode().run(max_steps=1)
+
+        assert sent.is_set(), "send() waited on the running episode"
+        assert len(lib.sent) == 1
+
+    def test_a_robot_that_lost_its_session_raises_and_releases_the_run(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        episode = robot.start_episode()
+        lib.run_status = _ffi.ROBOT_NOT_CONNECTED
+        lib.error_message = b"the robot disconnected while episode 1 ran"
+        with pytest.raises(NotConnectedError, match="disconnected"):
+            episode.run()
+        assert lib.runs == {}
+
+    def test_the_first_error_stops_the_runs(self, robot: Robot, lib: FakeRobotLib) -> None:
+        def before_each(index: int) -> None:
+            if index == 1:
+                raise RuntimeError("the scene could not be reset")
+
+        with pytest.raises(RuntimeError, match="reset"):
+            robot.run_episodes(None, 3, before_each)
+        assert [call for call, _ in lib.episode_calls] == ["start", "run"]
+
+    def test_arguments_out_of_range_are_refused(self, robot: Robot, lib: FakeRobotLib) -> None:
+        with pytest.raises(InvalidArgumentError, match="max_steps"):
+            robot.start_episode().run(max_steps=-1)
+        with pytest.raises(ValueError, match="count"):
+            robot.run_episodes(None, -1)
+        with pytest.raises(RuntimeError, match="not started by a Robot"):
+            reactor_robot.Episode(id=1, task=None, seed=None, metadata={}).run()
+
+
 # ── against the real library ─────────────────────────────────────────────
 
 
@@ -643,3 +771,9 @@ class TestRealLibrary:
         status = lib.reactor_robot_send(None, None, ctypes.byref(error))
         with pytest.raises(RobotError, match="null"):
             reactor_robot._robot._check(lib, status, error)
+        assert lib.reactor_robot_episode_run(None, 1, -1) is None
+        result = ctypes.c_void_p()
+        status = lib.reactor_episode_run_wait(None, ctypes.byref(result), ctypes.byref(error))
+        with pytest.raises(RobotError, match="null"):
+            reactor_robot._robot._check(lib, status, error)
+        lib.reactor_episode_run_free(None)
