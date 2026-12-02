@@ -47,6 +47,7 @@ use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::RobotConfig;
 use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeResult, EpisodeStart};
+use crate::execute::{ActionRow, Executor, PlaybackStats};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::pending::PendingActions;
@@ -181,6 +182,9 @@ pub struct Robot {
     registry: Mutex<Registry>,
     /// The run [`Robot::start`] started last.
     run: Mutex<Option<RunHandle>>,
+    /// What plays the actions on the robot's clock, once
+    /// [`Robot::execute`] set a callback.
+    executor: Mutex<Option<Arc<Executor>>>,
 }
 
 impl Robot {
@@ -207,6 +211,7 @@ impl Robot {
             last_session: Mutex::new(None),
             registry: Mutex::new(Registry::new()),
             run: Mutex::new(None),
+            executor: Mutex::new(None),
         }
     }
 
@@ -577,6 +582,46 @@ impl Robot {
     /// connections.
     pub fn on_actions(&self, callback: impl Fn(Actions) + Send + Sync + 'static) {
         self.actions.set(Arc::new(callback));
+    }
+
+    /// Sets the callback that plays the policy's actions, one row at a time,
+    /// each when it is due on [`Robot::clock`], replacing the one set before.
+    ///
+    /// Row `i` of a chunk is due at the chunk's `capture_time_us` plus
+    /// `i * dt_ms`. A row whose time passed before it could play is skipped;
+    /// a chunk of a later step replaces the rows not yet played of the one
+    /// before; a chunk of a step that is not after the newest is ignored
+    /// ([`execute`](crate::execute)). The callback runs on one thread of the
+    /// SDK, never the caller's nor the one [`Robot::on_actions`] runs on, one
+    /// row at a time, in order: it should hand the row to the robot and
+    /// return, as one that takes longer than `dt_ms` makes the rows after it
+    /// late. It plays the same chunks [`Robot::on_actions`] receives, and
+    /// each before that callback runs.
+    ///
+    /// The callback may be set before [`Robot::connect`], and stays set across
+    /// connections; what was queued is dropped at [`Robot::disconnect`].
+    pub fn execute(&self, callback: impl Fn(ActionRow) + Send + Sync + 'static) {
+        let mut slot = self.executor.lock().unwrap();
+        let executor = slot.get_or_insert_with(|| {
+            let executor = Arc::new(Executor::start(self.clock));
+            let player = Arc::downgrade(&executor);
+            self.actions.set_player(Arc::new(move |actions| {
+                if let Some(executor) = player.upgrade() {
+                    executor.offer(actions);
+                }
+            }));
+            executor
+        });
+        executor.set(Arc::new(callback));
+    }
+
+    /// What [`Robot::execute`] played so far, or `None` before it was set.
+    pub fn playback_stats(&self) -> Option<PlaybackStats> {
+        self.executor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|executor| executor.stats())
     }
 
     /// Sets the callback that receives the model's [`RobotStatus`],
@@ -952,6 +997,9 @@ impl Robot {
         self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().take();
+        if let Some(executor) = self.executor.lock().unwrap().as_ref() {
+            executor.clear();
+        }
         let _ = self.reactor.disconnect(false).await;
     }
 
