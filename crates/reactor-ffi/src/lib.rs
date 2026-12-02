@@ -43,6 +43,7 @@ mod audio_input;
 mod callbacks;
 mod http;
 mod peer;
+pub mod robot;
 mod step;
 
 use std::collections::BTreeMap;
@@ -70,6 +71,12 @@ use reactor_webrtc::AdmMode;
 use self::callbacks::{CallbackGate, HostSender, HostThread, Overflow, Quiescence};
 use self::http::ReqwestHttpClient;
 use self::peer::ReactorWebRtcPeerTransport;
+pub use self::robot::{
+    reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
+    reactor_capture_time_us, reactor_robot_capture_begin, reactor_robot_clock_now_us,
+    reactor_robot_connect, reactor_robot_destroy, reactor_robot_on_actions, reactor_robot_send,
+    ReactorCapture, ReactorRobot, ReactorRobotActions,
+};
 pub use self::step::{
     reactor_step_result_data, reactor_step_result_elapsed, reactor_step_result_error,
     reactor_step_result_file_content_type, reactor_step_result_file_count,

@@ -1265,6 +1265,146 @@ void reactor_push_audio_frame(
     uint32_t        num_channels
 );
 
+/* ── Robot ────────────────────────────────────────────────────────────────── */
+
+/*
+ * A robot sends what it observes — camera frames and its state — to a policy
+ * model, and receives actions back.  Every observation is a capture with one
+ * stamp, capture_time_us, read once from the robot's clock; the model pairs
+ * frames and state by it, and every actions message names the stamp of the
+ * capture it answers.
+ *
+ * Calls that can fail return one of the REACTOR_ROBOT_* statuses and, when
+ * error_out is not NULL, store a message there; release it with
+ * reactor_free_string().
+ *
+ * The actions callback runs on one thread of the SDK, never yours, once per
+ * actions message, in the order they arrived and one call at a time.  Every
+ * callback set, and its user_data, stays callable until reactor_robot_destroy()
+ * returns 0 — the same teardown rule as reactor_destroy().
+ */
+
+typedef struct ReactorRobot   ReactorRobot;
+typedef struct ReactorCapture ReactorCapture;
+
+#define REACTOR_ROBOT_OK               0
+/* A null pointer, a string that is not UTF-8, JSON that does not parse, a
+ * configuration with a missing or unknown key, or a refused frame or state. */
+#define REACTOR_ROBOT_INVALID_ARGUMENT 1
+/* The robot's session is no longer ready. */
+#define REACTOR_ROBOT_NOT_CONNECTED    2
+/* A camera the model does not declare, or the robot did not publish. */
+#define REACTOR_ROBOT_UNKNOWN_CAMERA   3
+/* The session, the transport, a publish or the data channel failed. */
+#define REACTOR_ROBOT_CORE_ERROR       4
+
+/* RGB, three bytes per pixel, rows top to bottom, no padding. */
+#define REACTOR_PIXEL_FORMAT_RGB8 0
+
+/*
+ * The actions of one step.  Borrowed for the duration of the callback: copy
+ * what you keep.
+ */
+typedef struct ReactorRobotActions {
+    uint64_t           step;               /* counted from 0 in the session */
+    int64_t            capture_time_us;    /* stamp of the capture observed */
+    const double      *chunk;              /* rows * columns values, row-major */
+    size_t             rows;               /* at least 1 */
+    size_t             columns;            /* at least 1 */
+    double             dt_ms;              /* between two rows; above zero */
+    const char *const *names;              /* columns names, or NULL if unnamed */
+    const char        *extra_json;         /* JSON object; "{}" when nothing */
+    double             generate_ms;
+    double             observation_age_ms;
+} ReactorRobotActions;
+
+typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, void *user_data);
+
+/*
+ * Connect a robot and wait until its cameras are published.  Blocks.
+ *
+ * config_json is a JSON object:
+ *   api_url  string, required
+ *   model    string, required
+ *   jwt      string or null (null for a local runtime)
+ *   local    bool, default false: talk to a local runtime's HTTP API
+ *   cameras  array of camera track names; empty (default) = every video input
+ *   mode     "streamed" (default, the only mode)
+ * An unknown key is refused.
+ *
+ * The robot resumes none of the model's outputs, so it receives no media.  On
+ * success stores the robot in *robot_out; otherwise leaves it untouched.
+ * Do not call from inside a callback of this library.
+ */
+int reactor_robot_connect(const char *config_json, ReactorRobot **robot_out, char **error_out);
+
+/* Microseconds on the robot's clock: monotonic, never negative, one clock per
+ * process.  Every capture is stamped from it. */
+int64_t reactor_robot_clock_now_us(void);
+
+/*
+ * Start a capture stamped now.  NULL when robot is NULL.  Send it with
+ * reactor_robot_send() or release it with reactor_capture_free().
+ */
+ReactorCapture *reactor_robot_capture_begin(ReactorRobot *robot);
+
+/* The capture's stamp in microseconds; -1 when capture is NULL. */
+int64_t reactor_capture_time_us(const ReactorCapture *capture);
+
+/*
+ * Add the frame of camera `track`.  data holds len bytes in `format`
+ * (REACTOR_PIXEL_FORMAT_RGB8: width * height * 3) and is copied before this
+ * returns.  The frame carries the capture's stamp, or *capture_time_us when
+ * that is not NULL (a hardware stamp already on the robot's clock).
+ * REACTOR_ROBOT_INVALID_ARGUMENT for an unknown format, an empty image, a
+ * buffer of the wrong size, a negative stamp or a second frame for the same
+ * track; the capture is then unchanged.
+ */
+int reactor_capture_frame(
+    ReactorCapture *capture,
+    const char     *track,
+    uint32_t        format,
+    uint32_t        width,
+    uint32_t        height,
+    const uint8_t  *data,
+    size_t          len,
+    const int64_t  *capture_time_us,
+    char          **error_out
+);
+
+/* Set the robot's state, a JSON object, replacing any set before.  It carries
+ * the capture's stamp. */
+int reactor_capture_state_json(ReactorCapture *capture, const char *state_json, char **error_out);
+
+/* Release a capture that will not be sent.  NULL is accepted. */
+void reactor_capture_free(ReactorCapture *capture);
+
+/*
+ * Send a capture without waiting; consumes it whether or not the send succeeds.
+ * Frames are queued for their cameras' encoders (two per camera; a full queue
+ * drops its oldest frame) and the state goes on the data channel, all under
+ * the capture's stamp.  Never blocks on an encoder.
+ * REACTOR_ROBOT_NOT_CONNECTED or REACTOR_ROBOT_UNKNOWN_CAMERA: nothing was sent.
+ * REACTOR_ROBOT_CORE_ERROR: the state was refused; the frames were queued.
+ */
+int reactor_robot_send(ReactorRobot *robot, ReactorCapture *capture, char **error_out);
+
+/*
+ * Set the callback that receives the actions, replacing the one before; NULL
+ * stops delivery.  Actions arriving while none is set are dropped.  The
+ * callback may send captures and set another callback.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
+ */
+int reactor_robot_on_actions(ReactorRobot *robot, reactor_robot_on_actions_fn callback, void *user_data);
+
+/*
+ * Disconnect and release a robot.  Blocks while a callback in flight returns,
+ * then while the session ends.  0: no callback runs or will start, so release
+ * your callback context.  -1: a callback is still running (wedged, or this was
+ * called from inside it); keep the context alive.  NULL returns 0.
+ */
+int reactor_robot_destroy(ReactorRobot *robot);
+
 #ifdef __cplusplus
 }
 #endif
