@@ -10,6 +10,8 @@
 //! stamp on them, and lists the stamps of the frames it emitted in its
 //! `actions` and `robot_status`, as the runtime does.
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -153,7 +155,8 @@ impl PeerTransport for Connection {
         Ok(())
     }
 
-    fn send_data(&self, _: &[u8], _: bool) -> Result<(), CoreError> {
+    fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
+        support::answer_join(&self.events, payload);
         Ok(())
     }
 

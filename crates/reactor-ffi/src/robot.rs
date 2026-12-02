@@ -48,7 +48,8 @@ pub const REACTOR_ROBOT_NOT_CONNECTED: c_int = 2;
 /// A camera is not one the model declares, or not one the robot published.
 pub const REACTOR_ROBOT_UNKNOWN_CAMERA: c_int = 3;
 /// The core client failed: the session, the transport, a publish, or the data
-/// channel refusing the state.
+/// channel refusing the state; or the model refused the client's role, or
+/// answered its `join` with something the SDK cannot read.
 pub const REACTOR_ROBOT_CORE_ERROR: c_int = 4;
 /// A name an operator asked to watch is neither a camera of the model with a
 /// view nor one of its outputs.
@@ -215,7 +216,7 @@ pub(crate) unsafe fn required_str<'a>(s: *const c_char, what: &str) -> Result<&'
 fn robot_failure(error: RobotError) -> Failure {
     let status = match error {
         RobotError::UnknownCamera { .. } => REACTOR_ROBOT_UNKNOWN_CAMERA,
-        RobotError::Core(_) => REACTOR_ROBOT_CORE_ERROR,
+        RobotError::Core(_) | RobotError::Join(_) => REACTOR_ROBOT_CORE_ERROR,
     };
     (status, error.to_string())
 }

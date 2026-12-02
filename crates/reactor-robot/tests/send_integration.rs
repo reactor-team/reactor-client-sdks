@@ -6,6 +6,8 @@
 //! logs each frame the camera encoders take, with its capture time and its
 //! metadata, and each message on the data channel, as the runtime decodes it.
 
+mod support;
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -174,6 +176,9 @@ impl PeerTransport for LoggingTransport {
 
     fn send_data(&self, payload: &[u8], binary: bool) -> Result<(), CoreError> {
         assert!(binary, "data-channel messages are protobuf");
+        if support::answer_join(&self.events, payload) {
+            return Ok(());
+        }
         let message = DataClientMessage::decode(payload).expect("a data message");
         if let Some(data_client_message::Payload::Command(command)) = message.payload {
             self.commands.lock().unwrap().push(ReceivedCommand {

@@ -22,12 +22,18 @@
 //! [`Operator::on_actions`] as [`JoinedActions`]: each joined to the frames of
 //! the capture its step observed, and naming the cameras whose frame is
 //! missing.
+//!
+//! Each client takes its role in the session as it connects: a robot joins
+//! as `robot`, an operator as `operator`. The model answers with the commands
+//! that role may send, and the client sends no other
+//! ([`join_role`](crate::join_role)).
 
 pub mod actions;
 pub mod capture;
 pub mod clock;
 pub mod config;
 pub mod join;
+pub mod join_role;
 pub mod operator;
 pub mod robot;
 pub mod send;
@@ -38,6 +44,7 @@ pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
 pub use config::{Mode, RobotConfig};
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
+pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
 pub use operator::{
     view_of, FrameCallback, JoinedActionsCallback, Operator, OperatorConfig, OperatorError,
     ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,

@@ -197,7 +197,7 @@ fn operator_failure(error: OperatorError) -> Failure {
     let status = match error {
         OperatorError::NotConnected => REACTOR_ROBOT_NOT_CONNECTED,
         OperatorError::UnknownTrack { .. } => REACTOR_ROBOT_UNKNOWN_TRACK,
-        OperatorError::Core(_) => REACTOR_ROBOT_CORE_ERROR,
+        OperatorError::Core(_) | OperatorError::Join(_) => REACTOR_ROBOT_CORE_ERROR,
     };
     (status, error.to_string())
 }

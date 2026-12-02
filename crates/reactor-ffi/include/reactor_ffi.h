@@ -1295,7 +1295,9 @@ typedef struct ReactorCapture ReactorCapture;
 #define REACTOR_ROBOT_NOT_CONNECTED    2
 /* A camera the model does not declare, or the robot did not publish. */
 #define REACTOR_ROBOT_UNKNOWN_CAMERA   3
-/* The session, the transport, a publish or the data channel failed. */
+/* The session, the transport, a publish or the data channel failed, or the
+ * model refused the client's role or answered its join with something the
+ * SDK cannot read. */
 #define REACTOR_ROBOT_CORE_ERROR       4
 
 /* RGB, three bytes per pixel, rows top to bottom, no padding. */
