@@ -539,6 +539,29 @@ async for a in op.actions():
     print(a.step, a.chunk[0], a.missing)
 ```
 
+An operator also follows the session's episodes, and may start one and end the
+one running, saying how it turned out. The robot sees that end as any other:
+its `run_episode` returns with the operator's outcome, and it plays no chunk of
+the episode after it.
+
+```python
+op.start_episode(task="pick the cube")            # an Episode, once announced
+async for ep in op.episodes():                     # each episode as it starts
+    async for a in ep:                              # its actions, until it ends
+        if done(a):
+            await asyncio.to_thread(op.end_episode, "success", reason="in the bin")
+    print(ep.episode.id, ep.ended.outcome, ep.ended.steps)
+```
+
+- `end_episode(outcome, reason)` ends whichever episode runs, with `success`,
+  `failure` or `aborted` (the model's default when none is given), and returns
+  the `EpisodeEnded` the model announced, or None when none ran.
+- `on_episode(cb)` gets an `Episode` at each start and an `EpisodeEnded` at each
+  end, on the thread or loop of the actions callback and in order with it: an
+  episode's start before its first actions, its end after its last. An operator
+  that joins while an episode runs hears its end, not its start; `episodes()`
+  leaves such an episode out.
+
 ## Samples
 
 Seven minimal examples in [`examples/`](https://github.com/reactor-team/reactor-client-sdks/tree/main/sdks/python/examples),

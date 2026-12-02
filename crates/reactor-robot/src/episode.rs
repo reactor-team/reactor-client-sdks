@@ -11,8 +11,9 @@
 //! {"type": "start_episode",   "data": {"task": "pick the cube", "seed": 7}}
 //! {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
 //!                                      "seed": 7, "metadata": {}}}
-//! {"type": "end_episode",     "data": {"aborted": true}}
-//! {"type": "episode_ended",   "data": {"episode_id": 2, "outcome": "aborted",
+//! {"type": "end_episode",     "data": {"outcome": "success", "reason": "in the bin"}}
+//! {"type": "episode_ended",   "data": {"episode_id": 2, "outcome": "success",
+//!                                      "ended_by": "end_episode", "reason": "in the bin",
 //!                                      "steps": 41, "duration_ms": 2050.4}}
 //! ```
 //!
@@ -29,6 +30,11 @@
 //! and gets back how each turned out: its outcome, its steps and its
 //! duration ([`Robot::run_episodes`], [`EpisodeResult`]).
 //!
+//! An operator follows the same boundaries ([`Operator::on_episode`]), and
+//! may start an episode and end the one running, with how it turned out
+//! ([`EpisodeEnd`]): the robot hears that end as it hears any other.
+//!
+//! [`Operator::on_episode`]: crate::Operator::on_episode
 //! [`Robot::run_episode`]: crate::Robot::run_episode
 //! [`Robot::run_episodes`]: crate::Robot::run_episodes
 
@@ -141,13 +147,94 @@ pub struct Episode {
 pub struct EpisodeEnded {
     /// The episode that ended.
     pub id: u64,
-    /// What ended it: `end_episode`, `aborted`, `reset`, `robot_left`,
-    /// `session_ended`, `max_episode_steps`, or whatever else the model says.
+    /// How it turned out: `success`, `failure` or `aborted`, as
+    /// `end_episode` declared it or the model decided, or whatever else the
+    /// model says.
     pub outcome: String,
+    /// What ended it: `end_episode`, `reset`, `robot_left`, `session_ended`,
+    /// `max_episode_steps`, or whatever else the model says; `None` from a
+    /// model that does not say.
+    pub ended_by: Option<String>,
+    /// Why, as `end_episode` gave it; `None` when it gave none.
+    pub reason: Option<String>,
     /// How many steps the policy ran in it.
     pub steps: u64,
     /// Milliseconds from its start to its end, on the runtime's clock.
     pub duration_ms: f64,
+}
+
+/// How an episode turned out, as `end_episode` declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeOutcome {
+    /// The attempt succeeded.
+    Success,
+    /// The attempt failed.
+    Failure,
+    /// The attempt was given up; what the model records when no outcome is
+    /// declared.
+    Aborted,
+}
+
+impl EpisodeOutcome {
+    /// The outcome as the wire names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EpisodeOutcome::Success => "success",
+            EpisodeOutcome::Failure => "failure",
+            EpisodeOutcome::Aborted => "aborted",
+        }
+    }
+
+    /// The outcome the wire names `name`, if it is one.
+    pub fn parse(name: &str) -> Option<EpisodeOutcome> {
+        match name {
+            "success" => Some(EpisodeOutcome::Success),
+            "failure" => Some(EpisodeOutcome::Failure),
+            "aborted" => Some(EpisodeOutcome::Aborted),
+            _ => None,
+        }
+    }
+}
+
+/// How an episode is ended: the fields of `end_episode`, each left out when
+/// `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeEnd {
+    /// How it turned out; the model records `aborted` when `None`.
+    pub outcome: Option<EpisodeOutcome>,
+    /// Why, for a person to read.
+    pub reason: Option<String>,
+}
+
+impl EpisodeEnd {
+    /// An end that declares nothing: the model records it as `aborted`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With `outcome`.
+    pub fn with_outcome(mut self, outcome: EpisodeOutcome) -> Self {
+        self.outcome = Some(outcome);
+        self
+    }
+
+    /// With `reason`.
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// The `data` of `end_episode`: only the fields that are set.
+    pub fn data(&self) -> Value {
+        let mut data = Map::new();
+        if let Some(outcome) = self.outcome {
+            data.insert("outcome".into(), Value::from(outcome.as_str()));
+        }
+        if let Some(reason) = &self.reason {
+            data.insert("reason".into(), Value::from(reason.clone()));
+        }
+        Value::Object(data)
+    }
 }
 
 /// A boundary of an episode, as the model announces it.
@@ -337,6 +424,12 @@ fn parse_ended(data: &Value) -> Result<EpisodeEnded, EpisodeError> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         )?,
+        ended_by: optional(message, data, "ended_by", "a string", |v| {
+            v.as_str().map(str::to_owned)
+        })?,
+        reason: optional(message, data, "reason", "a string", |v| {
+            v.as_str().map(str::to_owned)
+        })?,
         steps: required(
             message,
             "steps",
@@ -547,12 +640,25 @@ pub(crate) async fn end(
     if !matches!(tracker.state(), EpisodeState::Running(running) if running == id) {
         return Ok(None);
     }
-    let mut events = reactor.subscribe();
     let data = if aborted {
         serde_json::json!({ "aborted": true })
     } else {
         serde_json::json!({})
     };
+    end_running(reactor, joined, tracker, data).await
+}
+
+/// Sends `end_episode` with `data`, which ends whichever episode runs, and
+/// returns how the model announced its end, telling `tracker`.
+///
+/// `Ok(None)` when the model refused it because no episode runs.
+pub(crate) async fn end_running(
+    reactor: &Reactor,
+    joined: Option<Joined>,
+    tracker: &EpisodeTracker,
+    data: Value,
+) -> Result<Option<EpisodeEnded>, EpisodeError> {
+    let mut events = reactor.subscribe();
     match send_allowed(reactor, joined, END_EPISODE, data).await {
         Ok(_) => {}
         Err(CommandError::Core(reactor_core::error::CoreError::CommandRequest {
@@ -691,7 +797,9 @@ mod tests {
     fn ended(id: u64) -> EpisodeMessage {
         EpisodeMessage::Ended(EpisodeEnded {
             id,
-            outcome: "end_episode".into(),
+            outcome: "success".into(),
+            ended_by: Some("end_episode".into()),
+            reason: None,
             steps: 3,
             duration_ms: 10.0,
         })
@@ -733,13 +841,16 @@ mod tests {
         assert_eq!((episode.task, episode.seed), (None, None));
 
         let message = json!({"type": "episode_ended", "data": {
-            "episode_id": 2, "outcome": "aborted", "steps": 41, "duration_ms": 2050.4,
+            "episode_id": 2, "outcome": "aborted", "ended_by": "reset", "reason": null,
+            "steps": 41, "duration_ms": 2050.4,
         }});
         assert_eq!(
             EpisodeMessage::parse(&message).unwrap().unwrap(),
             EpisodeMessage::Ended(EpisodeEnded {
                 id: 2,
                 outcome: "aborted".into(),
+                ended_by: Some("reset".into()),
+                reason: None,
                 steps: 41,
                 duration_ms: 2050.4,
             })
@@ -758,8 +869,10 @@ mod tests {
             json!({"type": "episode_started", "data": {"episode_id": 1, "metadata": []}}),
             json!({"type": "episode_ended", "data": {"episode_id": 1, "steps": 1,
                 "duration_ms": 1.0}}),
-            json!({"type": "episode_ended", "data": {"episode_id": 1, "outcome": "reset",
+            json!({"type": "episode_ended", "data": {"episode_id": 1, "outcome": "aborted",
                 "steps": -1, "duration_ms": 1.0}}),
+            json!({"type": "episode_ended", "data": {"episode_id": 1, "outcome": "aborted",
+                "ended_by": 3, "steps": 1, "duration_ms": 1.0}}),
         ] {
             assert!(
                 matches!(
@@ -769,6 +882,26 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn end_sends_only_the_fields_that_are_set() {
+        assert_eq!(EpisodeEnd::new().data(), json!({}));
+        assert_eq!(
+            EpisodeEnd::new()
+                .with_outcome(EpisodeOutcome::Success)
+                .with_reason("cube in the bin")
+                .data(),
+            json!({"outcome": "success", "reason": "cube in the bin"})
+        );
+        for outcome in [
+            EpisodeOutcome::Success,
+            EpisodeOutcome::Failure,
+            EpisodeOutcome::Aborted,
+        ] {
+            assert_eq!(EpisodeOutcome::parse(outcome.as_str()), Some(outcome));
+        }
+        assert_eq!(EpisodeOutcome::parse("reset"), None);
     }
 
     #[test]
