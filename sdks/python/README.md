@@ -512,6 +512,40 @@ for r in results:
   thread, or from an actions callback on an event loop, since they are what make
   the policy step. From async code, use `asyncio.to_thread`.
 
+A model that saves step results keeps what each step of an episode did:
+`ep.steps()` reads them back, and `ep.record(path)` copies them to a directory
+that `reactor-robot export` turns into a LeRobot dataset or an MCAP file:
+
+```python
+for step in ep.steps():  # an EpisodeStep per step, in order
+    print(step.number, step.capture_time_us, step.chunk, [f.name for f in step.files])
+ep.record("episodes/0001")
+```
+
+```sh
+cargo build -p reactor-ffi --release --features export
+target/release/reactor-robot export episodes/0001 --format lerobot --out dataset
+target/release/reactor-robot export episodes/0001 --format mcap --out episode.mcap
+```
+
+- The model keeps each step for 300 s from when it saved it, whether the session
+  still runs or not: read or record an episode while it runs or right after, and
+  before `close()`. `record` keeps it for good.
+- Each step has its `step.json` (the capture it observed, its episode, the chunk
+  it computed, and whether that chunk reached the clients) and `episode.json`.
+  With the model's `save_observations`, also `inputs.mp4` (each camera's frame)
+  and `state.json`. A step whose `generate()` raised keeps nothing and is left
+  out.
+- The LeRobot dataset has one row per step: the state's numbers by their path in
+  it (`observation.state`), the first row of the chunk (`action`), the capture's
+  stamp (`observation.capture_time_us`), and an H.264 video per camera, its
+  frames moved from the steps without decoding. Rows play at the median rate of
+  the captures (`--fps` sets one). Image statistics are left to LeRobot, and a
+  model whose `history` is above 1 saves windows of frames, which are refused.
+- The MCAP file has the episode on `/episode`, each `step.json` on `/step`, each
+  state on `/state`, and each camera's frames on `/camera/<camera>` as
+  `foxglove.CompressedVideo`, all logged at the capture's stamp.
+
 An `Operator` joins the session a robot started, by its id, and watches what the
 model shows. A model shows each camera it reads on an output of its own, the
 camera's view, `<camera>_view`:

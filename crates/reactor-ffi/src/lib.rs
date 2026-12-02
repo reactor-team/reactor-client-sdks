@@ -81,10 +81,11 @@ pub use self::robot::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
     reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
     reactor_robot_capture_begin, reactor_robot_clock_now_us, reactor_robot_connect,
-    reactor_robot_destroy, reactor_robot_end_episode, reactor_robot_episode_run,
-    reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_send,
-    reactor_robot_session_id, reactor_robot_start_episode, ReactorCapture, ReactorEpisodeRun,
-    ReactorRobot, ReactorRobotActions,
+    reactor_robot_destroy, reactor_robot_end_episode, reactor_robot_episode_record,
+    reactor_robot_episode_run, reactor_robot_episode_steps, reactor_robot_media_received,
+    reactor_robot_on_actions, reactor_robot_send, reactor_robot_session_id,
+    reactor_robot_start_episode, ReactorCapture, ReactorEpisodeRun, ReactorRobot,
+    ReactorRobotActions,
 };
 pub use self::step::{
     reactor_step_result_data, reactor_step_result_elapsed, reactor_step_result_error,

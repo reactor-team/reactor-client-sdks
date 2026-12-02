@@ -47,9 +47,10 @@ use reactor_ffi::{
     reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
     reactor_free_string, reactor_robot_capture_begin, reactor_robot_clock_now_us,
     reactor_robot_connect, reactor_robot_destroy, reactor_robot_end_episode,
-    reactor_robot_episode_run, reactor_robot_media_received, reactor_robot_on_actions,
-    reactor_robot_send, reactor_robot_session_id, reactor_robot_start_episode, ReactorEpisodeRun,
-    ReactorRobot, ReactorRobotActions,
+    reactor_robot_episode_record, reactor_robot_episode_run, reactor_robot_episode_steps,
+    reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_send,
+    reactor_robot_session_id, reactor_robot_start_episode, ReactorEpisodeRun, ReactorRobot,
+    ReactorRobotActions,
 };
 use reactor_robot::RobotConfig;
 use serde_json::{json, Value};
@@ -57,8 +58,16 @@ use serde_json::{json, Value};
 const API_URL: &str = "http://localhost:8080";
 
 /// A local runtime's HTTP API and signaling, serving one session of a model
-/// with one camera, `scene`.
-struct LocalRuntime;
+/// with one camera, `scene`. Like a real one, it keeps the session's step
+/// results under the `session_id` the client started it with, while
+/// transport goes through its own id, `sess_1`.
+#[derive(Default)]
+struct LocalRuntime {
+    results_id: Mutex<Option<String>>,
+}
+
+/// What the routes below call the id the robot started its session under.
+const RESULTS_ID: &str = "minted";
 
 #[reactor_core::async_trait]
 impl HttpClient for LocalRuntime {
@@ -72,7 +81,19 @@ impl HttpClient for LocalRuntime {
         };
         let path = req.url.strip_prefix(API_URL).unwrap_or(&req.url);
         let transport = "/sessions/sess_1/transport/webrtc";
-        match (req.method, path) {
+        let results_id = self.results_id.lock().unwrap().clone();
+        let path = match &results_id {
+            Some(id) => path.replace(
+                &format!("/sessions/{id}/steps"),
+                &format!("/sessions/{RESULTS_ID}/steps"),
+            ),
+            None => path.to_owned(),
+        };
+        if req.method == Method::Post && path == "/start_session" {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+            *self.results_id.lock().unwrap() = body["session_id"].as_str().map(str::to_owned);
+        }
+        match (req.method, path.as_str()) {
             (Method::Post, "/start_session") => ok(json!({
                 "session_id": "sess_1",
                 "state": "ACTIVE",
@@ -97,6 +118,24 @@ impl HttpClient for LocalRuntime {
             (Method::Post, p) if p == format!("{transport}/connections/1/ice_candidates") => {
                 ok(json!({}))
             }
+            // The step results of one step of episode 1, with its step.json
+            // and episode.json.
+            (Method::Get, "/sessions/minted/steps") => ok(json!({"steps": [1]})),
+            (Method::Get, "/sessions/minted/steps/1") => ok(json!({"step": 1, "files": [
+                {"name": "step.json", "content_type": "application/json", "size": 2},
+                {"name": "episode.json", "content_type": "application/json", "size": 2},
+            ]})),
+            (Method::Get, "/sessions/minted/steps/1/step.json") => ok(json!({
+                "step": 1, "capture_time_us": 1_000_000, "episode_id": 1, "episode_step": 1,
+                "sent": true, "chunk": [[0.5]], "dt_ms": 20.0, "names": ["j0"], "extra": {},
+                "generate_ms": 4.0, "observation_age_ms": 6.0, "capture_to_action_ms": null,
+                "task": "pick", "skew_us": {"scene": 0}, "repeated": [], "missing": [],
+            })),
+            (Method::Get, "/sessions/minted/steps/1/episode.json") => ok(json!({
+                "episode_id": 1, "task": "pick", "seed": null, "metadata": {}, "steps": 1,
+                "duration_ms": 30.0, "outcome": "success", "ended_by": "end_episode",
+                "reason": null,
+            })),
             _ => Err(CoreError::Http(format!(
                 "local runtime: no route for {:?} {}",
                 req.method, req.url
@@ -315,7 +354,7 @@ fn connect(
         episodes: Mutex::default(),
     });
     let deps = ReactorDeps {
-        http: Arc::new(LocalRuntime) as SharedHttp,
+        http: Arc::new(LocalRuntime::default()) as SharedHttp,
         auth: Arc::new(StaticAuth(None)) as SharedAuth,
         platform: Arc::new(TokioPlatform::new()) as SharedPlatform,
         peer: transport.clone() as SharedPeer,
@@ -815,6 +854,70 @@ fn a_capture_sends_its_state_under_its_stamp() {
 }
 
 #[test]
+fn an_episodes_step_results_are_read_and_recorded_through_the_c_abi() {
+    let (robot, _transport) = connected();
+    let dir = std::env::temp_dir().join(format!("reactor-ffi-record-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    unsafe {
+        let mut json: *mut c_char = ptr::null_mut();
+        let mut error: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_episode_steps(robot, 1, &mut json, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        let steps: Value = serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
+        reactor_free_string(json);
+        assert_eq!(steps.as_array().unwrap().len(), 1);
+        assert_eq!(steps[0]["chunk"], json!([[0.5]]));
+        assert_eq!(steps[0]["files"][0]["name"], "step.json");
+
+        let path = CString::new(dir.to_str().unwrap()).unwrap();
+        json = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_episode_record(robot, 1, path.as_ptr(), &mut json, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        let recording: Value =
+            serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
+        reactor_free_string(json);
+        // The id the robot minted for its local session, not the transport's.
+        let session_id = recording["session_id"].as_str().unwrap();
+        assert_ne!(session_id, "sess_1");
+        assert_eq!(session_id.len(), 36, "{session_id}");
+        assert_eq!(recording["cameras"], json!(["scene"]));
+        assert_eq!(recording["steps"], json!([1]));
+        assert_eq!(recording["episode"]["outcome"], "success");
+        assert!(dir.join("steps/00000001/step.json").is_file());
+
+        // Into a directory that holds anything, nothing is written.
+        assert_eq!(
+            reactor_robot_episode_record(robot, 1, path.as_ptr(), &mut json, &mut error),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(take_message(error).contains("not empty"));
+        // An episode with no step left.
+        error = ptr::null_mut();
+        json = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_episode_steps(robot, 2, &mut json, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(CStr::from_ptr(json).to_str().unwrap(), "[]");
+        reactor_free_string(json);
+        assert_eq!(
+            reactor_robot_episode_steps(ptr::null_mut(), 1, &mut json, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_episode_record(robot, 1, ptr::null(), &mut json, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        reactor_robot_destroy(robot);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn refused_arguments_return_a_status_and_a_message() {
     let (robot, _transport) = connected();
     unsafe {
@@ -945,7 +1048,7 @@ fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
         episodes: Mutex::default(),
     });
     let deps = ReactorDeps {
-        http: Arc::new(LocalRuntime) as SharedHttp,
+        http: Arc::new(LocalRuntime::default()) as SharedHttp,
         auth: Arc::new(StaticAuth(None)) as SharedAuth,
         platform: Arc::new(TokioPlatform::new()) as SharedPlatform,
         peer: transport.clone() as SharedPeer,

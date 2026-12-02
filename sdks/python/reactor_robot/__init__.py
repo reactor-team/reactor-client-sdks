@@ -54,6 +54,17 @@ episode with its actions::
                 await asyncio.to_thread(op.end_episode, result="success")
         print(ep.episode.id, ep.ended.result)
 
+A model that saves step results keeps what each step did for 300 s: read an
+episode's steps with ``ep.steps()``, and copy them to a directory with
+``ep.record(path)``, which ``reactor-robot export`` turns into a LeRobot
+dataset or an MCAP file::
+
+    with robot.episode(task="pick the cube") as ep:
+        ...
+    for step in ep.steps():
+        print(step.step, step.capture_time_us, step.chunk)
+    ep.record("episodes/0001")
+
 Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
 """
 
@@ -63,13 +74,16 @@ from ._robot import (
     Capture,
     Episode,
     EpisodeEnded,
+    EpisodeRecording,
+    EpisodeResult,
     EpisodeScope,
-    EpisodeSummary,
+    EpisodeStep,
     InvalidArgumentError,
     MediaReceived,
     NotConnectedError,
     Robot,
     RobotError,
+    StepFile,
     UnknownCameraError,
     UnknownTrackError,
     now_us,
@@ -87,6 +101,9 @@ __all__ = [
     "EpisodeEnded",
     "EpisodeSummary",
     "EpisodeScope",
+    "EpisodeStep",
+    "EpisodeRecording",
+    "StepFile",
     "MediaReceived",
     "now_us",
     "RobotError",

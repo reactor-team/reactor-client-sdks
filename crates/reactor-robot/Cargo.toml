@@ -6,13 +6,28 @@ edition.workspace    = true
 license.workspace    = true
 repository.workspace = true
 
+[features]
+# `reactor-robot export`: an episode's step results as a LeRobot dataset
+# (Parquet, one MP4 per camera) or an MCAP file. Off by default, so neither
+# library reaches libreactor_ffi or the wheels; the command-line tool turns it
+# on through reactor-ffi's own `export` feature.
+export = ["dep:parquet", "dep:mcap"]
+
 [dependencies]
 futures      = { workspace = true }
 log          = { workspace = true }
 reactor-core = { workspace = true }
 serde_json   = { workspace = true }
 thiserror    = { workspace = true }
+# Without arrow, and uncompressed: the column writer alone.
+parquet      = { version = "57", default-features = false, optional = true }
+# Uncompressed chunks; no zstd or lz4.
+mcap         = { version = "0.24", default-features = false, optional = true }
 
 [dev-dependencies]
 prost = { workspace = true }
 tokio = { workspace = true }
+
+[[test]]
+name              = "export"
+required-features = ["export"]

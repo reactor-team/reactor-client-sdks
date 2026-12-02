@@ -17,6 +17,7 @@ import threading
 import weakref
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from reactor_sdk import _ffi
@@ -210,6 +211,156 @@ class Episode:
         if self._robot is None:
             raise RuntimeError("run(): the episode was not started by a Robot")
         return self._robot.run_episode(self, max_steps)
+
+    def steps(self) -> list[EpisodeStep]:
+        """The steps of this episode the model still keeps, in order.
+
+        The same as ``robot.episode_steps(self)``.
+
+        Raises:
+            RuntimeError: The episode was not started by a `Robot`.
+        """
+        if self._robot is None:
+            raise RuntimeError("steps(): the episode was not started by a Robot")
+        return self._robot.episode_steps(self)
+
+    def record(self, path: str | Path) -> EpisodeRecording:
+        """Copy the files of this episode's steps into the directory `path`.
+
+        The same as ``robot.record_episode(self, path)``.
+
+        Raises:
+            RuntimeError: The episode was not started by a `Robot`.
+        """
+        if self._robot is None:
+            raise RuntimeError("record(): the episode was not started by a Robot")
+        return self._robot.record_episode(self, path)
+
+
+@dataclass(frozen=True)
+class StepFile:
+    """A file a step kept with its result.
+
+    Attributes:
+        name: The file's name: ``step.json``, ``episode.json``, and with the
+            model's ``save_observations``, ``inputs.mp4`` and ``state.json``.
+        content_type: Its media type.
+        size: Its size in bytes.
+    """
+
+    name: str
+    content_type: str
+    size: int
+
+
+@dataclass(frozen=True)
+class EpisodeStep:
+    """What one step of an episode did, as the model saved it in its
+    ``step.json``.
+
+    Attributes:
+        number: The step's folder in the session's step results, counted from
+            1: what a recording's ``steps/`` names it by.
+        step: The policy's step in the session: the ``step`` of the actions it
+            computed.
+        capture_time_us: The stamp of the capture it observed.
+        episode_id: The episode it ran in.
+        episode_step: Its number in the episode, counted from 1.
+        sent: Whether its chunk reached the clients: not when its episode had
+            ended by the time it was computed.
+        chunk: The chunk it computed, row after row; None when
+            ``generate()`` returned no actions.
+        dt_ms: Milliseconds between two consecutive rows, or None.
+        names: The name of each column, or None.
+        extra: What else the policy returned with the chunk, or None.
+        generate_ms: Milliseconds ``generate()`` took.
+        observation_age_ms: How old the observation was when ``generate()``
+            started.
+        capture_to_action_ms: From the capture to the chunk, or None when the
+            robot reported no clock offset.
+        task: The task of the observation, or None.
+        skew_us: Each camera of the observation, by how far its frame's stamp
+            was from the capture's; None when the step's input was no
+            observation.
+        repeated: The cameras whose frame was repeated from an earlier capture.
+        missing: The cameras with no frame in the observation.
+        files: The files the step kept.
+        raw: The ``step.json`` as it was read, with any field this SDK does not
+            know.
+    """
+
+    number: int
+    step: int
+    capture_time_us: int
+    episode_id: int
+    episode_step: int
+    sent: bool
+    chunk: list[list[float]] | None
+    dt_ms: float | None
+    names: list[str] | None
+    extra: dict[str, Any] | None
+    generate_ms: float
+    observation_age_ms: float
+    capture_to_action_ms: float | None
+    task: str | None
+    skew_us: dict[str, int] | None
+    repeated: list[str]
+    missing: list[str]
+    files: tuple[StepFile, ...]
+    raw: dict[str, Any] = field(repr=False)
+
+    @classmethod
+    def _from_json(cls, raw: dict[str, Any]) -> EpisodeStep:
+        files = tuple(
+            StepFile(name=str(f["name"]), content_type=str(f["content_type"]), size=int(f["size"]))
+            for f in raw.get("files") or ()
+        )
+        record = {k: v for k, v in raw.items() if k not in ("files", "number")}
+        return cls(
+            number=int(raw["number"]),
+            step=int(record["step"]),
+            capture_time_us=int(record["capture_time_us"]),
+            episode_id=int(record["episode_id"]),
+            episode_step=int(record["episode_step"]),
+            sent=bool(record.get("sent")),
+            chunk=record.get("chunk"),
+            dt_ms=record.get("dt_ms"),
+            names=record.get("names"),
+            extra=record.get("extra"),
+            generate_ms=float(record["generate_ms"]),
+            observation_age_ms=float(record["observation_age_ms"]),
+            capture_to_action_ms=record.get("capture_to_action_ms"),
+            task=record.get("task"),
+            skew_us=record.get("skew_us"),
+            repeated=list(record.get("repeated") or ()),
+            missing=list(record.get("missing") or ()),
+            files=files,
+            raw=record,
+        )
+
+
+@dataclass(frozen=True)
+class EpisodeRecording:
+    """An episode's steps, recorded to a directory by `Robot.record_episode`,
+    which ``reactor-robot export`` turns into a LeRobot dataset or an MCAP
+    file.
+
+    Attributes:
+        path: The directory.
+        session_id: The session the episode ran in.
+        episode: Its ``episode.json``: task, seed, metadata, steps,
+            duration_ms, and outcome, ended_by and reason once it ended.
+        cameras: The cameras of its observations, in the order the model
+            declares them.
+        steps: The steps recorded, by their number in the step results, which
+            names their folders.
+    """
+
+    path: Path
+    session_id: str
+    episode: dict[str, Any]
+    cameras: list[str]
+    steps: list[int]
 
 
 @dataclass(frozen=True)
@@ -900,6 +1051,88 @@ class Robot:
             steps=int(raw["steps"]),
             duration_ms=float(raw["duration_ms"]),
             reached_max_steps=bool(raw["reached_max_steps"]),
+        )
+
+    def episode_steps(self, episode: Episode | int) -> list[EpisodeStep]:
+        """The steps of `episode` the model still keeps, in order, read from
+        its step results.
+
+        The model must save step results. It keeps each step for 300 s from
+        when it was saved, so read an episode while it runs or shortly after,
+        and before `close()`; `record_episode` keeps them for longer. A step
+        whose ``generate()`` raised keeps nothing and is left out. Blocks on
+        HTTP requests, and the robot's other calls meanwhile; from async code,
+        run it with `asyncio.to_thread`.
+
+        Raises:
+            NotConnectedError: The robot never connected.
+            RobotError: The session has no step results (the model keeps
+                none, or they aged out), or a request failed.
+            RuntimeError: The robot is closed.
+        """
+        episode_id = episode.id if isinstance(episode, Episode) else int(episode)
+        lib = self._lib
+        steps = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        # Held across the call, as close() frees the handle under it.
+        with self._lock:
+            handle = self._require_handle("episode_steps()")
+            status = lib.reactor_robot_episode_steps(
+                ctypes.c_void_p(handle),
+                ctypes.c_uint64(episode_id),
+                ctypes.byref(steps),
+                ctypes.byref(error),
+            )
+        _check(lib, status, error)
+        try:
+            raw = json.loads(ctypes.string_at(steps.value).decode())
+        finally:
+            lib.reactor_free_string(steps)
+        return [EpisodeStep._from_json(step) for step in raw]
+
+    def record_episode(self, episode: Episode | int, path: str | Path) -> EpisodeRecording:
+        """Copy every file the steps of `episode` kept into the directory
+        `path`, which must not exist or be empty.
+
+        The directory holds ``recording.json``, ``episode.json`` (with how the
+        episode ended, when the robot heard it end) and one folder per step
+        under ``steps/``, and outlives the model's step results, which it
+        keeps 300 s. ``reactor-robot export`` turns it into a LeRobot dataset
+        or an MCAP file. Blocks on HTTP requests, and the robot's other calls
+        meanwhile; from async code, run it with `asyncio.to_thread`.
+
+        Raises:
+            InvalidArgumentError: `path` holds anything; nothing is written.
+            NotConnectedError: The robot never connected.
+            RobotError: The episode has no step left, a request failed, or
+                writing failed; `path` may then hold part of the recording.
+            RuntimeError: The robot is closed.
+        """
+        episode_id = episode.id if isinstance(episode, Episode) else int(episode)
+        lib = self._lib
+        recording = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        # Held across the call, as close() frees the handle under it.
+        with self._lock:
+            handle = self._require_handle("record_episode()")
+            status = lib.reactor_robot_episode_record(
+                ctypes.c_void_p(handle),
+                ctypes.c_uint64(episode_id),
+                str(path).encode(),
+                ctypes.byref(recording),
+                ctypes.byref(error),
+            )
+        _check(lib, status, error)
+        try:
+            raw = json.loads(ctypes.string_at(recording.value).decode())
+        finally:
+            lib.reactor_free_string(recording)
+        return EpisodeRecording(
+            path=Path(raw["path"]),
+            session_id=str(raw["session_id"]),
+            episode=dict(raw["episode"]),
+            cameras=[str(c) for c in raw["cameras"]],
+            steps=[int(n) for n in raw["steps"]],
         )
 
     def run_episodes(
