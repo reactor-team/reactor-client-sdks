@@ -341,6 +341,8 @@ ROBOT_FUNCTIONS = (
     "reactor_robot_send",
     "reactor_robot_on_actions",
     "reactor_robot_destroy",
+    "reactor_robot_session_id",
+    "reactor_robot_media_received",
 )
 
 #: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_ffi.h).
@@ -406,6 +408,15 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
     lib.reactor_robot_destroy.restype = ctypes.c_int
     lib.reactor_robot_destroy.argtypes = [ctypes.c_void_p]
+    # A heap string to free with reactor_free_string, or NULL.
+    lib.reactor_robot_session_id.restype = ctypes.c_void_p
+    lib.reactor_robot_session_id.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_media_received.restype = ctypes.c_int
+    lib.reactor_robot_media_received.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.POINTER(ctypes.c_uint64),  # video_frames_out
+        ctypes.POINTER(ctypes.c_uint64),  # audio_frames_out
+    ]
 
 
 #: The operator's functions, which `reactor_robot.Operator` is built on. Added
