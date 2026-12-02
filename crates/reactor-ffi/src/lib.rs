@@ -42,6 +42,7 @@
 mod audio_input;
 mod callbacks;
 mod http;
+pub mod operator;
 mod peer;
 pub mod robot;
 mod step;
@@ -70,6 +71,9 @@ use reactor_webrtc::AdmMode;
 
 use self::callbacks::{CallbackGate, HostSender, HostThread, Overflow, Quiescence};
 use self::http::ReqwestHttpClient;
+pub use self::operator::{
+    reactor_operator_connect, reactor_operator_destroy, reactor_operator_watch, ReactorOperator,
+};
 use self::peer::ReactorWebRtcPeerTransport;
 pub use self::robot::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,

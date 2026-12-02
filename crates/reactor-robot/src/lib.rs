@@ -12,11 +12,17 @@
 //! data channel, all under the capture's stamp. The model answers each step
 //! with [`Actions`] that name the stamp they came from, handed to the callback
 //! set with [`Robot::on_actions`].
+//!
+//! An [`Operator`] joins the session a robot started, by its id, and watches
+//! what the model shows with [`Operator::watch`]: a camera by its name, which
+//! resumes the camera's view, or any other output. Everything it does not
+//! watch stays paused.
 
 pub mod actions;
 pub mod capture;
 pub mod clock;
 pub mod config;
+pub mod operator;
 pub mod robot;
 pub mod send;
 
@@ -24,5 +30,6 @@ pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
 pub use config::{Mode, RobotConfig};
+pub use operator::{view_of, Operator, OperatorConfig, OperatorError, VIEW_SUFFIX};
 pub use robot::{Robot, RobotError};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};

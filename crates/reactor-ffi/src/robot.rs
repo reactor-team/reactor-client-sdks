@@ -49,6 +49,9 @@ pub const REACTOR_ROBOT_UNKNOWN_CAMERA: c_int = 3;
 /// The core client failed: the session, the transport, a publish, or the data
 /// channel refusing the state.
 pub const REACTOR_ROBOT_CORE_ERROR: c_int = 4;
+/// A name an operator asked to watch is neither a camera of the model with a
+/// view nor one of its outputs.
+pub const REACTOR_ROBOT_UNKNOWN_TRACK: c_int = 5;
 
 /// The pixel layout of a frame: three bytes per pixel, red, green, blue, rows
 /// top to bottom with no padding.
@@ -146,11 +149,11 @@ impl ConnectConfig {
 }
 
 /// A status and its message.
-type Failure = (c_int, String);
+pub(crate) type Failure = (c_int, String);
 
 /// Store `message` in `error_out` when the caller asked for it, and return
 /// `status`.
-unsafe fn fail(error_out: *mut *mut c_char, (status, message): Failure) -> c_int {
+pub(crate) unsafe fn fail(error_out: *mut *mut c_char, (status, message): Failure) -> c_int {
     if !error_out.is_null() {
         // A message with an interior NUL loses the rest rather than the whole.
         let message = message.split('\0').next().unwrap_or_default();
@@ -161,12 +164,12 @@ unsafe fn fail(error_out: *mut *mut c_char, (status, message): Failure) -> c_int
     status
 }
 
-fn invalid(message: impl Into<String>) -> Failure {
+pub(crate) fn invalid(message: impl Into<String>) -> Failure {
     (REACTOR_ROBOT_INVALID_ARGUMENT, message.into())
 }
 
 /// A required NUL-terminated string, as UTF-8.
-unsafe fn required_str<'a>(s: *const c_char, what: &str) -> Result<&'a str, Failure> {
+pub(crate) unsafe fn required_str<'a>(s: *const c_char, what: &str) -> Result<&'a str, Failure> {
     if s.is_null() {
         return Err(invalid(format!("{what} is null")));
     }
@@ -241,7 +244,7 @@ pub fn connect_with_deps(
     }
 }
 
-fn stop_tasks(tasks: &TaskSet) {
+pub(crate) fn stop_tasks(tasks: &TaskSet) {
     for task in tasks.lock().unwrap().drain(..) {
         task.abort();
     }

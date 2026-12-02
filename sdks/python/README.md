@@ -475,6 +475,23 @@ robot.close()
 - `send()` consumes the capture, whether or not it succeeds. Leaving the `with`
   block closes it to more frames; leaving it on an exception releases it unsent.
 
+An `Operator` joins the session a robot started, by its id, and watches what the
+model shows. A model shows each camera it reads on an output of its own, the
+camera's view, `<camera>_view`:
+
+```python
+from reactor_robot import Operator
+
+op = Operator.connect(session_id, token)         # every output still paused
+op.watch(["scene"])                               # resumes scene_view only
+op.close()                                        # leaves; the session goes on
+```
+
+- `watch(names)` watches exactly those names: a camera's name resumes its view,
+  any other name must be an output and resumes it. Everything else is paused,
+  including what an earlier `watch` resumed; `watch([])` pauses everything. A
+  name that is neither raises `UnknownTrackError` and changes nothing.
+
 ## Samples
 
 Seven minimal examples in [`examples/`](https://github.com/reactor-team/reactor-client-sdks/tree/main/sdks/python/examples),

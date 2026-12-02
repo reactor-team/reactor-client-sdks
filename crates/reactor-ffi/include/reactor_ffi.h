@@ -1412,6 +1412,63 @@ int reactor_robot_on_actions(ReactorRobot *robot, reactor_robot_on_actions_fn ca
  */
 int reactor_robot_destroy(ReactorRobot *robot);
 
+/* ── Operator ─────────────────────────────────────────────────────────────── */
+
+/*
+ * An operator joins the session a robot started, by its id, and watches what
+ * the model shows.  A model shows each camera it reads on an output of its
+ * own, the camera's view, named <camera>_view.  The runtime starts every
+ * output paused; an operator resumes only what it watches.
+ *
+ * Calls return the REACTOR_ROBOT_* statuses and store messages in error_out
+ * as the robot's calls do.
+ */
+
+typedef struct ReactorOperator ReactorOperator;
+
+/* A name to watch is neither a camera of the model with a view nor one of its
+ * outputs. */
+#define REACTOR_ROBOT_UNKNOWN_TRACK    5
+
+/*
+ * Join a robot's running session and wait until it is ready.  Blocks.
+ *
+ * config_json is a JSON object:
+ *   api_url     string, required
+ *   session_id  string, required: the session to join
+ *   jwt         string or null: the token that authorizes joining (null for a
+ *               local runtime)
+ *   local       bool, default false: talk to a local runtime's HTTP API
+ * An unknown key is refused.
+ *
+ * Every output stays paused until reactor_operator_watch().  On success stores
+ * the operator in *operator_out; otherwise leaves it untouched.
+ * Do not call from inside a callback of this library.
+ */
+int reactor_operator_connect(const char *config_json, ReactorOperator **operator_out, char **error_out);
+
+/*
+ * Watch exactly the tracks names_json names (a JSON array of strings) and
+ * pause every other output.  A camera's name watches its view, <camera>_view;
+ * any other name must be an output, and watches it; [] pauses everything.
+ * Blocks until every pause and resume is sent.  On success, when
+ * watched_json_out is not NULL, stores the outputs now resumed there as a JSON
+ * array in the model's order; release it with reactor_free_string().
+ * REACTOR_ROBOT_NOT_CONNECTED or REACTOR_ROBOT_UNKNOWN_TRACK: no track changed.
+ * REACTOR_ROBOT_CORE_ERROR: a pause or resume failed; those before it took
+ * effect.
+ */
+int reactor_operator_watch(
+    ReactorOperator *op,
+    const char      *names_json,
+    char           **watched_json_out,
+    char           **error_out
+);
+
+/* Leave the session and release an operator; the session goes on.  Blocks
+ * while the operator leaves.  Returns 0.  NULL returns 0. */
+int reactor_operator_destroy(ReactorOperator *op);
+
 #ifdef __cplusplus
 }
 #endif
