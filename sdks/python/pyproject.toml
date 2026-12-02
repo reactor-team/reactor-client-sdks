@@ -43,7 +43,9 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["reactor_sdk"]
+# reactor_robot is the robot SDK, built on reactor_sdk's bindings to the same
+# bundled library.
+packages = ["reactor_sdk", "reactor_robot"]
 
 # Bundles libreactor_ffi and turns the wheel into a platform wheel. See
 # hatch_build.py; without a library present it falls back to a pure wheel, so an

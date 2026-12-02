@@ -443,6 +443,38 @@ differences:
 - **`inbound`, `outbound`, `candidate_pairs` and `relay_protocol` are extra.** The
   browser's own report has most of that; its SDK does not surface it.
 
+## Robots
+
+`reactor_robot`, in the same wheel, connects a robot to a policy model: it streams
+what the robot observes and receives the actions the policy computes. Every
+observation is a capture with one stamp, read once from the robot's clock, and
+every `Actions` names the stamp of the capture it answers.
+
+```python
+from reactor_robot import Robot
+
+robot = Robot.connect("my-policy", api_key="...")
+robot.on_actions(lambda a: print(a.step, a.capture_time_us, a.chunk[0]))
+
+with robot.capture() as cap:
+    cap.frame("scene", image)          # (height, width, 3) uint8 RGB
+    cap.state({"joints": joints})      # any JSON object
+    robot.send(cap)                    # never waits on the encoder
+
+robot.dispatch(timeout=1.0)            # runs the actions callback on this thread
+robot.close()
+```
+
+- `connect()` blocks until the session is ready and the cameras are published; from
+  async code, wrap it in `asyncio.to_thread`. The robot resumes none of the model's
+  outputs, so it receives no media. Streamed mode only.
+- The actions callback never runs on the library's thread. Set from inside a
+  running event loop, it runs on that loop and may be `async def`; otherwise it
+  runs on whichever thread calls `dispatch()`. Either way: once per step, in
+  order, one at a time.
+- `send()` consumes the capture, whether or not it succeeds. Leaving the `with`
+  block closes it to more frames; leaving it on an exception releases it unsent.
+
 ## Samples
 
 Seven minimal examples in [`examples/`](https://github.com/reactor-team/reactor-client-sdks/tree/main/sdks/python/examples),
