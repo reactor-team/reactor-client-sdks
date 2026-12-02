@@ -128,6 +128,26 @@ impl PolicyTransport {
             .events
             .unbounded_send(PeerEvent::DataChannelMessage(encoded));
     }
+
+    /// Answers the `join` request `request_id` as a robot policy does.
+    fn joined(&self, request_id: &str, role: &Value) {
+        let encoded = DataServerMessage {
+            request_id: request_id.into(),
+            kind: MessageKind::Response as i32,
+            payload: Some(data_server_message::Payload::Message(ModelMessage {
+                r#type: "joined".into(),
+                data: value_to_struct(json!({
+                    "role": role,
+                    "step": true,
+                    "commands": ["join", "observe"],
+                })),
+            })),
+        }
+        .encode_to_vec();
+        let _ = self
+            .events
+            .unbounded_send(PeerEvent::DataChannelMessage(encoded));
+    }
 }
 
 #[reactor_core::async_trait]
@@ -158,6 +178,10 @@ impl PeerTransport for PolicyTransport {
         if let Ok(message) = DataClientMessage::decode(payload) {
             if let Some(data_client_message::Payload::Command(command)) = message.payload {
                 let data = command.data.map(struct_to_value).unwrap_or(Value::Null);
+                if command.r#type == "join" {
+                    self.joined(&message.request_id, &data["role"]);
+                    return Ok(());
+                }
                 self.sent
                     .lock()
                     .unwrap()

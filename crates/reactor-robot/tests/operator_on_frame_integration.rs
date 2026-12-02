@@ -10,6 +10,8 @@
 //! with its capture stamp in its frame metadata, as the runtime does, and
 //! sends its `actions`.
 
+mod support;
+
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -152,7 +154,8 @@ impl PeerTransport for Connection {
         Ok(())
     }
 
-    fn send_data(&self, _: &[u8], _: bool) -> Result<(), CoreError> {
+    fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
+        support::answer_join(&self.events, payload);
         Ok(())
     }
 

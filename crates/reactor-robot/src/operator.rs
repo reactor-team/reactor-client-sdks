@@ -18,6 +18,10 @@
 //! The model's actions reach the callback set with [`Operator::on_actions`],
 //! each joined to the frames of the capture its step observed, as
 //! [`join`](crate::join) describes.
+//!
+//! An operator joins the session as [`OPERATOR_ROLE`], and sends only the
+//! commands the model's `joined` lists for that role
+//! ([`join_role`](crate::join_role)).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex as SyncMutex};
@@ -32,9 +36,11 @@ use reactor_core::events::ReactorEvent;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps, ReactorOptions};
 use reactor_core::state::ReactorStatus;
+use serde_json::Value;
 
 use crate::actions::{as_integer, PolicyMessage};
 use crate::join::{join, FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US};
+use crate::join_role::{self, send_allowed, CommandError, JoinError, Joined, OPERATOR_ROLE};
 
 /// How many frames wait for the operator's callback. When one more arrives,
 /// the oldest waiting is dropped.
@@ -84,6 +90,9 @@ pub enum OperatorError {
         /// The model's outputs.
         outputs: Vec<String>,
     },
+    /// The operator could not join the session as [`OPERATOR_ROLE`].
+    #[error(transparent)]
+    Join(#[from] JoinError),
 }
 
 /// A frame of an output the operator watches, as [`Operator::on_frame`]
@@ -183,6 +192,8 @@ pub struct Operator {
     watched: Mutex<Vec<String>>,
     /// The frames of the watched outputs, on their way to the callback.
     frames: Arc<Frames>,
+    /// The model's answer to the operator's `join`, while connected.
+    joined: SyncMutex<Option<Joined>>,
 }
 
 impl Operator {
@@ -200,6 +211,7 @@ impl Operator {
             config,
             watched: Mutex::new(Vec::new()),
             frames,
+            joined: SyncMutex::new(None),
         }
     }
 
@@ -219,7 +231,8 @@ impl Operator {
         self.reactor.session_id()
     }
 
-    /// Joins [`OperatorConfig::session_id`] and waits until it is ready.
+    /// Joins [`OperatorConfig::session_id`], waits until it is ready, and
+    /// takes the role [`OPERATOR_ROLE`] in it.
     ///
     /// Nothing is watched yet: every output stays paused, so no media reaches
     /// the operator until [`Operator::watch`].
@@ -227,10 +240,14 @@ impl Operator {
     /// # Errors
     ///
     /// [`OperatorError::Core`] when the session is not found or not running,
-    /// or the transport fails. The operator is then disconnected again.
+    /// or the transport fails. [`OperatorError::Join`] when the model refused
+    /// the operator's role or answered it with something this SDK cannot
+    /// read, as a model that is no robot policy does. Either way the operator
+    /// is disconnected again.
     pub async fn connect(&self) -> Result<(), OperatorError> {
         self.watched.lock().await.clear();
         self.frames.watch(&[], &[]);
+        self.joined.lock().unwrap().take();
         self.reactor
             .connect(ConnectOptions {
                 session_id: Some(self.config.session_id.clone()),
@@ -238,7 +255,50 @@ impl Operator {
                 ..Default::default()
             })
             .await?;
-        Ok(())
+        match join_role::join(&self.reactor, OPERATOR_ROLE).await {
+            Ok(joined) => {
+                *self.joined.lock().unwrap() = Some(joined);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.reactor.disconnect(false).await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// The model's answer to this operator's `join`: its role, and the
+    /// commands it may send. `None` until [`Operator::connect`] succeeds, and
+    /// after [`Operator::disconnect`].
+    pub fn joined(&self) -> Option<Joined> {
+        self.joined.lock().unwrap().clone()
+    }
+
+    /// The commands this operator may send with [`Operator::send_command`],
+    /// as the model's `joined` lists them. Empty while disconnected.
+    pub fn commands(&self) -> Vec<String> {
+        self.joined().map(|j| j.commands).unwrap_or_default()
+    }
+
+    /// Sends the command `command` with `data` to the model, and returns its
+    /// reply, if it sent one.
+    ///
+    /// Only the commands [`Operator::commands`] lists are sent, and never
+    /// `join` again: the operator keeps its role for the whole connection.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::NotConnected`] before [`Operator::connect`] succeeds or
+    /// after [`Operator::disconnect`]; [`CommandError::NotAllowed`] for a
+    /// command the operator's role may not send, and nothing was sent;
+    /// [`CommandError::Core`] when the request failed or the model refused
+    /// the command.
+    pub async fn send_command(
+        &self,
+        command: &str,
+        data: Value,
+    ) -> Result<Option<Value>, CommandError> {
+        send_allowed(&self.reactor, self.joined(), command, data).await
     }
 
     /// Watches exactly the tracks `names`, and returns the outputs that are
@@ -397,6 +457,7 @@ impl Operator {
     pub async fn disconnect(&self) {
         self.watched.lock().await.clear();
         self.frames.watch(&[], &[]);
+        self.joined.lock().unwrap().take();
         let _ = self.reactor.disconnect(false).await;
     }
 }

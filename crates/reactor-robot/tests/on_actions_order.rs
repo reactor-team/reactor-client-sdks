@@ -7,6 +7,8 @@
 //! test plays the model's side of the data channel, sending `actions` and
 //! `actions_failed` as the runtime broadcasts them.
 
+mod support;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
@@ -131,7 +133,8 @@ impl PeerTransport for PolicyTransport {
         Ok(())
     }
 
-    fn send_data(&self, _: &[u8], _: bool) -> Result<(), CoreError> {
+    fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
+        support::answer_join(&self.events, payload);
         Ok(())
     }
 
