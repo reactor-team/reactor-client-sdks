@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
 import ctypes
 import json
 import logging
@@ -18,7 +19,7 @@ import weakref
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL, fetch_jwt
@@ -29,6 +30,8 @@ _log = logging.getLogger("reactor_robot")
 #: What `on_actions` accepts: a plain function, or an `async def` one when the
 #: actions are delivered on an event loop.
 ActionsCallback = Callable[["Actions"], Coroutine[Any, Any, None] | None]
+
+T = TypeVar("T")
 
 #: Actions trampolines whose robot could not be destroyed cleanly: the library
 #: may still call them, so they are kept alive for the life of the process.
@@ -107,6 +110,113 @@ def now_us() -> int:
     `Capture.frame` must be on this clock.
     """
     return int(_lib().reactor_robot_clock_now_us())
+
+
+# ---------------------------------------------------------------------------
+# Futures
+# ---------------------------------------------------------------------------
+
+
+class RobotFuture(Generic[T]):
+    """The result of a call that goes over the network, running on its own.
+
+    One rule for every such call: it returns a future that is both awaitable
+    and blocking, so no call has a ``_blocking`` or ``_async`` twin::
+
+        robot = Robot("my-policy", api_key="...").connect().result(timeout=30)
+
+        robot = await Robot("my-policy", api_key="...").connect()
+
+    `result` blocks the calling thread; awaiting never blocks the event loop.
+    `done` tells whether it finished, and `cancel` stops the work. The outcome
+    may be read any number of times.
+    """
+
+    def __init__(self) -> None:
+        self._future: concurrent.futures.Future[T] = concurrent.futures.Future()
+        self._lock = threading.Lock()
+        self._stop: Callable[[], None] | None = None
+        self._stopped = False
+
+    def result(self, timeout: float | None = None) -> T:
+        """Wait for the work to finish, for at most `timeout` seconds (None:
+        for as long as it takes), and return its value.
+
+        Raises:
+            TimeoutError: It did not finish in time
+                (`concurrent.futures.TimeoutError`); it goes on, to be waited
+                on again or cancelled.
+            concurrent.futures.CancelledError: It was cancelled.
+            Exception: The error the work failed with.
+        """
+        return self._future.result(timeout)
+
+    def done(self) -> bool:
+        """Whether the work finished: with a value, an error, or cancelled."""
+        return self._future.done()
+
+    def cancelled(self) -> bool:
+        """Whether the work was cancelled before it finished."""
+        return self._future.cancelled()
+
+    def cancel(self) -> bool:
+        """Stop the work, and return whether it was still running.
+
+        The future is cancelled at once, so `result` raises
+        `concurrent.futures.CancelledError`; the work stops in the background,
+        undoing what it started. A work that already finished keeps its
+        outcome, and False is returned.
+        """
+        with self._lock:
+            if self._future.done():
+                return False
+            self._stopped = True
+            if self._stop is not None:
+                self._stop()
+            return self._future.cancel()
+
+    def __await__(self) -> Any:
+        return self._wait().__await__()
+
+    async def _wait(self) -> T:
+        try:
+            # Shielded, so the task awaiting it being cancelled goes through
+            # `cancel`, which stops the work, rather than only marking it.
+            return await asyncio.shield(asyncio.wrap_future(self._future))
+        except asyncio.CancelledError:
+            self.cancel()
+            raise
+
+    def _on_cancel(self, stop: Callable[[], None] | None) -> None:
+        """Set what stops the work, called under the future's lock; at once
+        when it was already cancelled. None, before the work releases what
+        `stop` touches."""
+        with self._lock:
+            self._stop = stop
+            if stop is not None and self._stopped:
+                stop()
+
+    def _resolve(self, value: T) -> bool:
+        """Finish with `value`; False when it was cancelled first."""
+        with self._lock:
+            if self._future.done():
+                return False
+            self._future.set_result(value)
+            return True
+
+    def _fail(self, error: BaseException) -> None:
+        with self._lock:
+            if not self._future.done():
+                self._future.set_exception(error)
+
+    def __repr__(self) -> str:
+        if self._future.cancelled():
+            state = "cancelled"
+        elif self._future.done():
+            state = "done"
+        else:
+            state = "running"
+        return f"<RobotFuture {state}>"
 
 
 # ---------------------------------------------------------------------------
@@ -709,15 +819,62 @@ class Robot:
     `Actions` the model answers each step with. It resumes none of the model's
     outputs, so it receives no media. Streamed mode only.
 
-    Build one with `Robot.connect`; release it with `close()`.
+    Build one with the model to connect to, then connect it, as a context
+    manager or with `connect`, whose future is awaited or blocked on::
+
+        with Robot("my-policy", api_key="...") as robot:
+            ...
+
+        async with Robot("my-policy", api_key="...") as robot:
+            ...
+
+        robot = Robot("my-policy", api_key="...").connect().result(timeout=30)
+        try:
+            ...
+        finally:
+            robot.close()
     """
 
-    def __init__(self, lib: Any, handle: int) -> None:
-        """Wrap a robot `lib` connected. Use `Robot.connect`."""
-        # The library the robot came from, kept so that releasing it never
-        # depends on which library is loaded by then.
-        self._lib = lib
-        self._handle: int | None = handle
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None = None,
+        *,
+        jwt: str | None = None,
+        api_url: str = DEFAULT_API_URL,
+        local: bool = False,
+        cameras: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        """A robot for `model`, not connected yet; nothing goes over the
+        network until `connect`.
+
+        Args:
+            model: The policy model to connect to.
+            api_key: An API key to exchange for a token as the robot
+                connects; `jwt` wins if both are given. Neither is needed with
+                `local`.
+            jwt: A token to authenticate with.
+            api_url: The API's base URL. Defaults to production, or to
+                `LOCAL_API_URL` with `local`.
+            local: Talk to a local runtime's HTTP API, with no auth.
+            cameras: The camera tracks to publish; empty, the default,
+                publishes every video input of the model.
+        """
+        self._model = model
+        self._api_key = api_key
+        self._jwt = jwt
+        # The production default with `local` means a local runtime, as for
+        # `Reactor`; any other `api_url` was a real choice and is kept.
+        if local and api_url == DEFAULT_API_URL:
+            api_url = LOCAL_API_URL
+        self._api_url = api_url
+        self._local = local
+        self._cameras = list(cameras)
+        # The library the robot came from, once connected, kept so that
+        # releasing it never depends on which library is loaded by then.
+        self._lib: Any = None
+        self._handle: int | None = None
+        self._connecting: RobotFuture[Robot] | None = None
         self._lock = threading.Lock()
         self._route: tuple[ActionsCallback, asyncio.AbstractEventLoop | None] | None = None
         # Each queued action carries the generation it was queued in; close()
@@ -741,69 +898,116 @@ class Robot:
                 _log.exception("could not deliver actions")
 
         self._trampoline = _ffi.ROBOT_ON_ACTIONS_FN(deliver)
-        status = lib.reactor_robot_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
-        if status != _ffi.ROBOT_OK:
-            raise RobotError(status, "could not set the actions callback")
 
-    @classmethod
-    def connect(
-        cls,
-        model: str,
-        api_key: str | None = None,
-        *,
-        jwt: str | None = None,
-        api_url: str = DEFAULT_API_URL,
-        local: bool = False,
-        cameras: list[str] | tuple[str, ...] = (),
-    ) -> Robot:
-        """Connect to `model` and publish its cameras. Blocks until the session
-        is ready and the cameras are published; from async code, run it with
-        `asyncio.to_thread`.
+    def connect(self) -> RobotFuture[Robot]:
+        """Connect to the model and publish its cameras, on a thread of its
+        own; returns a future of this robot, to await or to block on with
+        ``result(timeout)``.
 
-        Args:
-            model: The policy model to connect to.
-            api_key: An API key to exchange for a token; `jwt` wins if both are
-                given. Neither is needed with `local`.
-            jwt: A token to authenticate with.
-            api_url: The API's base URL. Defaults to production, or to
-                `LOCAL_API_URL` with `local`.
-            local: Talk to a local runtime's HTTP API, with no auth.
-            cameras: The camera tracks to publish; empty, the default,
-                publishes every video input of the model.
+        The connect starts a session, waits until it is ready, joins it as
+        ``robot`` and publishes the cameras. An attempt that fails for a
+        reason of the moment (the network, a session not ready in time, a
+        server error) is tried again until the session is ready, so bound it
+        with the timeout of ``result`` and `cancel` it then, or let the task
+        awaiting it be cancelled. Cancelling disconnects what it started.
+        While a connect runs, calling this again returns the same future.
 
-        Raises:
+        The future fails with:
             InvalidArgumentError: The configuration was refused.
             UnknownCameraError: A camera is not a video input of the model.
-            RobotError: The session, the transport or a publish failed.
+            RobotError: The session, the transport, a publish or the join
+                failed for good.
+            Exception: Exchanging `api_key` for a token failed.
+
+        Raises:
+            RuntimeError: The robot is already connected, or the loaded
+                libreactor_ffi has no robot functions.
         """
-        # The production default with `local` means a local runtime, as for
-        # `Reactor`; any other `api_url` was a real choice and is kept.
-        if local and api_url == DEFAULT_API_URL:
-            api_url = LOCAL_API_URL
-        if jwt is None and api_key is not None and not local:
-            jwt = fetch_jwt(api_key, api_url, models=[model])
-        config = {
-            "api_url": api_url,
-            "model": model,
-            "jwt": jwt,
-            "local": local,
-            "cameras": list(cameras),
-            "mode": "streamed",
-        }
         lib = _lib()
-        handle = ctypes.c_void_p()
-        error = ctypes.c_void_p()
-        status = lib.reactor_robot_connect(
-            json.dumps(config).encode(), ctypes.byref(handle), ctypes.byref(error)
-        )
-        _check(lib, status, error)
-        if not handle.value:
-            raise RobotError(_ffi.ROBOT_CORE_ERROR, "connect returned no robot")
-        return cls(lib, handle.value)
+        with self._lock:
+            if self._handle is not None:
+                raise RuntimeError("connect(): the robot is already connected")
+            if self._connecting is not None and not self._connecting.done():
+                return self._connecting
+            future: RobotFuture[Robot] = RobotFuture()
+            self._connecting = future
+        threading.Thread(
+            target=self._run_connect, args=(lib, future), name="reactor-robot-connect", daemon=True
+        ).start()
+        return future
+
+    def _run_connect(self, lib: Any, future: RobotFuture[Robot]) -> None:
+        """The connect, on its own thread, until it ends one way or another."""
+        try:
+            jwt = self._jwt
+            if jwt is None and self._api_key is not None and not self._local:
+                jwt = fetch_jwt(self._api_key, self._api_url, models=[self._model])
+            config = {
+                "api_url": self._api_url,
+                "model": self._model,
+                "jwt": jwt,
+                "local": self._local,
+                "cameras": self._cameras,
+                "mode": "streamed",
+            }
+            pending = ctypes.c_void_p()
+            error = ctypes.c_void_p()
+            status = lib.reactor_robot_connect(
+                json.dumps(config).encode(), ctypes.byref(pending), ctypes.byref(error)
+            )
+            _check(lib, status, error)
+            connecting = ctypes.c_void_p(pending.value)
+            handle = ctypes.c_void_p()
+            try:
+                future._on_cancel(lambda: lib.reactor_robot_connect_cancel(connecting))
+                error = ctypes.c_void_p()
+                status = lib.reactor_robot_connect_wait(
+                    connecting, ctypes.c_int64(-1), ctypes.byref(handle), ctypes.byref(error)
+                )
+            finally:
+                future._on_cancel(None)
+                lib.reactor_robot_connect_free(connecting)
+            if status == _ffi.ROBOT_CANCELLED:
+                _check(lib, _ffi.ROBOT_OK, error)
+                raise concurrent.futures.CancelledError()
+            _check(lib, status, error)
+            if not handle.value:
+                raise RobotError(_ffi.ROBOT_CORE_ERROR, "connect returned no robot")
+            self._attach(lib, handle.value)
+            if not future._resolve(self):
+                # Cancelled just as it connected: nobody takes the robot.
+                self.close()
+        except Exception as error:
+            future._fail(error)
+
+    def _attach(self, lib: Any, handle: int) -> None:
+        """Take the connected robot `handle` of `lib`, and route its actions."""
+        status = lib.reactor_robot_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
+        if status != _ffi.ROBOT_OK:
+            lib.reactor_robot_destroy(ctypes.c_void_p(handle))
+            raise RobotError(status, "could not set the actions callback")
+        with self._lock:
+            self._lib = lib
+            self._handle = handle
+
+    def __enter__(self) -> Robot:
+        """Connect, blocking until the robot is connected or the connect
+        failed for good; see `connect`."""
+        return self.connect().result()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Robot:
+        """Connect without blocking the loop; see `connect`."""
+        return await self.connect()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await asyncio.to_thread(self.close)
 
     def _require_handle(self, what: str) -> int:
         if self._handle is None:
-            raise RuntimeError(f"{what}: the robot is closed")
+            raise RuntimeError(f"{what}: the robot is closed or not connected")
         return self._handle
 
     @property
@@ -1305,7 +1509,8 @@ class Robot:
                 _log.exception("error in actions callback %r", callback)
 
     def close(self) -> None:
-        """Disconnect and release the robot. Idempotent.
+        """Disconnect and release the robot, or cancel its connect. Idempotent;
+        the robot may connect again after.
 
         Blocks while an actions delivery in flight returns, then while the
         session ends. Actions queued for `dispatch()` or an event loop and not
@@ -1313,6 +1518,9 @@ class Robot:
         """
         with self._lock:
             handle, self._handle = self._handle, None
+            connecting = self._connecting
+        if connecting is not None:
+            connecting.cancel()
         if handle is None:
             return
         # Actions queued for a thread or a loop and not run yet are dropped;

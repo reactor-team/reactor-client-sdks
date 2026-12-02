@@ -8,17 +8,22 @@ stamp of the capture it answers. Example::
 
     from reactor_robot import Robot
 
-    robot = Robot.connect("my-policy", api_key="...")
-    robot.on_actions(lambda a: print(a.step, a.capture_time_us, a.chunk[0]))
-    try:
+    with Robot("my-policy", api_key="...") as robot:
+        robot.on_actions(lambda a: print(a.step, a.capture_time_us, a.chunk[0]))
         while True:
             with robot.capture() as cap:
                 cap.frame("scene", camera.read())  # (height, width, 3) uint8
                 cap.state({"joints": arm.joints()})
                 robot.send(cap)
             robot.dispatch(timeout=0.05)
-    finally:
-        robot.close()
+
+A call that goes over the network returns a `RobotFuture`, awaited from async
+code or blocked on with ``result(timeout)``, and cancelled with ``cancel()``;
+no call has a blocking and an async twin. `Robot.connect` is one, and tries
+again until the session is ready::
+
+    robot = await Robot("my-policy", api_key="...").connect()
+    robot = Robot("my-policy", api_key="...").connect().result(timeout=30)
 
 Each attempt at a task runs as an episode; leaving the block on an exception
 ends it as aborted, and no chunk of another episode reaches the callback::
@@ -83,6 +88,7 @@ from ._robot import (
     NotConnectedError,
     Robot,
     RobotError,
+    RobotFuture,
     StepFile,
     UnknownCameraError,
     UnknownTrackError,
@@ -91,6 +97,7 @@ from ._robot import (
 
 __all__ = [
     "Robot",
+    "RobotFuture",
     "Operator",
     "OperatorActions",
     "OperatorEpisode",

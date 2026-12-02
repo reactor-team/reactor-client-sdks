@@ -16,10 +16,17 @@
 //! A robot runs its attempts at a task as episodes, and never hands on a
 //! chunk computed in an episode other than the one running
 //! ([`episode`](crate::episode)).
+//!
+//! [`Robot::connect`] returns a [`RobotFuture`], to await or to block on, and
+//! tries again until the session is ready
+//! ([`future`](crate::future)).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures::future::{select, Either};
+use reactor_core::backoff::PollConfig;
 use reactor_core::error::CoreError;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps};
@@ -35,6 +42,7 @@ use crate::config::RobotConfig;
 use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
 };
+use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
@@ -60,14 +68,52 @@ pub enum RobotError {
     /// The robot could not join its session as [`ROBOT_ROLE`].
     #[error(transparent)]
     Join(#[from] JoinError),
+    /// The connect was cancelled, its outcome was already taken, or a wait
+    /// on it timed out: see [`FutureError`].
+    #[error(transparent)]
+    Future(#[from] FutureError),
 }
+
+impl RobotError {
+    /// Whether connecting again could succeed: a failure of the moment (the
+    /// network, a timeout, a server error, a transport that dropped), as
+    /// [`CoreError::recoverable`] tells, whether it came from the session or
+    /// from the robot's `join`.
+    pub fn recoverable(&self) -> bool {
+        match self {
+            RobotError::Core(error) | RobotError::Join(JoinError::Core(error)) => {
+                error.recoverable()
+            }
+            _ => false,
+        }
+    }
+
+    /// How long the server asked to wait before trying again, if it did.
+    fn retry_after(&self) -> Option<Duration> {
+        let error = match self {
+            RobotError::Core(error) | RobotError::Join(JoinError::Core(error)) => error,
+            _ => return None,
+        };
+        let ms = error.retry_after_ms()?;
+        (ms.is_finite() && ms >= 0.0).then(|| Duration::from_secs_f64(ms / 1000.0))
+    }
+}
+
+/// How [`Robot::connect`] spaces its attempts after a failure it may retry,
+/// when the server did not say how long to wait: 500 ms, doubling up to 10 s.
+pub const CONNECT_RETRY: PollConfig = PollConfig {
+    initial: Duration::from_millis(500),
+    max: Duration::from_secs(10),
+    multiplier: 2.0,
+    max_attempts: u32::MAX,
+};
 
 /// A robot connected to a policy model.
 ///
-/// Created with [`Robot::new`] on the host's transport, then connected with
-/// [`Robot::connect`]. The host feeds its transport's events to
-/// [`Robot::reactor`], as with any core client, from before `connect` until
-/// after [`Robot::disconnect`].
+/// Created with [`Robot::new`] on the host's transport, kept in an [`Arc`],
+/// then connected with [`Robot::connect`]. The host feeds its transport's
+/// events to [`Robot::reactor`], as with any core client, from before
+/// `connect` until after [`Robot::disconnect`].
 pub struct Robot {
     reactor: Arc<Reactor>,
     peer: SharedPeer,
@@ -571,7 +617,22 @@ impl Robot {
     }
 
     /// Starts a session of the model, waits until it is ready, joins it as
-    /// [`ROBOT_ROLE`], and publishes the cameras.
+    /// [`ROBOT_ROLE`], and publishes the cameras; returns a [`RobotFuture`]
+    /// to await, or to block on with [`RobotFuture::result`].
+    ///
+    /// The future holds the robot on its own, so it may move to another
+    /// thread or be spawned. Like any Rust future it does nothing until it is
+    /// driven.
+    ///
+    /// An attempt that fails for a reason of the moment
+    /// ([`RobotError::recoverable`]: the network, a session not ready in
+    /// time, a server error, a transport that dropped) is tried again, after
+    /// the wait the server asked for or else on [`CONNECT_RETRY`], until the
+    /// session is ready. So the connect only ends with a robot connected, an
+    /// error retrying would not fix, or a cancel: bound it with the timeout
+    /// of [`RobotFuture::result`], or with the caller's own, and cancel it
+    /// then. Cancelling stops the attempt where it stands and disconnects
+    /// what it started.
     ///
     /// The offer carries every input of the model `sendonly` and every output
     /// `recvonly`, and no output is resumed, so no media reaches the robot.
@@ -586,17 +647,51 @@ impl Robot {
     /// # Errors
     ///
     /// [`RobotError::Core`] when the session, the transport or a publish
-    /// fails, including when the runtime started the session in another mode
-    /// than [`RobotConfig::mode`], and when the operating system cannot start
-    /// a camera's send thread. [`RobotError::Join`] when the model refused the
-    /// robot's role, gave it without the right to step the policy, or answered
-    /// it with something this SDK cannot read, as a model that is no robot
-    /// policy does. [`RobotError::UnknownCamera`] when
-    /// a camera asked for is not a video input of the model. Either way the
-    /// robot is disconnected again. [`RobotError::Core`] too, and nothing
-    /// changes, when the robot is not disconnected: the session it holds, and
-    /// the episode running in it, stay as they were.
-    pub async fn connect(&self) -> Result<(), RobotError> {
+    /// fails for good, including when the runtime started the session in
+    /// another mode than [`RobotConfig::mode`], when the operating system
+    /// cannot start a camera's send thread, or when the robot is already
+    /// connected; then nothing changes: the session it holds, and the
+    /// episode running in it, stay as they were. [`RobotError::Join`] when the model refused the robot's
+    /// role, gave it without the right to step the policy, or answered it
+    /// with something this SDK cannot read, as a model that is no robot
+    /// policy does. [`RobotError::UnknownCamera`] when a
+    /// camera asked for is not a video input of the model.
+    /// [`RobotError::Future`] when the connect was cancelled. Except when it
+    /// was already connected, the robot is disconnected again.
+    pub fn connect(self: &Arc<Self>) -> RobotFuture<(), RobotError> {
+        let robot = Arc::clone(self);
+        RobotFuture::new(move |cancel| async move { robot.connect_until_ready(cancel).await })
+    }
+
+    /// Connects, trying again after each failure of the moment, until the
+    /// robot is connected, a failure retrying would not fix, or `cancel`.
+    async fn connect_until_ready(&self, cancel: CancelToken) -> Result<(), RobotError> {
+        let mut backoff = CONNECT_RETRY.backoff();
+        loop {
+            let attempt = Box::pin(self.connect_once());
+            let error = match select(attempt, cancel.cancelled()).await {
+                Either::Left((Ok(()), _)) => return Ok(()),
+                Either::Left((Err(error), _)) => error,
+                Either::Right(((), attempt)) => {
+                    drop(attempt);
+                    self.disconnect().await;
+                    return Err(FutureError::Cancelled.into());
+                }
+            };
+            if !error.recoverable() {
+                return Err(error);
+            }
+            let delay = error.retry_after().unwrap_or_else(|| backoff.next_delay());
+            log::warn!("could not connect the robot ({error}); trying again in {delay:?}");
+            let wait = self.platform.sleep(delay);
+            if let Either::Right(_) = select(wait, cancel.cancelled()).await {
+                return Err(FutureError::Cancelled.into());
+            }
+        }
+    }
+
+    /// One attempt at connecting; a failed one leaves the robot disconnected.
+    async fn connect_once(&self) -> Result<(), RobotError> {
         // Refused as the core refuses it, before anything of the session the
         // robot may still hold changes: its running episode above all.
         let status = self.reactor.status();

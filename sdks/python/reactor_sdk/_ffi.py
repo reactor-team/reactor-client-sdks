@@ -332,6 +332,9 @@ def _load() -> ctypes.CDLL:
 #: before using one.
 ROBOT_FUNCTIONS = (
     "reactor_robot_connect",
+    "reactor_robot_connect_wait",
+    "reactor_robot_connect_cancel",
+    "reactor_robot_connect_free",
     "reactor_robot_clock_now_us",
     "reactor_robot_capture_begin",
     "reactor_capture_time_us",
@@ -377,6 +380,8 @@ ROBOT_NOT_CONNECTED = 2
 ROBOT_UNKNOWN_CAMERA = 3
 ROBOT_CORE_ERROR = 4
 ROBOT_UNKNOWN_TRACK = 5
+ROBOT_PENDING = 6
+ROBOT_CANCELLED = 7
 
 #: A frame's pixel layout: three bytes per pixel, rows top to bottom, no padding.
 PIXEL_FORMAT_RGB8 = 0
@@ -412,9 +417,20 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     lib.reactor_robot_connect.restype = ctypes.c_int
     lib.reactor_robot_connect.argtypes = [
         ctypes.c_char_p,  # config_json
+        ctypes.POINTER(ctypes.c_void_p),  # connect_out (free with reactor_robot_connect_free)
+        error_out,
+    ]
+    lib.reactor_robot_connect_wait.restype = ctypes.c_int
+    lib.reactor_robot_connect_wait.argtypes = [
+        ctypes.c_void_p,  # connect
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
         ctypes.POINTER(ctypes.c_void_p),  # robot_out
         error_out,
     ]
+    lib.reactor_robot_connect_cancel.restype = None
+    lib.reactor_robot_connect_cancel.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_connect_free.restype = None
+    lib.reactor_robot_connect_free.argtypes = [ctypes.c_void_p]
     lib.reactor_robot_clock_now_us.restype = ctypes.c_int64
     lib.reactor_robot_clock_now_us.argtypes = []
     lib.reactor_robot_capture_begin.restype = ctypes.c_void_p
