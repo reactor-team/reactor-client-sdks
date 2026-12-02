@@ -42,6 +42,11 @@
 //! So is what [`Robot::send`] returns, [`PendingActions`]: the first actions
 //! the policy computes from that capture ([`pending`](crate::pending)).
 //!
+//! A robot that does not run its own loop has the SDK run it with
+//! [`Robot::start`] or [`Robot::run`]: a tick at a fixed rate that never
+//! drifts, one capture under one stamp per tick, and the cameras and the
+//! state read in parallel, each within half a period ([`run`](crate::run)).
+//!
 //! A robot runs its attempts at a task as episodes, started with
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
 //! chunk names the episode it was computed in, and a robot never hands on a
@@ -77,6 +82,7 @@ pub mod pending;
 pub mod replay;
 pub mod results;
 pub mod robot;
+pub mod run;
 pub mod send;
 pub mod status;
 pub mod view_stamps;
@@ -107,5 +113,6 @@ pub use results::{
     StepResults, STEP_RESULTS_RETENTION,
 };
 pub use robot::{Robot, RobotError, SendObservationError, CONNECT_RETRY};
+pub use run::{CameraFrame, ReaderId, ReaderStats, Readers, RunError, RunHandle, RunStats};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};
