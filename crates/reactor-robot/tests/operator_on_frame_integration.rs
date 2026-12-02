@@ -1,5 +1,6 @@
 //! An [`Operator`] watching a camera's view gets each frame with the stamp of
-//! the capture it shows, and nothing of what it does not watch.
+//! the capture it shows, and nothing of what it does not watch; and gets each
+//! step's actions joined to the frames of the capture the step observed.
 //!
 //! The runtime is played in-process: [`Runtime`] answers the HTTP API and the
 //! WebRTC signaling for one session, and [`Connection`] stands in for the
@@ -29,7 +30,7 @@ use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::reactor::{Reactor, ReactorDeps};
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
-use reactor_robot::{Operator, OperatorConfig};
+use reactor_robot::{JoinedActions, Operator, OperatorConfig};
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -447,6 +448,116 @@ async fn a_view_that_is_no_longer_watched_delivers_nothing_and_the_new_one_its_s
     );
     settle().await;
     assert_eq!(received.lock().unwrap().len(), 7);
+
+    operator.disconnect().await;
+}
+
+/// What the operator's actions callback received, in the order it was called.
+type Joined = Arc<Mutex<Vec<JoinedActions>>>;
+
+fn on_actions(operator: &Operator) -> Joined {
+    let joined: Joined = Arc::default();
+    let sink = joined.clone();
+    operator.on_actions(move |actions| sink.lock().unwrap().push(actions));
+    joined
+}
+
+/// Waits until the actions callback received `count` actions, or fails.
+async fn wait_for_actions(joined: &Joined, count: usize) -> Vec<JoinedActions> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = joined.lock().unwrap().clone();
+        if now.len() >= count {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "got {} of {count} actions",
+            now.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_are_joined_to_the_frames_of_their_capture_and_name_the_cameras_missing() {
+    let (operator, connection, _) = joined().await;
+    let joined = on_actions(&operator);
+    let mut model = Model::default();
+    operator.watch(["scene", "wrist"]).await.unwrap();
+
+    // One capture stamps both cameras alike. Step 4's capture has no wrist
+    // frame: it never reaches the operator.
+    let mut observed = Vec::new();
+    for step in 0..8 {
+        let first = 3 * step;
+        for n in first..first + 3 {
+            model.emit(&connection, "scene", stamp(1_000_000, n));
+            if step != 4 {
+                model.emit(&connection, "wrist", stamp(1_000_000, n));
+            }
+        }
+        let in_flight = model.in_flight.len();
+        model.arrive(&operator, in_flight);
+        observed.push(stamp(1_000_000, first + 1));
+        connection.broadcast(model.actions(step as u64, observed[step as usize]));
+        settle().await;
+    }
+
+    // Three seconds of captures later, an actions on the first capture: its
+    // frames are too old to be held any more.
+    for n in 24..24 + 90 {
+        model.emit(&connection, "scene", stamp(1_000_000, n));
+        model.emit(&connection, "wrist", stamp(1_000_000, n));
+        if n % 15 == 0 {
+            let in_flight = model.in_flight.len();
+            model.arrive(&operator, in_flight);
+            connection.broadcast(model.status());
+            settle().await;
+        }
+    }
+    let in_flight = model.in_flight.len();
+    model.arrive(&operator, in_flight);
+    connection.broadcast(model.status());
+    settle().await;
+    connection.broadcast(model.actions(8, observed[0]));
+
+    let got = wait_for_actions(&joined, 9).await;
+    // In the order the model sent them.
+    let steps: Vec<u64> = got.iter().map(|a| a.actions.step).collect();
+    assert_eq!(steps, (0..9).collect::<Vec<_>>());
+    for (step, actions) in got[..8].iter().enumerate() {
+        let cameras: Vec<&str> = actions.frames.keys().map(String::as_str).collect();
+        if step == 4 {
+            assert_eq!(cameras, ["scene"], "step {step}");
+            assert_eq!(actions.missing, ["wrist"], "step {step}");
+        } else {
+            assert_eq!(cameras, ["scene", "wrist"], "step {step}");
+            assert!(actions.missing.is_empty(), "step {step}");
+        }
+        for frame in actions.frames.values() {
+            assert_eq!(frame.capture_time_us, Some(observed[step]), "step {step}");
+            assert_eq!(frame.data, [7; 12]);
+        }
+    }
+    assert!(got[8].frames.is_empty());
+    assert_eq!(got[8].missing, ["scene", "wrist"]);
+
+    operator.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_with_nothing_watched_join_nothing_and_miss_nothing() {
+    let (operator, connection, _) = joined().await;
+    let joined = on_actions(&operator);
+    let mut model = Model::default();
+    model.emit(&connection, "scene", stamp(1_000_000, 0));
+    connection.broadcast(model.actions(0, stamp(1_000_000, 0)));
+
+    let got = wait_for_actions(&joined, 1).await;
+    assert!(got[0].frames.is_empty());
+    assert!(got[0].missing.is_empty());
+    assert_eq!(got[0].actions.capture_time_us, stamp(1_000_000, 0));
 
     operator.disconnect().await;
 }

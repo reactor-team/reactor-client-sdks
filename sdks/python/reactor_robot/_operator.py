@@ -1,5 +1,5 @@
-"""The operator: joins a robot's running session and watches what the model
-shows.
+"""The operator: joins a robot's running session, watches what the model
+shows, and receives each step's actions joined to the frames they came from.
 
 A thin layer over the operator's C ABI in libreactor_ffi, reached through the
 same ctypes bindings as `reactor_sdk`. The library is loaded on first use, not
@@ -8,16 +8,33 @@ on import.
 
 from __future__ import annotations
 
+import asyncio
+import collections
 import ctypes
+import dataclasses
 import json
+import logging
+import queue
 import threading
-from collections.abc import Iterable
+import weakref
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL
 
-from ._robot import RobotError, _check
+from ._robot import _WEDGED, Actions, RobotError, _check
+
+_log = logging.getLogger("reactor_robot")
+
+#: What `Operator.on_actions` accepts: a plain function, or an `async def` one
+#: when the actions are delivered on an event loop.
+OperatorActionsCallback = Callable[["OperatorActions"], Coroutine[Any, Any, None] | None]
+
+#: How many actions one `Operator.actions()` iterator holds by default before
+#: dropping the oldest.
+DEFAULT_ACTIONS_QUEUE = 64
 
 
 def _lib() -> Any:
@@ -30,6 +47,106 @@ def _lib() -> Any:
     return lib
 
 
+@dataclass(frozen=True)
+class ViewFrame:
+    """A frame of a watched camera's view.
+
+    Attributes:
+        width: Width in pixels.
+        height: Height in pixels.
+        data: The pixels as the transport decoded them: BGRA, four bytes per
+            pixel, rows top to bottom with no padding.
+        capture_time_us: The stamp of the capture the frame shows, on the
+            robot's clock.
+    """
+
+    width: int
+    height: int
+    data: bytes
+    capture_time_us: int
+
+
+@dataclass(frozen=True)
+class OperatorActions(Actions):
+    """A step's actions, as an operator receives them: joined to the frames of
+    the capture the step observed.
+
+    Every field of `Actions`, plus:
+
+    Attributes:
+        frames: The frame of each watched camera stamped with the
+            observation's `capture_time_us`, by camera name.
+        missing: The watched cameras with no frame of the observation, by
+            name: its frame never arrived, was lost, or was older than the
+            operator's frame window. Empty when every watched camera has its
+            frame.
+    """
+
+    frames: dict[str, ViewFrame]
+    missing: tuple[str, ...]
+
+    @classmethod
+    def _from_joined(cls, raw: _ffi.ReactorOperatorActions) -> OperatorActions:
+        """Copy the borrowed native joined actions into Python values."""
+        base = Actions._from_native(raw.actions)
+        frames: dict[str, ViewFrame] = {}
+        for i in range(int(raw.frame_count) if raw.frames else 0):
+            f = raw.frames[i]
+            size = int(f.len)
+            frames[f.track.decode("utf-8", "replace")] = ViewFrame(
+                width=int(f.width),
+                height=int(f.height),
+                data=ctypes.string_at(f.data, size) if size else b"",
+                capture_time_us=int(f.capture_time_us),
+            )
+        missing = tuple(
+            raw.missing[i].decode("utf-8", "replace")
+            for i in range(int(raw.missing_count) if raw.missing else 0)
+        )
+        fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(Actions)}
+        return cls(**fields, frames=frames, missing=missing)
+
+
+class _ActionsStream:
+    """The async iterator `Operator.actions()` returns.
+
+    Fed on its event loop, in the order the actions arrived; holds up to
+    `maxsize` of them and drops the oldest when one more arrives.
+    """
+
+    def __init__(self, maxsize: int, detach: Callable[[_ActionsStream], None]) -> None:
+        self._items: collections.deque[OperatorActions] = collections.deque(maxlen=maxsize)
+        self._ready = asyncio.Event()
+        self._closed = False
+        self._detach = detach
+
+    def _put(self, actions: OperatorActions) -> None:
+        if not self._closed:
+            self._items.append(actions)
+            self._ready.set()
+
+    def _close(self) -> None:
+        self._closed = True
+        self._ready.set()
+
+    def __aiter__(self) -> _ActionsStream:
+        return self
+
+    async def __anext__(self) -> OperatorActions:
+        while not self._items:
+            if self._closed:
+                raise StopAsyncIteration
+            self._ready.clear()
+            await self._ready.wait()
+        return self._items.popleft()
+
+    async def aclose(self) -> None:
+        """Stop receiving actions; those held are dropped."""
+        self._detach(self)
+        self._items.clear()
+        self._close()
+
+
 class Operator:
     """An operator joined to the session a robot started.
 
@@ -39,8 +156,16 @@ class Operator:
 
         op = Operator.connect(robot_session_id, token)
         op.watch(["scene"])  # resumes scene_view, nothing else
+        async for a in op.actions():
+            frame = a.frames.get("scene")  # the frame the step observed
         ...
         op.close()
+
+    Each step's actions arrive as `OperatorActions`, joined to the frames of
+    the capture the step observed: for each watched camera, the frame stamped
+    with the actions' `capture_time_us`, if it is among that view's recent
+    frames (`frame_window_ms`), is in `frames`; otherwise the camera is in
+    `missing`.
 
     Build one with `Operator.connect`; release it with `close()`, which leaves
     the session without ending it.
@@ -54,6 +179,33 @@ class Operator:
         self._handle: int | None = handle
         self._lock = threading.Lock()
         self._watched: tuple[str, ...] = ()
+        self._route: tuple[OperatorActionsCallback, asyncio.AbstractEventLoop | None] | None = None
+        self._pending: queue.SimpleQueue[tuple[OperatorActionsCallback, OperatorActions]] = (
+            queue.SimpleQueue()
+        )
+        # Touched only on the loop the callback was set with.
+        self._on_loop: collections.deque[tuple[OperatorActionsCallback, OperatorActions]] = (
+            collections.deque()
+        )
+        self._drain: asyncio.Task[None] | None = None
+        self._streams: weakref.WeakKeyDictionary[_ActionsStream, asyncio.AbstractEventLoop] = (
+            weakref.WeakKeyDictionary()
+        )
+        weak = weakref.ref(self)
+
+        def deliver(raw: Any, _user_data: Any) -> None:
+            # On the library's thread: never raise into it.
+            try:
+                operator = weak()
+                if operator is not None:
+                    operator._deliver(OperatorActions._from_joined(raw.contents))
+            except Exception:
+                _log.exception("could not deliver actions")
+
+        self._trampoline = _ffi.OPERATOR_ON_ACTIONS_FN(deliver)
+        status = lib.reactor_operator_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
+        if status != _ffi.ROBOT_OK:
+            raise RobotError(status, "could not set the actions callback")
 
     @classmethod
     def connect(
@@ -63,6 +215,7 @@ class Operator:
         *,
         api_url: str = DEFAULT_API_URL,
         local: bool = False,
+        frame_window_ms: float | None = None,
     ) -> Operator:
         """Join the running session `session_id`. Blocks until the session is
         ready; from async code, run it with `asyncio.to_thread`.
@@ -75,13 +228,23 @@ class Operator:
                 `local`.
             api_url: The API's base URL. Defaults to production.
             local: Talk to a local runtime's HTTP API, with no auth.
+            frame_window_ms: How far back, in capture time, the frames of
+                each watched view are kept to join actions to. None, the
+                default, keeps two seconds.
 
         Raises:
             InvalidArgumentError: The configuration was refused.
             RobotError: The session is not found or not running, or the
                 transport failed.
         """
-        config = {"api_url": api_url, "session_id": session_id, "jwt": token, "local": local}
+        config: dict[str, Any] = {
+            "api_url": api_url,
+            "session_id": session_id,
+            "jwt": token,
+            "local": local,
+        }
+        if frame_window_ms is not None:
+            config["frame_window_ms"] = frame_window_ms
         lib = _lib()
         handle = ctypes.c_void_p()
         error = ctypes.c_void_p()
@@ -140,14 +303,154 @@ class Operator:
             self._watched = result
         return result
 
+    def on_actions(
+        self,
+        callback: OperatorActionsCallback | None,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Set the callback that receives the joined actions, replacing the one
+        before; None stops delivery. Actions arriving while none is set are
+        dropped.
+
+        The callback never runs on the library's thread. Called with an event
+        loop running, or with `loop`, it runs on that loop, and may be an
+        `async def`. Otherwise it runs on whichever thread calls `dispatch`.
+        Either way it gets the actions once each, in the order they arrived,
+        one call at a time. An exception it raises is logged.
+        """
+        if callback is None:
+            self._route = None
+            return
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+        self._route = (callback, loop)
+
+    def dispatch(self, timeout: float | None = 0.0) -> int:
+        """Run the actions callbacks waiting for a thread, on this one.
+
+        For a callback set without an event loop. Waits up to `timeout` seconds
+        (None: for ever) for the first actions, then runs every one already
+        waiting, and returns how many ran.
+        """
+        ran = 0
+        try:
+            if timeout == 0:
+                item = self._pending.get_nowait()
+            else:
+                item = self._pending.get(timeout=timeout)
+        except queue.Empty:
+            return 0
+        while True:
+            callback, actions = item
+            try:
+                result = callback(actions)
+                if asyncio.iscoroutine(result):
+                    result.close()
+                    _log.error("async actions callback %r needs an event loop", callback)
+            except Exception:
+                _log.exception("error in actions callback %r", callback)
+            ran += 1
+            try:
+                item = self._pending.get_nowait()
+            except queue.Empty:
+                return ran
+
+    def actions(self, *, maxsize: int = DEFAULT_ACTIONS_QUEUE) -> AsyncIterator[OperatorActions]:
+        """Iterate over the joined actions on the running event loop::
+
+            async for a in op.actions():
+                print(a.step, sorted(a.frames), a.missing)
+
+        Each iterator gets every actions that arrives from this call on, in
+        the order they arrived, alongside the `on_actions` callback and any
+        other iterator. It holds up to `maxsize` not yet taken and drops the
+        oldest when one more arrives. It ends once the operator is closed, and
+        `aclose()` stops it earlier.
+
+        Raises:
+            RuntimeError: No event loop is running.
+            ValueError: `maxsize` is below one.
+        """
+        if maxsize < 1:
+            raise ValueError("actions(): maxsize must be at least 1")
+        loop = asyncio.get_running_loop()
+        stream = _ActionsStream(maxsize, self._detach)
+        with self._lock:
+            if self._handle is None:
+                stream._close()
+            else:
+                self._streams[stream] = loop
+        return stream
+
+    def _detach(self, stream: _ActionsStream) -> None:
+        with self._lock:
+            self._streams.pop(stream, None)
+
+    def _deliver(self, actions: OperatorActions) -> None:
+        with self._lock:
+            streams = list(self._streams.items())
+        for stream, stream_loop in streams:
+            try:
+                stream_loop.call_soon_threadsafe(stream._put, actions)
+            except RuntimeError:
+                _log.debug("actions arrived after an iterator's event loop closed")
+        route = self._route
+        if route is None:
+            return
+        callback, loop = route
+        if loop is None:
+            self._pending.put((callback, actions))
+            return
+        try:
+            loop.call_soon_threadsafe(self._enqueue_on_loop, callback, actions)
+        except RuntimeError:
+            _log.debug("actions arrived after the event loop closed; dropping them")
+
+    def _enqueue_on_loop(self, callback: OperatorActionsCallback, actions: OperatorActions) -> None:
+        """On the loop: queue the actions for the one task that runs callbacks
+        there, so an `async def` callback finishes before the next one starts."""
+        self._on_loop.append((callback, actions))
+        if self._drain is None or self._drain.done():
+            self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
+
+    async def _drain_on_loop(self) -> None:
+        while self._on_loop:
+            callback, actions = self._on_loop.popleft()
+            try:
+                result = callback(actions)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                _log.exception("error in actions callback %r", callback)
+
     def close(self) -> None:
         """Leave the session and release the operator; the session goes on.
-        Idempotent."""
+        Idempotent.
+
+        Blocks while an actions delivery in flight returns, then while the
+        operator leaves. Every `actions()` iterator ends once it has handed
+        out what it holds.
+        """
         with self._lock:
             handle, self._handle = self._handle, None
             self._watched = ()
-        if handle is not None:
-            self._lib.reactor_operator_destroy(ctypes.c_void_p(handle))
+            streams = list(self._streams.items())
+            self._streams.clear()
+        if handle is None:
+            return
+        if self._lib.reactor_operator_destroy(ctypes.c_void_p(handle)) != 0:
+            # The library may still call it: keep it alive for good.
+            _WEDGED.append(self._trampoline)
+            _log.warning("operator closed while an actions delivery was still running")
+        for stream, loop in streams:
+            try:
+                loop.call_soon_threadsafe(stream._close)
+            except RuntimeError:
+                stream._closed = True
 
     def __del__(self) -> None:
         try:
