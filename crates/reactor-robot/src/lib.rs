@@ -50,7 +50,9 @@ pub mod view_stamps;
 
 pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
-pub use clock::Clock;
+pub use clock::{
+    Clock, DriftMonitor, DriftWarning, DEFAULT_DRIFT_SUSTAIN_US, DEFAULT_SYNC_TOLERANCE_US,
+};
 pub use clock_offset::{
     ClockOffset, ClockOffsetError, ClockOffsetEstimator, OffsetSample, OFFSET_ROUNDS, OFFSET_WINDOW,
 };
