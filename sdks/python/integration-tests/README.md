@@ -85,6 +85,12 @@ expects the model to return. `test_operator_e2e.py` adds a
 camera's view, against the same model, which must show the camera on
 `scene_view`.
 
+`test_robot_modes_e2e.py` runs one robot script twice against the same
+model, as `Robot(mode="streamed")` and as `Robot(mode="stepped")`, and checks
+the same things both times: every action answers a capture sent, with that
+capture's own state and zero skew on `scene`. The model must run stepped
+sessions as well as streamed ones.
+
 `test_robot_run_e2e.py` builds a `Robot` in one call, with a reader for `scene`
 and one for the state, and has `run()` tick against the same model until enough
 actions came back: each frame must pair with the state of its own tick.

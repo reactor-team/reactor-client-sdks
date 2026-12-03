@@ -497,6 +497,18 @@ class TestConnect:
         assert lib.connect_config is not None
         assert lib.connect_config["api_url"] == "http://localhost:9000"
 
+    def test_a_stepped_robot_asks_the_library_for_stepped_mode(self, lib: FakeRobotLib) -> None:
+        robot = Robot("robot-echo", local=True, mode="stepped")
+
+        assert robot.connect().result(5) is robot
+
+        assert lib.connect_config is not None
+        assert lib.connect_config["mode"] == "stepped"
+
+    def test_a_mode_that_is_neither_streamed_nor_stepped_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="mode must be"):
+            Robot("robot-echo", local=True, mode="batched")  # type: ignore[arg-type]
+
     def test_the_api_key_is_exchanged_on_the_connect_thread(
         self, lib: FakeRobotLib, monkeypatch: pytest.MonkeyPatch
     ) -> None:

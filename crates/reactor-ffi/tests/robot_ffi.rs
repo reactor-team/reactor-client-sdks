@@ -33,6 +33,7 @@ use reactor_core::protocol::wire::v1::data::{
     data_client_message, data_server_message, DataClientMessage, DataServerMessage,
 };
 use reactor_core::protocol::wire::v1::model::ModelMessage;
+use reactor_core::protocol::wire::v1::step::StepResult;
 use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
@@ -61,7 +62,7 @@ use reactor_ffi::{
     ReactorRobotActionRow, ReactorRobotActions, ReactorRobotConnect, ReactorRobotConnectionEvent,
     ReactorRobotFrame, ReactorRobotHold,
 };
-use reactor_robot::{ReconnectConfig, RobotConfig};
+use reactor_robot::{Mode, ReconnectConfig, RobotConfig};
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -104,15 +105,20 @@ impl HttpClient for LocalRuntime {
         if req.method == Method::Post && path == "/stop_session" {
             self.stops.fetch_add(1, Ordering::SeqCst);
         }
+        // Like a runtime with stepped generation, it starts the session in
+        // the generation asked for, and says so.
+        let mut generation = Value::Null;
         if req.method == Method::Post && path == "/start_session" {
             self.starts.fetch_add(1, Ordering::SeqCst);
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
             *self.results_id.lock().unwrap() = body["session_id"].as_str().map(str::to_owned);
+            generation = body["generation"].clone();
         }
         match (req.method, path.as_str()) {
             (Method::Post, "/start_session") => ok(json!({
                 "session_id": "sess_1",
                 "state": "ACTIVE",
+                "generation": generation,
                 "selected_transport": {"protocol": "webrtc", "version": "1.0"},
                 "capabilities": {"protocol_version": "1.0", "tracks": [
                     {"name": "scene", "kind": "video", "direction": "sendonly"},
@@ -178,6 +184,8 @@ struct PolicyTransport {
     held_set: Mutex<Option<String>>,
     /// The `join`s the robot sent, one per connection.
     joins: AtomicUsize,
+    /// The commands of each step request the robot sent, in order.
+    steps: Mutex<Vec<Vec<Value>>>,
 }
 
 impl PolicyTransport {
@@ -256,6 +264,37 @@ impl PolicyTransport {
             .unbounded_send(PeerEvent::DataChannelMessage(encoded));
     }
 
+    /// Runs the step request `request_id` as a stepped robot policy does:
+    /// its result carries, as `data`, the actions of the capture its
+    /// `observe` call names.
+    fn step(&self, request_id: &str, commands: Vec<Value>) {
+        let step = {
+            let mut steps = self.steps.lock().unwrap();
+            steps.push(commands.clone());
+            steps.len() as u64
+        };
+        let stamp = commands
+            .iter()
+            .find(|c| c["type"] == "observe")
+            .map(|c| c["data"]["capture_time_us"].clone())
+            .unwrap_or(Value::Null);
+        let mut data = actions(step - 1)["data"].clone();
+        data["capture_time_us"] = stamp;
+        let encoded = DataServerMessage {
+            request_id: request_id.into(),
+            kind: MessageKind::Response as i32,
+            payload: Some(data_server_message::Payload::StepResult(StepResult {
+                step,
+                data: Some(serde_json::to_vec(&data).unwrap()),
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        let _ = self
+            .events
+            .unbounded_send(PeerEvent::DataChannelMessage(encoded));
+    }
+
     /// Answers the `join` request `request_id` as a robot policy does.
     fn joined(&self, request_id: &str, role: &Value) {
         let encoded = DataServerMessage {
@@ -303,6 +342,18 @@ impl PeerTransport for PolicyTransport {
 
     fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
         if let Ok(message) = DataClientMessage::decode(payload) {
+            if let Some(data_client_message::Payload::RequestStep(request)) = &message.payload {
+                let commands = request
+                    .commands
+                    .iter()
+                    .map(|c| {
+                        let data = c.data.clone().map(struct_to_value).unwrap_or(Value::Null);
+                        json!({"type": c.r#type, "data": data})
+                    })
+                    .collect();
+                self.step(&message.request_id, commands);
+                return Ok(());
+            }
             if let Some(data_client_message::Payload::Command(command)) = message.payload {
                 let data = command.data.map(struct_to_value).unwrap_or(Value::Null);
                 if command.r#type == "join" {
@@ -369,6 +420,11 @@ impl PeerTransport for PolicyTransport {
             .unwrap()
             .push((track_name.to_owned(), capture_time_us));
     }
+
+    /// Messages travel whole in-process, so a stepped session may run on it.
+    fn data_channel_chunked(&self) -> bool {
+        true
+    }
 }
 
 /// Connects a robot of `config` to the in-process runtime.
@@ -387,6 +443,7 @@ fn connect(
         hold_set: AtomicBool::new(false),
         held_set: Mutex::default(),
         joins: AtomicUsize::new(0),
+        steps: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime::default()) as SharedHttp,
@@ -422,6 +479,7 @@ fn start_registered(
         hold_set: AtomicBool::new(false),
         held_set: Mutex::default(),
         joins: AtomicUsize::new(0),
+        steps: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: http.unwrap_or_else(|| Arc::new(LocalRuntime::default()) as SharedHttp),
@@ -937,6 +995,89 @@ fn a_capture_sends_its_state_under_its_stamp() {
 }
 
 #[test]
+fn a_stepped_robot_sends_each_capture_as_a_step_and_its_result_reaches_the_c_callback() {
+    let (robot, transport) = connect(
+        RobotConfig::new(API_URL, "robot-echo")
+            .with_local(true)
+            .with_mode(Mode::Stepped),
+    );
+    let robot = robot.expect("the stepped robot connects");
+    let seen = Box::new(Seen::default());
+    let user_data = &*seen as *const Seen as *mut c_void;
+    let scene = CString::new("scene").unwrap();
+    let pixels = [7u8; 4 * 2 * 3];
+    let mut stamps = Vec::new();
+    unsafe {
+        assert_eq!(
+            reactor_robot_on_actions(robot, Some(record), user_data),
+            REACTOR_ROBOT_OK
+        );
+        for joints in [0.1, 0.2] {
+            let capture = reactor_robot_capture_begin(robot);
+            assert!(!capture.is_null());
+            stamps.push(reactor_capture_time_us(capture));
+            let mut error = ptr::null_mut();
+            assert_eq!(
+                reactor_capture_frame(
+                    capture,
+                    scene.as_ptr(),
+                    REACTOR_PIXEL_FORMAT_RGB8,
+                    4,
+                    2,
+                    pixels.as_ptr(),
+                    pixels.len(),
+                    ptr::null(),
+                    &mut error,
+                ),
+                REACTOR_ROBOT_OK
+            );
+            let state = CString::new(json!({ "joints": [joints] }).to_string()).unwrap();
+            assert_eq!(
+                reactor_capture_state_json(capture, state.as_ptr(), &mut error),
+                REACTOR_ROBOT_OK
+            );
+            assert_eq!(
+                reactor_robot_send(robot, capture, &mut error),
+                REACTOR_ROBOT_OK
+            );
+            let sent = stamps.len();
+            // One step at a time: the next capture goes once this one's
+            // result came back.
+            wait_for("the step's actions", || {
+                seen.calls.load(Ordering::SeqCst) == sent
+            });
+        }
+    }
+
+    // Each capture was one step request, its state in the step's observe
+    // call under its stamp, and never an observe message of its own.
+    let steps = transport.steps.lock().unwrap().clone();
+    assert_eq!(steps.len(), 2);
+    for (commands, (stamp, joints)) in steps.iter().zip(stamps.iter().zip([0.1, 0.2])) {
+        assert_eq!(
+            commands,
+            &vec![json!({"type": "observe", "data": {
+                "capture_time_us": *stamp as f64,
+                "state": {"joints": [joints]},
+            }})]
+        );
+    }
+    assert!(!transport
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m["type"] == "observe"));
+    let got = seen.actions.lock().unwrap().clone();
+    let got_stamps: Vec<_> = got.iter().map(|a| a["capture_time_us"].clone()).collect();
+    assert_eq!(got_stamps, vec![json!(stamps[0]), json!(stamps[1])]);
+    assert_eq!(got[1]["step"], 1);
+    assert_eq!(got[1]["chunk"], json!([1.0, 0.5, 1.25, 0.75]));
+
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+}
+
+#[test]
 fn an_episodes_step_results_are_read_and_recorded_through_the_c_abi() {
     let (robot, _transport) = connected();
     let dir = std::env::temp_dir().join(format!("reactor-ffi-record-{}", std::process::id()));
@@ -1132,6 +1273,7 @@ fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
         hold_set: AtomicBool::new(false),
         held_set: Mutex::default(),
         joins: AtomicUsize::new(0),
+        steps: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime::default()) as SharedHttp,
@@ -1203,8 +1345,8 @@ fn a_config_that_does_not_parse_fails_connect_before_any_network() {
             "colour",
         ),
         (
-            r#"{"api_url": "http://localhost", "model": "m", "mode": "stepped"}"#,
-            "stepped",
+            r#"{"api_url": "http://localhost", "model": "m", "mode": "batched"}"#,
+            "batched",
         ),
         (
             r#"{"api_url": "http://localhost", "model": "m", "set": {"": 1}}"#,

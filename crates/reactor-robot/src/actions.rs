@@ -1396,6 +1396,19 @@ mod tests {
     }
 
     #[test]
+    fn a_step_results_data_keeps_every_bit_of_its_numbers() {
+        // A stepped step's data arrives as JSON text; the closest double to
+        // each number is read back, as a streamed step's double arrives as is.
+        let joint = 14.0 * 0.1;
+        assert_ne!(joint, 1.4);
+        let mut message = actions();
+        message["data"]["extra"] = json!({ "joints": [joint] });
+        let stamp = parse_actions(&message).unwrap().capture_time_us;
+        let stepped = from_step(stamp, &step_output(Some(&message["data"]), None)).unwrap();
+        assert_eq!(stepped.extra["joints"][0].as_f64(), Some(joint));
+    }
+
+    #[test]
     fn a_step_results_data_follows_the_rules_of_an_actions_message() {
         // Integers arriving as JSON numbers, as in the message.
         let mut message = with("step", json!(7.0));
