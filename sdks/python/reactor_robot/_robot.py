@@ -36,6 +36,17 @@ ActionsCallback = Callable[["Actions"], Coroutine[Any, Any, None] | None]
 #: array of shape ``(height, width, 3)`` of uint8, or None when it has none.
 CameraReader = Callable[[], Any]
 
+#: What `Robot.execute` plays each row with, when it is due.
+RowCallback = Callable[["ActionRow"], Any]
+
+#: What `Robot.on_hold` hears each hold with: a plain function, or an
+#: `async def` one when holds are delivered on an event loop.
+HoldCallback = Callable[["Hold"], Coroutine[Any, Any, None] | None]
+
+#: What `Robot.on_connection` hears each step of the connection with: a plain
+#: function, or an `async def` one when delivered on an event loop.
+ConnectionCallback = Callable[["ConnectionEvent"], Coroutine[Any, Any, None] | None]
+
 #: What `Robot.state` reads the robot's state with, at each tick of
 #: `Robot.run`: a function of no argument that returns a JSON-serializable
 #: mapping, or None when it has none.
@@ -379,6 +390,173 @@ class Actions:
             observation_age_ms=float(raw.observation_age_ms),
             episode_id=int(raw.episode_id) or None,
         )
+
+
+@dataclass(frozen=True)
+class ActionRow:
+    """One row of a chunk, handed to `Robot.execute` when it is due.
+
+    Attributes:
+        step: The step of the chunk, counted from 0 in the session.
+        index: The row's index in its chunk, from 0.
+        rows: How many rows the chunk has.
+        values: The row's values, one per column.
+        due_us: When the row is due, in microseconds on the robot's clock
+            (`now_us`): the chunk's `capture_time_us` plus ``index * dt_ms``.
+        capture_time_us: The stamp of the capture the chunk's step observed.
+        dt_ms: Milliseconds between two consecutive rows.
+        episode_id: The episode the step ran in, or None from a model that
+            runs no episodes.
+    """
+
+    step: int
+    index: int
+    rows: int
+    values: tuple[float, ...]
+    due_us: int
+    capture_time_us: int
+    dt_ms: float
+    episode_id: int | None
+
+    @property
+    def last(self) -> bool:
+        """Whether this is the chunk's last row."""
+        return self.index + 1 == self.rows
+
+    @classmethod
+    def _from_native(cls, raw: _ffi.ReactorRobotActionRow) -> ActionRow:
+        columns = int(raw.columns)
+        values = tuple(raw.values[:columns]) if raw.values else ()
+        return cls(
+            step=int(raw.step),
+            index=int(raw.index),
+            rows=int(raw.rows),
+            values=values,
+            due_us=int(raw.due_us),
+            capture_time_us=int(raw.capture_time_us),
+            dt_ms=float(raw.dt_ms),
+            episode_id=int(raw.episode_id) or None,
+        )
+
+
+def _text(raw: bytes | None) -> str | None:
+    return None if raw is None else raw.decode("utf-8", "replace")
+
+
+@dataclass(frozen=True)
+class Hold:
+    """A time the robot is left without fresh actions, as it started.
+
+    Attributes:
+        reason: Why: ``"no_actions"`` (no chunk within `action_timeout_ms`),
+            ``"actions_failed"`` (the policy failed on a step),
+            ``"disconnected"`` (the session stopped being ready),
+            ``"episode_ended"`` (the running episode ended) or
+            ``"policy_disabled"`` (an operator turned the policy off).
+        since_us: When it started, in microseconds on the robot's clock.
+        last_step: The step of the newest chunk handed on in the connection
+            before the hold, or None when none was.
+        detail: What the reason came with, for a person to read, or None.
+    """
+
+    reason: str
+    since_us: int
+    last_step: int | None
+    detail: str | None
+
+    @classmethod
+    def _from_native(cls, raw: _ffi.ReactorRobotHold) -> Hold:
+        last_step = int(raw.last_step)
+        return cls(
+            reason=_text(raw.reason) or "",
+            since_us=int(raw.since_us),
+            last_step=None if last_step < 0 else last_step,
+            detail=_text(raw.detail),
+        )
+
+
+@dataclass(frozen=True)
+class ConnectionEvent:
+    """A step of the robot's connection.
+
+    Attributes:
+        state: ``"connected"``, ``"disconnected"`` (the session stopped being
+            ready; the robot holds, and reconnects unless told not to),
+            ``"reconnecting"`` (an attempt is about to start), ``"reconnected"``
+            (joined, its fields set and its cameras published again) or
+            ``"failed"`` (the robot gave up, and is disconnected).
+        attempt: The reconnect attempt, from 1 since the connection was lost;
+            0 for ``"connected"`` and ``"disconnected"``.
+        session_id: The session the robot is connected to, or lost; None when
+            it has none.
+        detail: For a person to read: why the connection was lost, the wait
+            before the attempt, or why the robot gave up; None when nothing.
+    """
+
+    state: str
+    attempt: int
+    session_id: str | None
+    detail: str | None
+
+    @classmethod
+    def _from_native(cls, raw: _ffi.ReactorRobotConnectionEvent) -> ConnectionEvent:
+        return cls(
+            state=_text(raw.state) or "",
+            attempt=int(raw.attempt),
+            session_id=_text(raw.session_id),
+            detail=_text(raw.detail),
+        )
+
+
+def _route_to(
+    loop: asyncio.AbstractEventLoop | None, callback: Callable[[Any], Any], value: Any
+) -> None:
+    """Run `callback` with `value` on `loop`, or here, on the library's thread,
+    without one; an exception it raises is logged."""
+
+    def call() -> None:
+        try:
+            result = callback(value)
+            if asyncio.iscoroutine(result):
+                if loop is None:
+                    result.close()
+                    _log.error("async callback %r needs an event loop", callback)
+                else:
+                    loop.create_task(result)
+        except Exception:
+            _log.exception("error in callback %r", callback)
+
+    if loop is None:
+        call()
+        return
+    try:
+        loop.call_soon_threadsafe(call)
+    except RuntimeError:
+        _log.debug("a callback came after its event loop closed; dropping it")
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _check_reconnect(reconnect: Any) -> bool | dict[str, int | None]:
+    if isinstance(reconnect, bool):
+        return reconnect
+    if not isinstance(reconnect, Mapping):
+        raise TypeError(f"reconnect must be a bool or a mapping, not {reconnect!r}")
+    known = {"initial_ms", "max_ms", "max_attempts"}
+    unknown = set(reconnect) - known
+    if unknown:
+        raise ValueError(f"reconnect: unknown keys {sorted(unknown)}; known are {sorted(known)}")
+    for key, value in reconnect.items():
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise ValueError(f"reconnect: {key} must be a whole number >= 0 or None, not {value!r}")
+    return dict(reconnect)
 
 
 # ---------------------------------------------------------------------------
@@ -1099,6 +1277,8 @@ class Robot:
         hz: float | None = None,
         state: StateReader | None = None,
         on_actions: ActionsCallback | None = None,
+        action_timeout_ms: int | None = 1000,
+        reconnect: bool | Mapping[str, int | None] = True,
     ) -> None:
         """A robot for `model`, not connected yet; nothing goes over the
         network until `connect`.
@@ -1120,10 +1300,21 @@ class Robot:
                 default, is the rate the model states.
             state: The reader of the robot's state, as `state` registers it.
             on_actions: The actions callback, as `on_actions` sets it.
+            action_timeout_ms: How long the robot waits for its next chunk
+                before it holds with ``"no_actions"`` (`on_hold`); None never
+                holds for that reason. 1000 by default.
+            reconnect: Whether the robot reconnects once its session stops
+                being ready: True, the default, 250 ms after the loss, doubling
+                the wait up to 5 s, for as long as it takes; False, never; or a
+                mapping of ``initial_ms``, ``max_ms`` and ``max_attempts``
+                overriding some of that. See `on_connection`.
 
         Raises:
-            ValueError: A camera with no name.
-            TypeError: A reader or `on_actions` that is not callable.
+            ValueError: A camera with no name, a negative
+                `action_timeout_ms`, or a `reconnect` mapping with an unknown
+                key or a value that is not a whole number.
+            TypeError: A reader or `on_actions` that is not callable, or a
+                `reconnect` that is neither a bool nor a mapping.
             InvalidArgumentError: `hz` is not above zero.
         """
         self._model = model
@@ -1137,6 +1328,22 @@ class Robot:
         self._local = local
         self._cameras = list(cameras)
         self._hz = _check_hz(hz)
+        if action_timeout_ms is not None and (
+            isinstance(action_timeout_ms, bool)
+            or not isinstance(action_timeout_ms, int)
+            or action_timeout_ms < 0
+        ):
+            raise ValueError(
+                f"action_timeout_ms must be a whole number >= 0 or None, not {action_timeout_ms!r}"
+            )
+        self._action_timeout_ms = action_timeout_ms
+        self._reconnect = _check_reconnect(reconnect)
+        # The callbacks of the robot's playback, holds and connection.
+        self._execute: RowCallback | None = None
+        self._hold_route: tuple[HoldCallback, asyncio.AbstractEventLoop | None] | None = None
+        self._connection_route: (
+            tuple[ConnectionCallback, asyncio.AbstractEventLoop | None] | None
+        ) = None
         # What the robot registered: read at each tick of a run, and sent to
         # the model as it connects. Touched under `_lock`.
         self._readers: dict[str, CameraReader] = {}
@@ -1182,6 +1389,38 @@ class Robot:
                 _log.exception("could not deliver actions")
 
         self._trampoline = _ffi.ROBOT_ON_ACTIONS_FN(deliver)
+
+        def play(raw: Any, _user_data: Any) -> None:
+            # On the library's playback thread: never raise into it.
+            try:
+                robot = weak()
+                callback = None if robot is None else robot._execute
+                if callback is not None:
+                    callback(ActionRow._from_native(raw.contents))
+            except Exception:
+                _log.exception("error in the execute callback")
+
+        def hold(raw: Any, _user_data: Any) -> None:
+            try:
+                robot = weak()
+                route = None if robot is None else robot._hold_route
+                if route is not None:
+                    _route_to(route[1], route[0], Hold._from_native(raw.contents))
+            except Exception:
+                _log.exception("could not deliver a hold")
+
+        def connection(raw: Any, _user_data: Any) -> None:
+            try:
+                robot = weak()
+                route = None if robot is None else robot._connection_route
+                if route is not None:
+                    _route_to(route[1], route[0], ConnectionEvent._from_native(raw.contents))
+            except Exception:
+                _log.exception("could not deliver a connection event")
+
+        self._play_trampoline = _ffi.ROBOT_EXECUTE_FN(play)
+        self._hold_trampoline = _ffi.ROBOT_ON_HOLD_FN(hold)
+        self._connection_trampoline = _ffi.ROBOT_ON_CONNECTION_FN(connection)
         if isinstance(cameras, Mapping):
             for name, reader in cameras.items():
                 self.camera(name, reader)
@@ -1268,6 +1507,8 @@ class Robot:
                 "mode": "streamed",
                 "readers": readers,
                 "set": fields,
+                "action_timeout_ms": self._action_timeout_ms,
+                "reconnect": self._reconnect,
             }
             pending = ctypes.c_void_p()
             error = ctypes.c_void_p()
@@ -1320,14 +1561,24 @@ class Robot:
         taken in, so every `set` after it goes after them; their future comes
         back with True, None when there are none."""
         status = lib.reactor_robot_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
+        for what, set_callback, trampoline in (
+            ("hold", lib.reactor_robot_on_hold, self._hold_trampoline),
+            ("connection", lib.reactor_robot_on_connection, self._connection_trampoline),
+        ):
+            if status == _ffi.ROBOT_OK:
+                status = set_callback(ctypes.c_void_p(handle), trampoline, None)
+                if status != _ffi.ROBOT_OK:
+                    _log.error("could not set the %s callback", what)
         if status != _ffi.ROBOT_OK:
             lib.reactor_robot_destroy(ctypes.c_void_p(handle))
-            raise RobotError(status, "could not set the actions callback")
+            raise RobotError(status, "could not set the robot's callbacks")
         late: RobotFuture[None] | None = None
         with self._lock:
             current = self._connecting is future and not future.cancelled()
             if current:
                 try:
+                    if self._execute is not None:
+                        self._give_execute(lib, handle)
                     for name, reader in self._readers.items():
                         self._give_camera(lib, handle, name, reader)
                     if self._state is not None:
@@ -1357,6 +1608,12 @@ class Robot:
         self._release(self._lib, handle)
         self._end_set_worker(worker)
 
+    def _give_execute(self, lib: Any, handle: int) -> None:
+        """Have the library play the actions through `_execute`; under `_lock`."""
+        status = lib.reactor_robot_execute(ctypes.c_void_p(handle), self._play_trampoline, None)
+        if status != _ffi.ROBOT_OK:
+            raise RobotError(status, "could not set the execute callback")
+
     def _give_camera(self, lib: Any, handle: int, name: str, reader: CameraReader) -> None:
         """Hand the library the reader of camera `name`; under `_lock`."""
         trampoline = _frame_reader(name, reader)
@@ -1384,6 +1641,9 @@ class Robot:
         if lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
             # The library may still call them: keep them alive for good.
             _WEDGED.extend((self._trampoline, self._settle_trampoline))
+            _WEDGED.extend(
+                (self._play_trampoline, self._hold_trampoline, self._connection_trampoline)
+            )
             _WEDGED.extend(readers)
             _log.warning("robot closed while a callback of the library was still running")
 
@@ -1924,6 +2184,125 @@ class Robot:
             except RuntimeError:
                 loop = None
         self._route = (callback, loop)
+        return callback
+
+    def execute(self, callback: RowCallback | None = None) -> Any:
+        """Play the policy's actions with `callback`, one row at a time, each
+        when it is due on the robot's clock, replacing the callback before.
+
+        Called with the callback, it sets it and returns it, so it also works
+        as a decorator, ``@robot.execute``; called without, as
+        ``@robot.execute()``, it returns the decorator.
+
+        Row ``i`` of a chunk is due at the chunk's ``capture_time_us`` plus
+        ``i * dt_ms``. A row whose time passed before it could play is
+        skipped; a chunk of a later step replaces the rows not yet played of
+        the one before; a chunk of an older step is ignored. The callback
+        gets an `ActionRow` on a thread of the library of its own, never the
+        caller's nor the one `on_actions` uses, one row at a time, in order:
+        it should hand the row to the robot and return, as one that takes
+        longer than ``dt_ms`` makes the rows after it late. An exception it
+        raises is logged, and that row counts as not played. It plays the same
+        chunks `on_actions` gets, each before that callback.
+
+        Once every row of a chunk was reached, the robot reports to the model
+        how many played, with ``executed {step, rows}``, when its role may
+        send it, so a model that waits for the robot (``trigger =
+        "executed"``) steps again then. The rows still queued are dropped when
+        the connection is lost.
+
+        Raises:
+            TypeError: `callback` is not callable.
+            RobotError: The library refused the callback.
+        """
+        if callback is None:
+
+            def register(fn: R) -> R:
+                self.execute(fn)
+                return fn
+
+            return register
+        if not callable(callback):
+            raise TypeError(f"execute(): the callback must be callable, not {callback!r}")
+        with self._lock:
+            first = self._execute is None
+            self._execute = callback
+            if first and self._handle is not None:
+                self._give_execute(self._lib, self._handle)
+        return callback
+
+    def on_hold(
+        self,
+        callback: Any = _UNSET,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> Any:
+        """Set the callback that hears of each time the robot holds, replacing
+        the one before; None stops delivery.
+
+        A hold starts when the robot is left without fresh actions; the
+        callback gets a `Hold` with its reason, once per hold, and nothing
+        else that happens while the robot holds calls it again. The hold ends
+        at the next chunk the robot gets, and the next reason after that
+        starts a new one. It is where the robot comes to rest.
+
+        Called with the callback, it sets it and returns it, so it also works
+        as a decorator; called without, as ``@robot.on_hold(loop=loop)``, it
+        returns the decorator. Set with an event loop running, or with
+        `loop`, the callback runs on that loop and may be an `async def`;
+        otherwise it runs on a thread of the library of its own, one call at a
+        time. An exception it raises is logged.
+
+        Raises:
+            TypeError: `callback` is neither callable nor None.
+        """
+        if callback is _UNSET:
+            return lambda fn: self.on_hold(fn, loop=loop)
+        if callback is None:
+            self._hold_route = None
+            return None
+        if not callable(callback):
+            raise TypeError(f"on_hold(): the callback must be callable, not {callback!r}")
+        self._hold_route = (callback, loop if loop is not None else _running_loop())
+        return callback
+
+    def on_connection(
+        self,
+        callback: Any = _UNSET,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> Any:
+        """Set the callback that hears of each step of the robot's connection,
+        replacing the one before; None stops delivery.
+
+        A robot whose session stops being ready while it is connected holds
+        with ``"disconnected"`` (`on_hold`) and, unless built with
+        ``reconnect=False``, reconnects: it resumes the same session, or
+        starts a new one when the runtime no longer keeps it, then joins, sets
+        the fields given to `set` and publishes its cameras again. The frames
+        it had queued are dropped, so the first frame each camera sends on the
+        new connection is a keyframe of a fresh capture. A run started with
+        `run` or `start` goes on throughout. The callback gets a
+        `ConnectionEvent` for each step: ``"disconnected"``,
+        ``"reconnecting"`` before each attempt, then ``"reconnected"``, or
+        ``"failed"`` once the robot gave up, and is disconnected. The first
+        connect's ``"connected"`` is told as the robot connects, before the
+        callback reaches the library, so it may not be heard.
+
+        Called with the callback, it sets it and returns it, so it also works
+        as a decorator; it runs as `on_hold`'s does.
+
+        Raises:
+            TypeError: `callback` is neither callable nor None.
+        """
+        if callback is _UNSET:
+            return lambda fn: self.on_connection(fn, loop=loop)
+        if callback is None:
+            self._connection_route = None
+            return None
+        if not callable(callback):
+            raise TypeError(f"on_connection(): the callback must be callable, not {callback!r}")
+        self._connection_route = (callback, loop if loop is not None else _running_loop())
         return callback
 
     def camera(self, name: str, reader: CameraReader | None = None) -> Any:

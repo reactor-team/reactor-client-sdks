@@ -24,7 +24,10 @@ import pytest
 
 import reactor_robot
 from reactor_robot import (
+    ActionRow,
     Actions,
+    ConnectionEvent,
+    Hold,
     InvalidArgumentError,
     NotConnectedError,
     Robot,
@@ -63,6 +66,10 @@ class FakeRobotLib:
         self.destroyed: list[int] = []
         self.destroy_status = 0
         self.callback: Any = None
+        self.execute_callback: Any = None
+        self.execute_calls = 0
+        self.hold_callback: Any = None
+        self.connection_callback: Any = None
         self.session_id: bytes | None = b"sess_1"
         self.media = (0, 0)
         self.episode_status = _ffi.ROBOT_OK
@@ -171,6 +178,20 @@ class FakeRobotLib:
 
     def reactor_robot_on_actions(self, robot, callback, user_data) -> int:
         self.callback = callback
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_execute(self, robot, callback, user_data) -> int:
+        assert _value(robot) == 42 and callback is not None
+        self.execute_callback = callback
+        self.execute_calls += 1
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_on_hold(self, robot, callback, user_data) -> int:
+        self.hold_callback = callback
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_on_connection(self, robot, callback, user_data) -> int:
+        self.connection_callback = callback
         return _ffi.ROBOT_OK
 
     def reactor_robot_destroy(self, robot: Any) -> int:
@@ -369,6 +390,55 @@ class FakeRobotLib:
         thread.start()
         thread.join()
 
+    def _on_thread(self, run: Any) -> None:
+        thread = threading.Thread(target=run, name="fake-sdk-thread")
+        thread.start()
+        thread.join()
+
+    def play(self, step: int, index: int, values: list[float], rows: int = 2) -> None:
+        """Hand one row to the execute callback, from another thread."""
+
+        def run() -> None:
+            raw_values = (ctypes.c_double * len(values))(*values)
+            raw = _ffi.ReactorRobotActionRow(
+                step=step,
+                index=index,
+                rows=rows,
+                values=raw_values,
+                columns=len(values),
+                due_us=5_000 + index * 20_000,
+                capture_time_us=5_000,
+                dt_ms=20.0,
+                episode_id=0,
+            )
+            self.execute_callback(ctypes.pointer(raw), None)
+
+        self._on_thread(run)
+
+    def hold(self, reason: bytes, last_step: int, detail: bytes | None) -> None:
+        """Hand one hold to the hold callback, from another thread."""
+
+        def run() -> None:
+            raw = _ffi.ReactorRobotHold(
+                reason=reason, since_us=9_000, last_step=last_step, detail=detail
+            )
+            self.hold_callback(ctypes.pointer(raw), None)
+
+        self._on_thread(run)
+
+    def connection(
+        self, state: bytes, attempt: int, session_id: bytes | None, detail: bytes | None
+    ) -> None:
+        """Hand one step of the connection to its callback, from another thread."""
+
+        def run() -> None:
+            raw = _ffi.ReactorRobotConnectionEvent(
+                state=state, attempt=attempt, session_id=session_id, detail=detail
+            )
+            self.connection_callback(ctypes.pointer(raw), None)
+
+        self._on_thread(run)
+
 
 @pytest.fixture
 def lib(monkeypatch: pytest.MonkeyPatch) -> FakeRobotLib:
@@ -408,6 +478,8 @@ class TestConnect:
             "mode": "streamed",
             "readers": [],
             "set": {},
+            "action_timeout_ms": 1000,
+            "reconnect": True,
         }
         assert lib.connect_threads[-1] is not threading.current_thread()
         assert lib.freed_connects == [7]
@@ -993,6 +1065,142 @@ class TestActions:
         assert robot.dispatch() == 0
 
 
+# ── playback, holds and the connection ─────────────────────────────────────
+
+
+class TestPlaybackHoldsAndConnection:
+    def test_execute_set_before_connect_plays_each_row_on_the_library_thread(
+        self, lib: FakeRobotLib
+    ) -> None:
+        rows: list[tuple[ActionRow, str]] = []
+        robot = Robot("robot-echo", local=True)
+
+        @robot.execute
+        def play(row: ActionRow) -> None:
+            rows.append((row, threading.current_thread().name))
+
+        assert lib.execute_callback is None, "handed to the library as it connects"
+        robot.connect().result(5)
+        assert lib.execute_calls == 1
+        lib.play(3, 0, [0.5, 1.5])
+        lib.play(3, 1, [0.25, -1.0])
+
+        (first, thread), (second, _) = rows
+        assert thread == "fake-sdk-thread"
+        assert first == ActionRow(
+            step=3,
+            index=0,
+            rows=2,
+            values=(0.5, 1.5),
+            due_us=5_000,
+            capture_time_us=5_000,
+            dt_ms=20.0,
+            episode_id=None,
+        )
+        assert not first.last and second.last
+        assert second.values == (0.25, -1.0) and second.due_us == 25_000
+
+    def test_execute_set_once_connected_is_handed_on_once_and_replaced_after(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[str] = []
+        robot.execute(lambda row: seen.append("a"))
+        robot.execute(lambda row: seen.append("b"))
+        assert lib.execute_calls == 1, "the library plays through one callback"
+        lib.play(0, 0, [0.0])
+        assert seen == ["b"]
+
+    def test_execute_refuses_what_is_not_callable(self, robot: Robot) -> None:
+        with pytest.raises(TypeError, match="callable"):
+            robot.execute(3)
+
+    def test_a_raising_row_callback_is_logged(
+        self, lib: FakeRobotLib, robot: Robot, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def play(row: ActionRow) -> None:
+            raise ValueError("arm fault")
+
+        robot.execute(play)
+        lib.play(0, 0, [0.0])
+        assert "arm fault" in caplog.text
+
+    def test_holds_without_a_loop_reach_the_callback_on_the_library_thread(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        holds: list[tuple[Hold, str]] = []
+        robot.on_hold(lambda h: holds.append((h, threading.current_thread().name)))
+        lib.hold(b"disconnected", -1, None)
+        lib.hold(b"actions_failed", 4, b"step 5: boom")
+
+        assert [h for h, _ in holds] == [
+            Hold(reason="disconnected", since_us=9_000, last_step=None, detail=None),
+            Hold(reason="actions_failed", since_us=9_000, last_step=4, detail="step 5: boom"),
+        ]
+        assert {t for _, t in holds} == {"fake-sdk-thread"}
+        robot.on_hold(None)
+        lib.hold(b"no_actions", 4, None)
+        assert len(holds) == 2
+
+    async def test_connection_events_run_on_the_loop_they_were_set_with(
+        self, lib: FakeRobotLib
+    ) -> None:
+        robot = await Robot("robot-echo", local=True).connect()
+        events: list[ConnectionEvent] = []
+        threads: list[threading.Thread] = []
+        done = asyncio.Event()
+
+        @robot.on_connection
+        async def follow(event: ConnectionEvent) -> None:
+            events.append(event)
+            threads.append(threading.current_thread())
+            if event.state == "reconnected":
+                done.set()
+
+        lib.connection(b"disconnected", 0, b"sess_1", b"the session stopped being ready")
+        lib.connection(b"reconnecting", 1, b"sess_1", b"in 250 ms")
+        lib.connection(b"reconnected", 1, b"sess_1", None)
+        await asyncio.wait_for(done.wait(), 1.0)
+
+        assert [(e.state, e.attempt) for e in events] == [
+            ("disconnected", 0),
+            ("reconnecting", 1),
+            ("reconnected", 1),
+        ]
+        assert events[0] == ConnectionEvent(
+            state="disconnected",
+            attempt=0,
+            session_id="sess_1",
+            detail="the session stopped being ready",
+        )
+        assert events[2].detail is None
+        assert threads == [threading.current_thread()] * 3
+        robot.close()
+
+    def test_action_timeout_and_reconnect_reach_the_configuration(self, lib: FakeRobotLib) -> None:
+        Robot(
+            "robot-echo",
+            local=True,
+            action_timeout_ms=None,
+            reconnect={"initial_ms": 50, "max_attempts": 3},
+        ).connect().result(5)
+        assert lib.connect_config is not None
+        assert lib.connect_config["action_timeout_ms"] is None
+        assert lib.connect_config["reconnect"] == {"initial_ms": 50, "max_attempts": 3}
+
+        Robot("robot-echo", local=True, reconnect=False).connect().result(5)
+        assert lib.connect_config["reconnect"] is False
+
+    def test_a_bad_action_timeout_or_reconnect_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="action_timeout_ms"):
+            Robot("robot-echo", action_timeout_ms=-1)
+        with pytest.raises(ValueError, match="unknown keys"):
+            Robot("robot-echo", reconnect={"tries": 3})
+        with pytest.raises(ValueError, match="max_ms"):
+            Robot("robot-echo", reconnect={"max_ms": 1.5})
+        with pytest.raises(TypeError, match="reconnect"):
+            Robot("robot-echo", reconnect="yes")
+
+
 # ── episodes ───────────────────────────────────────────────────────────────
 
 
@@ -1343,6 +1551,9 @@ class TestRealLibrary:
         assert lib.reactor_robot_capture_begin(None) is None
         assert lib.reactor_capture_time_us(None) == -1
         assert lib.reactor_robot_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_execute(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_on_hold(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_on_connection(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_destroy(None) == 0
         assert lib.reactor_robot_session_id(None) is None
         video, audio = ctypes.c_uint64(), ctypes.c_uint64()

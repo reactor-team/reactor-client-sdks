@@ -64,6 +64,9 @@
 //! why with [`Robot::on_hold`], once per hold: no chunk within
 //! [`RobotConfig::action_timeout_ms`], a step the policy failed, the session
 //! lost, the episode ended, or the policy turned off ([`hold`](crate::hold)).
+//! A robot that loses its session reconnects with a backoff, joins again,
+//! sets its fields again and publishes its cameras again, and hears each step
+//! with [`Robot::on_connection`] ([`reconnect`](crate::reconnect)).
 //!
 //! A robot runs its attempts at a task as episodes, started with
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
@@ -100,6 +103,7 @@ pub mod join;
 pub mod join_role;
 pub mod operator;
 pub mod pending;
+pub mod reconnect;
 pub mod registry;
 pub mod replay;
 pub mod results;
@@ -135,6 +139,10 @@ pub use operator::{
     VIEW_SUFFIX,
 };
 pub use pending::{PendingActions, PendingError};
+pub use reconnect::{
+    ConnectionCallback, ConnectionDelivery, ConnectionEvent, ConnectionState, Link,
+    ReconnectConfig, DEFAULT_RECONNECT,
+};
 pub use registry::{CameraMismatch, Registry, SetError};
 pub use results::{
     EpisodeRecord, EpisodeRecording, EpisodeStep, ResultsError, StepFileInfo, StepRecord,

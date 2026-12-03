@@ -4,6 +4,7 @@ use reactor_core::protocol::session::GenerationMode;
 use reactor_core::reactor::ReactorOptions;
 
 use crate::hold::DEFAULT_ACTION_TIMEOUT_MS;
+use crate::reconnect::{ReconnectConfig, DEFAULT_RECONNECT};
 
 /// How the model turns the robot's observations into actions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,6 +54,10 @@ pub struct RobotConfig {
     /// after the first capture sent ([`hold`](crate::hold)). `None` never
     /// holds for that reason. [`DEFAULT_ACTION_TIMEOUT_MS`] by default.
     pub action_timeout_ms: Option<u64>,
+    /// How the robot reconnects once its session stops being ready while it
+    /// is connected ([`reconnect`](crate::reconnect)); `None` does not, and
+    /// leaves the robot disconnected. [`DEFAULT_RECONNECT`] by default.
+    pub reconnect: Option<ReconnectConfig>,
 }
 
 impl RobotConfig {
@@ -66,6 +71,7 @@ impl RobotConfig {
             local: false,
             auto_executed: true,
             action_timeout_ms: Some(DEFAULT_ACTION_TIMEOUT_MS),
+            reconnect: Some(DEFAULT_RECONNECT),
         }
     }
 
@@ -102,6 +108,13 @@ impl RobotConfig {
     /// `no_actions`, or never holds for that reason with `None`.
     pub fn with_action_timeout_ms(mut self, action_timeout_ms: Option<u64>) -> Self {
         self.action_timeout_ms = action_timeout_ms;
+        self
+    }
+
+    /// Reconnects as `reconnect` says once the session is lost, or never
+    /// with `None`.
+    pub fn with_reconnect(mut self, reconnect: Option<ReconnectConfig>) -> Self {
+        self.reconnect = reconnect;
         self
     }
 
@@ -151,6 +164,8 @@ mod tests {
                 .action_timeout_ms,
             None
         );
+        assert_eq!(config.reconnect, Some(DEFAULT_RECONNECT));
+        assert_eq!(config.clone().with_reconnect(None).reconnect, None);
         let config = config.with_cameras(["scene", "wrist"]);
         assert_eq!(config.cameras, ["scene", "wrist"]);
     }

@@ -596,6 +596,35 @@ target/release/reactor-robot export episodes/0001 --format mcap --out episode.mc
   state on `/state`, and each camera's frames on `/camera/<camera>` as
   `foxglove.CompressedVideo`, all logged at the capture's stamp.
 
+The SDK can play each chunk too, and tell the robot when to rest. `execute`
+hands each row of a chunk to your callback when it is due on the robot's clock,
+`dt_ms` apart from the capture it answers; late rows are skipped, and a newer
+chunk replaces the rows of the one before. Once a chunk's rows were reached,
+the robot reports how many played, so a model that waits for the robot steps
+again. `on_hold` hears, once per hold, why the robot has no fresh actions
+(`no_actions` within `action_timeout_ms`, `actions_failed`, `disconnected`,
+`episode_ended`, `policy_disabled`); the next chunk ends the hold.
+
+```python
+@robot.execute
+def play(row):                                    # an ActionRow, when it is due
+    arm.command(row.values)
+
+robot.on_hold(lambda hold: arm.stop())            # hold.reason, hold.detail
+robot.on_connection(lambda e: print(e.state, e.attempt))
+```
+
+A robot that loses its session reconnects on its own: it holds with
+`disconnected`, tries again 250 ms later, doubling the wait up to 5 s, resumes
+the same session (or starts a new one when the runtime no longer keeps it),
+then joins, sets the fields given to `set` and publishes its cameras again. The
+frames it had queued are dropped, so each camera starts the new connection on a
+keyframe of a fresh capture, and a run goes on throughout. `on_connection`
+follows it: `disconnected`, `reconnecting` before each attempt, then
+`reconnected`, or `failed` once it gave up and is disconnected.
+`Robot(..., reconnect=False)` turns it off, and `reconnect={"initial_ms": ...,
+"max_ms": ..., "max_attempts": ...}` tunes it.
+
 An `Operator` joins the session a robot started, by its id, and watches what the
 model shows. A model shows each camera it reads on an output of its own, the
 camera's view, `<camera>_view`:

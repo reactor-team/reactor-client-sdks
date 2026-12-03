@@ -129,6 +129,12 @@ class FakeRobotLib:
         self.actions_callback = callback
         return _ffi.ROBOT_OK
 
+    def reactor_robot_on_hold(self, robot, callback, user_data) -> int:
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_on_connection(self, robot, callback, user_data) -> int:
+        return _ffi.ROBOT_OK
+
     def reactor_robot_destroy(self, robot: Any) -> int:
         self.reactor_robot_stop(robot)
         thread = self._thread

@@ -1294,6 +1294,11 @@ void reactor_push_audio_frame(
  * reactor_robot_camera() and one for the state with reactor_robot_state(),
  * then reactor_robot_start() and reactor_robot_stop().  Readers are callbacks
  * too, kept to the same teardown rule.
+ *
+ * The SDK may also play the actions with reactor_robot_execute(), tell why the
+ * robot holds with reactor_robot_on_hold(), and follow the robot's connection,
+ * which it reconnects on its own, with reactor_robot_on_connection(); the same
+ * teardown rule again.
  */
 
 typedef struct ReactorRobot        ReactorRobot;
@@ -1408,6 +1413,14 @@ typedef int (*reactor_robot_read_state_fn)(const char **state_json_out, void *us
  *   set      object of the model's fields to set as the robot connects, each as
  *            its set_<field> command, and again at every connect; one the
  *            model refuses fails the connect with REACTOR_ROBOT_CORE_ERROR
+ *   action_timeout_ms
+ *            number, default 1000: how long the robot waits for its next
+ *            chunk before it holds with no_actions; null never holds for it
+ *   reconnect
+ *            true (default): once the session is lost, reconnect 250 ms
+ *            later, doubling the wait up to 5 s, for as long as it takes;
+ *            false: never; or an object of initial_ms, max_ms and
+ *            max_attempts overriding some of that
  * An unknown key is refused with REACTOR_ROBOT_INVALID_ARGUMENT, and nothing
  * is started.
  *
@@ -1540,6 +1553,91 @@ int reactor_robot_send_pending(ReactorRobot *robot, ReactorCapture *capture, rea
  * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
  */
 int reactor_robot_on_actions(ReactorRobot *robot, reactor_robot_on_actions_fn callback, void *user_data);
+
+/*
+ * One row of a chunk, handed over when it is due.  Borrowed for the duration
+ * of the callback: copy what you keep.
+ */
+typedef struct ReactorRobotActionRow {
+    uint64_t      step;             /* the chunk's step, from 0 in the session */
+    size_t        index;            /* the row's index in its chunk, from 0 */
+    size_t        rows;             /* rows in the chunk */
+    const double *values;           /* columns values */
+    size_t        columns;          /* at least 1 */
+    int64_t       due_us;           /* capture_time_us + index * dt_ms */
+    int64_t       capture_time_us;  /* stamp of the capture observed */
+    double        dt_ms;
+    uint64_t      episode_id;       /* 0 when the model runs no episodes */
+} ReactorRobotActionRow;
+
+typedef void (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void *user_data);
+
+/*
+ * Set the callback that plays the actions, one row at a time, each when it is
+ * due on the robot's clock (reactor_robot_clock_now_us()), replacing the one
+ * before.  A row whose time passed is skipped; a chunk of a later step
+ * replaces the rows not yet played; a chunk of an older step is ignored.  It
+ * runs on a thread of the SDK of its own, one row at a time, each chunk before
+ * the actions callback gets it: hand the row to the robot and return.  Once
+ * every row of a chunk was reached, the robot reports how many played with
+ * executed {step, rows}, when its role may send it.  The rows still queued are
+ * dropped when the connection is lost.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or callback.
+ */
+int reactor_robot_execute(ReactorRobot *robot, reactor_robot_execute_fn callback, void *user_data);
+
+/*
+ * A hold, as it started.  Borrowed for the duration of the callback: copy
+ * what you keep.
+ */
+typedef struct ReactorRobotHold {
+    const char *reason;     /* no_actions, actions_failed, disconnected,
+                               episode_ended or policy_disabled */
+    int64_t     since_us;   /* on the robot's clock */
+    int64_t     last_step;  /* newest step handed on before it; -1 if none */
+    const char *detail;     /* for a person to read, or NULL */
+} ReactorRobotHold;
+
+typedef void (*reactor_robot_on_hold_fn)(const ReactorRobotHold *hold, void *user_data);
+
+/*
+ * Set the callback that hears of each time the robot holds, replacing the one
+ * before; NULL stops delivery.  Called once per hold, with the reason it
+ * started for; the hold ends at the next chunk.  It runs on a thread of the
+ * SDK of its own, one call at a time: bring the robot to rest and return.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
+ */
+int reactor_robot_on_hold(ReactorRobot *robot, reactor_robot_on_hold_fn callback, void *user_data);
+
+/*
+ * A step of the robot's connection.  Borrowed for the duration of the
+ * callback: copy what you keep.
+ */
+typedef struct ReactorRobotConnectionEvent {
+    const char *state;       /* connected, disconnected, reconnecting,
+                                reconnected or failed */
+    uint32_t    attempt;     /* reconnect attempt, from 1 since the loss;
+                                0 for connected and disconnected */
+    const char *session_id;  /* the session connected to, or lost; or NULL */
+    const char *detail;      /* for a person to read, or NULL */
+} ReactorRobotConnectionEvent;
+
+typedef void (*reactor_robot_on_connection_fn)(const ReactorRobotConnectionEvent *event, void *user_data);
+
+/*
+ * Set the callback that hears of each step of the robot's connection,
+ * replacing the one before; NULL stops delivery.  A robot whose session stops
+ * being ready holds with disconnected and reconnects as its configuration's
+ * reconnect says: it resumes the same session, or starts a new one when the
+ * runtime no longer keeps it, then joins, sets its fields and publishes its
+ * cameras again; the frames it had queued are dropped, so each camera's first
+ * frame on the new connection is a keyframe of a fresh capture.  The callback
+ * hears disconnected, reconnecting before each attempt, then reconnected, or
+ * failed once the robot gave up and is disconnected.  It runs on a thread of
+ * the SDK of its own, one call at a time, in order.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
+ */
+int reactor_robot_on_connection(ReactorRobot *robot, reactor_robot_on_connection_fn callback, void *user_data);
 
 /*
  * Start an episode and store its id (from 1 in the session) in
