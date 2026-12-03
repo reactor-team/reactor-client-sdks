@@ -328,7 +328,10 @@ impl Robot {
     /// In [`Mode::Stepped`] the capture is one step request instead: its
     /// frames, stamped as above, and its state as the request's `observe`
     /// call. At most one step is in flight: a capture sent meanwhile waits in
-    /// a slot of one, and replaces, unsent, one already waiting there; the
+    /// a slot of one, and replaces, unsent, one already waiting there; with a
+    /// model whose history is above 1, the frames of the captures replaced
+    /// since the last request nearest the instants of its window go with the
+    /// next request, in stamp order; the
     /// steps run on [`Robot::keep_stepping`], and [`Robot::step_stats`]
     /// counts them ([`stepped`](crate::stepped)). Never waits either.
     ///
@@ -1539,6 +1542,7 @@ impl Robot {
     /// left out, and the model ends with the newest value.
     async fn join_and_publish(&self) -> Result<(Joined, Vec<String>), RobotError> {
         let joined = join(&self.reactor, ROBOT_ROLE).await?;
+        self.stepper.set_history(joined.history, joined.period_us);
         let tracks = self.reactor.tracks();
         let (checked, fields, turn) = {
             let registry = self.registry.lock().unwrap();

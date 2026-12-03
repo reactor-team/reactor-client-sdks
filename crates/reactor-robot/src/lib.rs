@@ -54,7 +54,10 @@
 //! A robot whose model steps on request, in [`Mode::Stepped`], sends each
 //! capture as one step request: its frames and its state under its stamp,
 //! with at most one step in flight and the newest capture waiting for it in
-//! a slot of one, replacing an older one there ([`stepped`](crate::stepped)).
+//! a slot of one, replacing an older one there. For a model whose
+//! observation holds a history, each request also carries the frames of the
+//! captures since the last one nearest the instants of that window, in stamp
+//! order ([`stepped`](crate::stepped)).
 //!
 //! A robot that plays the chunks as they come has the SDK play them with
 //! [`Robot::execute`]: each row handed on when it is due on the robot's
@@ -160,5 +163,5 @@ pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};
 pub use stepped::{
     deliver_step_actions, observe_command, Slotted, StepDone, StepDriver, StepSink, StepStats,
-    Stepper,
+    Stepper, MAX_EARLIER_FRAMES,
 };
