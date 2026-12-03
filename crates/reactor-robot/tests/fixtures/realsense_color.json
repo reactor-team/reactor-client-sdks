@@ -1,0 +1,121 @@
+{
+  "about": "Color frames as librealsense describes them through its C API (rs2_get_frame_*), reduced to 4x2 pixels. format is the rs2_format code (5 RGB8, 6 BGR8, 7 RGBA8, 9 Y8), domain the rs2_timestamp_domain code (0 hardware clock, 1 system time, 2 global time), timestamp_ms what rs2_get_frame_timestamp returned and arrival_system_ms the host's wall clock when the frame was dequeued. expected_rgb is the frame as RGB8, or null for a frame the source drops as damaged.",
+  "sessions": {
+    "global_time": [
+      {
+        "number": 1201,
+        "format": 5,
+        "width": 4,
+        "height": 2,
+        "stride": 12,
+        "domain": 2,
+        "timestamp_ms": 1796311800000.125,
+        "arrival_system_ms": 1796311800014.9,
+        "data": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 0, 0, 255, 255],
+        "expected_rgb": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 0, 0, 255, 255]
+      },
+      {
+        "number": 1202,
+        "format": 5,
+        "width": 4,
+        "height": 2,
+        "stride": 12,
+        "domain": 2,
+        "timestamp_ms": 1796311800033.458,
+        "arrival_system_ms": 1796311800048.3,
+        "data": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240],
+        "expected_rgb": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240]
+      },
+      {
+        "number": 1203,
+        "format": 5,
+        "width": 4,
+        "height": 2,
+        "stride": 16,
+        "domain": 2,
+        "timestamp_ms": 1796311800066.791,
+        "arrival_system_ms": 1796311800082.01,
+        "data": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 238, 238, 238, 238, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 238, 238, 238, 238],
+        "expected_rgb": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+      },
+      {
+        "number": 1204,
+        "format": 5,
+        "width": 4,
+        "height": 2,
+        "stride": 12,
+        "domain": 2,
+        "timestamp_ms": 1796311800100.124,
+        "arrival_system_ms": 1796311800115.0,
+        "data": [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9],
+        "expected_rgb": null
+      }
+    ],
+    "system_time": [
+      {
+        "number": 88,
+        "format": 5,
+        "width": 4,
+        "height": 2,
+        "stride": 12,
+        "domain": 1,
+        "timestamp_ms": 1796311900000.5,
+        "arrival_system_ms": 1796311900003.25,
+        "data": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 0, 0, 255, 255],
+        "expected_rgb": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 0, 0, 255, 255]
+      }
+    ],
+    "hardware_clock": [
+      {
+        "number": 517,
+        "format": 5,
+        "width": 4,
+        "height": 2,
+        "stride": 12,
+        "domain": 0,
+        "timestamp_ms": 7316.402,
+        "arrival_system_ms": 1796312000011.0,
+        "data": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 0, 0, 255, 255],
+        "expected_rgb": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 0, 0, 255, 255]
+      }
+    ],
+    "formats": [
+      {
+        "number": 1,
+        "format": 6,
+        "width": 4,
+        "height": 2,
+        "stride": 12,
+        "domain": 2,
+        "timestamp_ms": 1796312100000.0,
+        "arrival_system_ms": 1796312100015.0,
+        "data": [0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 128, 128, 128, 0, 255, 255, 255, 255, 0],
+        "expected_rgb": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 0, 0, 255, 255]
+      },
+      {
+        "number": 2,
+        "format": 9,
+        "width": 4,
+        "height": 2,
+        "stride": 4,
+        "domain": 2,
+        "timestamp_ms": 1796312100033.3,
+        "arrival_system_ms": 1796312100048.0,
+        "data": [16, 128, 235, 0, 50, 60, 70, 80],
+        "expected_rgb": [16, 16, 16, 128, 128, 128, 235, 235, 235, 0, 0, 0, 50, 50, 50, 60, 60, 60, 70, 70, 70, 80, 80, 80]
+      },
+      {
+        "number": 3,
+        "format": 7,
+        "width": 4,
+        "height": 2,
+        "stride": 16,
+        "domain": 2,
+        "timestamp_ms": 1796312100066.6,
+        "arrival_system_ms": 1796312100081.0,
+        "data": [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 0, 255, 0, 255, 255, 255],
+        "expected_rgb": null
+      }
+    ]
+  }
+}
