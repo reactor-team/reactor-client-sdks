@@ -49,7 +49,10 @@
 //! What it reads is registered with [`Robot::camera`] and [`Robot::state`],
 //! and the model's fields to set with [`Robot::set`]: both are checked
 //! against the model as the robot connects, and the fields sent at every
-//! connect ([`registry`](crate::registry)).
+//! connect ([`registry`](crate::registry)). A camera whose driver delivers
+//! frames on its own callback is read through a push source: the driver
+//! pushes each frame with its stamp, and each capture takes the newest, once,
+//! while it is fresh ([`sources`](crate::sources)).
 //!
 //! A robot that plays the chunks as they come has the SDK play them with
 //! [`Robot::execute`]: each row handed on when it is due on the robot's
@@ -110,6 +113,7 @@ pub mod results;
 pub mod robot;
 pub mod run;
 pub mod send;
+pub mod sources;
 pub mod status;
 pub mod view_stamps;
 

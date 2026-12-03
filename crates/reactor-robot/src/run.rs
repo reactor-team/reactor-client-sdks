@@ -11,7 +11,9 @@
 //!   [`RunStats::missed_ticks`], and the next one fires on the grid.
 //! * **One stamp per tick.** Each tick reads the robot's [`Clock`] once, as
 //!   it fires, and every frame and the state of that tick carry that stamp,
-//!   as a [`Capture`] gives them.
+//!   as a [`Capture`] gives them. A frame its reader stamped itself, as one
+//!   from a [push source](mod@crate::sources::push) is, keeps its own stamp
+//!   ([`CameraFrame::capture_time_us`]).
 //! * **Readers in parallel, within half a period.** Each camera and the state
 //!   have a reader of their own, which runs on a thread of its own, kept for
 //!   the whole run. A tick asks every reader at once and waits for them until
@@ -62,17 +64,32 @@ pub struct CameraFrame {
     pub format: PixelFormat,
     /// The pixels, `width * height * format.bytes_per_pixel()` bytes.
     pub data: Vec<u8>,
+    /// The frame's own stamp, on the robot's [`Clock`], for a frame stamped
+    /// when its driver delivered it rather than when the tick fired: the
+    /// capture adds it with [`Capture::frame_at`]. `None`, the default, gives
+    /// it the tick's stamp.
+    pub capture_time_us: Option<i64>,
 }
 
 impl CameraFrame {
-    /// An RGB8 frame: `data` holds `width * height * 3` bytes.
+    /// An RGB8 frame: `data` holds `width * height * 3` bytes. It carries the
+    /// tick's stamp.
     pub fn rgb8(width: u32, height: u32, data: Vec<u8>) -> Self {
         Self {
             width,
             height,
             format: PixelFormat::Rgb8,
             data,
+            capture_time_us: None,
         }
+    }
+
+    /// The same frame with its own stamp, `capture_time_us` on the robot's
+    /// [`Clock`], in place of the tick's. A stamp below zero makes the
+    /// capture refuse the frame, counted as an empty read.
+    pub fn at(mut self, capture_time_us: i64) -> Self {
+        self.capture_time_us = Some(capture_time_us);
+        self
     }
 
     fn image(&self) -> Image<'_> {
@@ -604,7 +621,11 @@ impl Ticker {
                 let ReaderId::Camera(camera) = id else {
                     unreachable!("only a camera reader reads frames")
                 };
-                match capture.frame(camera, frame.image()) {
+                let added = match frame.capture_time_us {
+                    Some(stamp) => capture.frame_at(camera, frame.image(), stamp),
+                    None => capture.frame(camera, frame.image()),
+                };
+                match added {
                     Ok(()) => true,
                     Err(error) => {
                         log::warn!("robot reader {id:?} read a frame the capture refused: {error}");
