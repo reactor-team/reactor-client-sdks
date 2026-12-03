@@ -1,0 +1,258 @@
+//! In stepped mode, a model whose observation holds a history builds that
+//! window from the frames each step request carries. With a history above 1,
+//! the captures replaced in the slot while a step runs keep their frames, and
+//! the next request carries, ahead of its capture's frames and in stamp order,
+//! those nearest the instants of the window since the last request.
+//!
+//! The steps go to a [`StepSink`] the test holds, as in `stepped_slot`: each
+//! step stays in flight until the test lets it end.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::channel::oneshot;
+use futures::future::BoxFuture;
+use reactor_core::error::CoreError;
+use reactor_core::step::StepOutput;
+use reactor_robot::{Capture, CapturedFrame, Image, Slotted, StepDone, StepSink, Stepper};
+use tokio::sync::mpsc;
+
+/// The frames one step request carried, in the order they went out, by
+/// camera and stamp, and the stamp of its capture.
+#[derive(Debug, Clone, PartialEq)]
+struct Request {
+    capture_time_us: i64,
+    frames: Vec<(String, i64)>,
+}
+
+struct HeldSteps {
+    sent: mpsc::UnboundedSender<Request>,
+    release: Mutex<Vec<oneshot::Sender<Result<StepOutput, CoreError>>>>,
+}
+
+impl HeldSteps {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<Request>) {
+        let (sent, requests) = mpsc::unbounded_channel();
+        let sink = Arc::new(Self {
+            sent,
+            release: Mutex::default(),
+        });
+        (sink, requests)
+    }
+
+    fn end(&self) {
+        let release = self
+            .release
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("no step in flight");
+        release.send(Ok(output())).unwrap();
+    }
+}
+
+impl StepSink for HeldSteps {
+    fn step(
+        &self,
+        capture: Capture,
+        earlier: Vec<CapturedFrame>,
+    ) -> BoxFuture<'static, Result<StepOutput, CoreError>> {
+        let (release, released) = oneshot::channel();
+        self.release.lock().unwrap().push(release);
+        let frames = earlier
+            .iter()
+            .chain(capture.frames())
+            .map(|f| (f.track.clone(), f.capture_time_us))
+            .collect();
+        self.sent
+            .send(Request {
+                capture_time_us: capture.capture_time_us(),
+                frames,
+            })
+            .unwrap();
+        Box::pin(async move { released.await.unwrap_or(Err(CoreError::Aborted)) })
+    }
+}
+
+fn output() -> StepOutput {
+    StepOutput {
+        step: 0,
+        tracks: Vec::new(),
+        elapsed: 0.01,
+        files: Vec::new(),
+        error: None,
+        data: None,
+    }
+}
+
+/// A capture stamped `stamp` with a frame of each camera in `cameras`.
+fn capture(stamp: i64, cameras: &[&str]) -> Capture {
+    let mut capture = Capture::at(stamp).unwrap();
+    for camera in cameras {
+        capture
+            .frame(camera, Image::rgb8(1, 1, &[1, 2, 3]))
+            .unwrap();
+    }
+    capture
+}
+
+fn drive(stepper: &Stepper, sink: Arc<HeldSteps>) -> mpsc::UnboundedReceiver<i64> {
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    let done: StepDone = Box::new(move |stamp, _| {
+        let _ = done_tx.send(stamp);
+    });
+    let driver = stepper.driver();
+    tokio::spawn(async move { driver.drive(sink.as_ref(), done).await });
+    done_rx
+}
+
+async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out")
+        .expect("closed")
+}
+
+fn scene(stamps: &[i64]) -> Vec<(String, i64)> {
+    stamps.iter().map(|&s| ("scene".to_string(), s)).collect()
+}
+
+/// Waits for the step in flight to start, sends a capture stamped each of
+/// `stamps` while it runs, then ends it, and returns the next request: the
+/// one of the last capture.
+async fn step_then_send(
+    stepper: &Stepper,
+    sink: &HeldSteps,
+    requests: &mut mpsc::UnboundedReceiver<Request>,
+    done: &mut mpsc::UnboundedReceiver<i64>,
+    cameras: &[&str],
+    stamps: impl Iterator<Item = i64>,
+) -> Request {
+    let first = next(requests).await;
+    for stamp in stamps {
+        stepper.submit(capture(stamp, cameras));
+    }
+    sink.end();
+    assert_eq!(next(done).await, first.capture_time_us);
+    next(requests).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_carries_the_frames_since_the_last_one_in_order() {
+    let stepper = Stepper::new();
+    // Four instants, 100 us apart.
+    stepper.set_history(4, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+
+    assert_eq!(stepper.submit(capture(0, &["scene"])), Slotted::Next);
+    // While step 0 runs, captures every 30 us from 100 to 400; the one of
+    // 400 waits, and the others are replaced.
+    let second = step_then_send(
+        &stepper,
+        &sink,
+        &mut requests,
+        &mut done,
+        &["scene"],
+        (0..=10).map(|i| 100 + 30 * i),
+    )
+    .await;
+    // The instants at 300, 200 and 100 take the frames nearest them, ahead of
+    // the capture's own, oldest first.
+    assert_eq!(
+        second,
+        Request {
+            capture_time_us: 400,
+            frames: scene(&[100, 190, 310, 400]),
+        }
+    );
+    assert_eq!(stepper.stats().earlier_frames, 3);
+
+    // The next request carries only frames since this one: the instant at
+    // 510 takes 520, and the one at 410 is nearer the 400 already sent than
+    // any frame since.
+    for stamp in [430, 490, 520, 610] {
+        stepper.submit(capture(stamp, &["scene"]));
+    }
+    sink.end();
+    assert_eq!(next(&mut done).await, 400);
+    assert_eq!(
+        next(&mut requests).await,
+        Request {
+            capture_time_us: 610,
+            frames: scene(&[520, 610]),
+        }
+    );
+    assert_eq!(stepper.stats().earlier_frames, 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_camera_takes_its_own_frames_and_the_request_keeps_stamp_order() {
+    let stepper = Stepper::new();
+    stepper.set_history(3, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+
+    stepper.submit(capture(0, &["scene", "wrist"]));
+    let first = next(&mut requests).await;
+    // The wrist misses the capture of 200.
+    stepper.submit(capture(100, &["scene", "wrist"]));
+    stepper.submit(capture(200, &["scene"]));
+    stepper.submit(capture(300, &["scene", "wrist"]));
+    sink.end();
+    assert_eq!(next(&mut done).await, first.capture_time_us);
+    assert_eq!(
+        next(&mut requests).await,
+        Request {
+            capture_time_us: 300,
+            frames: vec![
+                ("scene".into(), 100),
+                ("wrist".into(), 100),
+                ("scene".into(), 200),
+                ("scene".into(), 300),
+                ("wrist".into(), 300),
+            ],
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_history_of_1_or_no_period_a_replaced_capture_sends_nothing() {
+    for (history, period_us) in [(1, Some(100)), (4, None)] {
+        let stepper = Stepper::new();
+        stepper.set_history(history, period_us);
+        let (sink, mut requests) = HeldSteps::new();
+        let mut done = drive(&stepper, Arc::clone(&sink));
+
+        stepper.submit(capture(0, &["scene"]));
+        let second = step_then_send(
+            &stepper,
+            &sink,
+            &mut requests,
+            &mut done,
+            &["scene"],
+            [100, 200, 300].into_iter(),
+        )
+        .await;
+        assert_eq!(second.frames, scene(&[300]), "{history} {period_us:?}");
+        assert_eq!(stepper.stats().earlier_frames, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_drops_the_frames_kept() {
+    let stepper = Stepper::new();
+    stepper.set_history(4, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+
+    stepper.submit(capture(0, &["scene"]));
+    let first = next(&mut requests).await;
+    stepper.submit(capture(100, &["scene"]));
+    stepper.submit(capture(200, &["scene"]));
+    stepper.clear();
+    stepper.submit(capture(300, &["scene"]));
+    sink.end();
+    assert_eq!(next(&mut done).await, first.capture_time_us);
+    assert_eq!(next(&mut requests).await.frames, scene(&[300]));
+}

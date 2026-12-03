@@ -7,7 +7,8 @@
 //!
 //! ```text
 //! {"type": "join",   "data": {"role": "robot"}}
-//! {"type": "joined", "data": {"role": "robot", "step": true, "commands": ["observe", ...]}}
+//! {"type": "joined", "data": {"role": "robot", "step": true, "commands": ["observe", ...],
+//!                              "history": 1, "period_us": null}}
 //! ```
 //!
 //! A [`Robot`](crate::Robot) joins as [`ROBOT_ROLE`] and an
@@ -46,6 +47,14 @@ pub struct Joined {
     /// The commands the role may send, by name, in the order of the model's
     /// contract. The model refuses any other.
     pub commands: Vec<String>,
+    /// How many instants the model's observation holds, the capture's own
+    /// included, one [`Joined::period_us`] apart: 1 for a model that reads
+    /// only the newest capture, or one too old to say.
+    pub history: usize,
+    /// The model's period in microseconds, `1 / fps`, which spaces the
+    /// instants of its history; `None` for a model that declares no fps, or
+    /// one too old to say.
+    pub period_us: Option<i64>,
 }
 
 impl Joined {
@@ -56,7 +65,10 @@ impl Joined {
     ///
     /// [`JoinError::Malformed`] when the reply is missing, is another message,
     /// or lacks `role`, `step` or `commands`, or one of them has the wrong
-    /// type.
+    /// type, or when `history` is not a positive integer or `period_us` is
+    /// neither null nor a positive integer. A reply without `history` or
+    /// `period_us`, from an older model, reads as a history of 1 and no
+    /// period.
     pub fn parse(reply: Option<&Value>) -> Result<Joined, JoinError> {
         let malformed = |why: String| JoinError::Malformed(why);
         let reply = reply.ok_or_else(|| malformed("join got no reply".into()))?;
@@ -88,10 +100,30 @@ impl Joined {
             .map(|c| c.as_str().map(str::to_string))
             .collect::<Option<Vec<String>>>()
             .ok_or_else(|| malformed("joined commands must all be strings".into()))?;
+        let history = match data.get("history") {
+            None => 1,
+            Some(history) => history
+                .as_u64()
+                .filter(|h| *h >= 1)
+                .and_then(|h| usize::try_from(h).ok())
+                .ok_or_else(|| {
+                    malformed(format!("joined history must be 1 or more, not {history}"))
+                })?,
+        };
+        let period_us = match data.get("period_us") {
+            None | Some(Value::Null) => None,
+            Some(period) => Some(period.as_i64().filter(|p| *p > 0).ok_or_else(|| {
+                malformed(format!(
+                    "joined period_us must be null or above 0, not {period}"
+                ))
+            })?),
+        };
         Ok(Joined {
             role: role.to_string(),
             step,
             commands,
+            history,
+            period_us,
         })
     }
 
@@ -210,6 +242,30 @@ mod tests {
         assert_eq!(joined.commands, ["set_task", "join", "get_robot_status"]);
         assert!(joined.allows("set_task"));
         assert!(!joined.allows("observe"));
+        // An older model says nothing of its history.
+        assert_eq!((joined.history, joined.period_us), (1, None));
+    }
+
+    #[test]
+    fn reads_the_models_history_and_period() {
+        let joined = Joined::parse(Some(&reply(json!({
+            "role": "robot",
+            "step": true,
+            "commands": [],
+            "history": 4,
+            "period_us": 66_667,
+        }))))
+        .unwrap();
+        assert_eq!((joined.history, joined.period_us), (4, Some(66_667)));
+        let no_fps = Joined::parse(Some(&reply(json!({
+            "role": "robot",
+            "step": true,
+            "commands": [],
+            "history": 1,
+            "period_us": null,
+        }))))
+        .unwrap();
+        assert_eq!((no_fps.history, no_fps.period_us), (1, None));
     }
 
     #[test]
@@ -223,6 +279,18 @@ mod tests {
             Some(reply(json!({"role": "robot", "step": true}))),
             Some(reply(
                 json!({"role": "robot", "step": true, "commands": [1]}),
+            )),
+            Some(reply(
+                json!({"role": "robot", "step": true, "commands": [], "history": 0}),
+            )),
+            Some(reply(
+                json!({"role": "robot", "step": true, "commands": [], "history": "4"}),
+            )),
+            Some(reply(
+                json!({"role": "robot", "step": true, "commands": [], "period_us": 0}),
+            )),
+            Some(reply(
+                json!({"role": "robot", "step": true, "commands": [], "period_us": 1.5}),
             )),
         ];
         for case in cases {
