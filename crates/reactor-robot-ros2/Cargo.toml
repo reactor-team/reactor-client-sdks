@@ -19,17 +19,23 @@ path = "src/main.rs"
 # in the environment (Humble or Jazzy), so it is off by default, and the
 # workspace builds, lints and tests without ROS 2 installed. Without it the
 # bridge reads its configuration and connects its robot, with no node.
-ros = ["dep:r2r"]
+ros = ["dep:r2r", "dep:futures"]
 
 [dependencies]
 reactor-ffi   = { path = "../reactor-ffi" }
 reactor-robot = { workspace = true }
 serde         = { workspace = true }
+serde_json    = { workspace = true }
 serde_yaml    = "0.9"
 thiserror     = { workspace = true }
 tokio         = { workspace = true }
 log           = { workspace = true }
 env_logger    = { workspace = true }
+# Decodes the JPEG and PNG images of a CompressedImage topic to RGB8, in
+# Rust, with no codec library of the system.
+image         = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Drives the node's subscriptions, which r2r delivers as streams.
+futures       = { workspace = true, optional = true }
 # r2r over rclrs: it is a plain crate that cargo builds against the sourced
 # distribution, with no colcon workspace of generated message crates, and it
 # subscribes to a topic by type name with the message as JSON, which lets the

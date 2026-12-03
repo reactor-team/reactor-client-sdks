@@ -8,9 +8,13 @@
 //! node:
 //!   name: reactor_robot                # the default
 //!   namespace: ""                      # the default: the root namespace
+//! capture:                             # when a capture is sent; one of
+//!   hz: 15                             # captures a second (default: the model's rate)
+//!   trigger: scene                     # one capture per frame of this camera
 //! cameras:                             # the model's camera inputs to publish
 //!   - name: scene                      # the track name the model declares
 //!     topic: /camera/color/image_raw   # the ROS 2 topic it is read from
+//!     type: image                      # image (the default) or compressed_image
 //! ```
 //!
 //! Every key outside these is refused, so a misspelt one fails at startup
@@ -29,7 +33,7 @@ pub const DEFAULT_API_URL: &str = "https://api.reactor.inc";
 pub const DEFAULT_NODE_NAME: &str = "reactor_robot";
 
 /// The bridge's configuration, as read from its YAML file.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeConfig {
     /// The model the robot connects to, and where.
@@ -37,6 +41,9 @@ pub struct BridgeConfig {
     /// The ROS 2 node the bridge runs as.
     #[serde(default)]
     pub node: NodeSection,
+    /// When the bridge sends a capture of its cameras.
+    #[serde(default)]
+    pub capture: CaptureSection,
     /// The cameras the robot publishes, in this order. None, the default,
     /// publishes every camera the model declares.
     #[serde(default)]
@@ -78,6 +85,32 @@ impl Default for NodeSection {
     }
 }
 
+/// The `capture` section: when the bridge sends a capture of its cameras.
+///
+/// Either at `hz` captures a second, or one capture per frame of the camera
+/// `trigger` names; with neither, at the rate the model states. See
+/// [`cameras`](crate::cameras) for what a capture holds.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSection {
+    /// Captures a second, above zero.
+    pub hz: Option<f64>,
+    /// The camera, one of `cameras`, each of whose frames starts a capture.
+    pub trigger: Option<String>,
+}
+
+/// The ROS 2 message type a camera's topic carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageType {
+    /// `sensor_msgs/msg/Image`, raw pixels: `rgb8`, `bgr8`, `mono8` or
+    /// `yuv422`. The default.
+    #[default]
+    Image,
+    /// `sensor_msgs/msg/CompressedImage`, a JPEG or a PNG.
+    CompressedImage,
+}
+
 /// One camera the robot publishes, and the topic it is read from.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +119,9 @@ pub struct CameraEntry {
     pub name: String,
     /// The ROS 2 topic its images are read from.
     pub topic: String,
+    /// The message type of the topic, [`ImageType::Image`] by default.
+    #[serde(default, rename = "type")]
+    pub kind: ImageType,
 }
 
 fn default_api_url() -> String {
@@ -137,8 +173,9 @@ impl BridgeConfig {
     ///
     /// [`ConfigError::Yaml`] when the text is not a configuration, and
     /// [`ConfigError::Invalid`] when a value is not valid: an empty model or
-    /// URL, a node name or namespace ROS 2 refuses, or a camera without a
-    /// name or topic, or named twice.
+    /// URL, a node name or namespace ROS 2 refuses, a camera without a name
+    /// or topic, or named twice, a capture rate not above zero, or a
+    /// capture trigger that is not one of the cameras, or set with a rate.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: BridgeConfig = serde_yaml::from_str(text)?;
         config.check()?;
@@ -186,6 +223,21 @@ impl BridgeConfig {
                 return invalid(format!("camera {:?} is listed twice", camera.name));
             }
         }
+        if let Some(hz) = self.capture.hz {
+            if !(hz.is_finite() && hz > 0.0) {
+                return invalid(format!("capture.hz {hz} is not a rate above zero"));
+            }
+        }
+        if let Some(trigger) = &self.capture.trigger {
+            if self.capture.hz.is_some() {
+                return invalid("capture.hz and capture.trigger are both set; set one".into());
+            }
+            if !names.contains(trigger.as_str()) {
+                return invalid(format!(
+                    "capture.trigger {trigger:?} is not one of the cameras listed"
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -226,11 +278,14 @@ reactor:
 node:
   name: arm_bridge
   namespace: /lab/arm
+capture:
+  trigger: wrist
 cameras:
   - name: scene
     topic: /camera/color/image_raw
   - name: wrist
-    topic: /wrist/image_raw
+    topic: /wrist/image_raw/compressed
+    type: compressed_image
 ";
 
     fn error_of(text: &str) -> String {
@@ -251,13 +306,58 @@ cameras:
                 CameraEntry {
                     name: "scene".into(),
                     topic: "/camera/color/image_raw".into(),
+                    kind: ImageType::Image,
                 },
                 CameraEntry {
                     name: "wrist".into(),
-                    topic: "/wrist/image_raw".into(),
+                    topic: "/wrist/image_raw/compressed".into(),
+                    kind: ImageType::CompressedImage,
                 },
             ]
         );
+        assert_eq!(
+            config.capture,
+            CaptureSection {
+                hz: None,
+                trigger: Some("wrist".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_capture_is_sent_at_a_rate_or_on_a_camera() {
+        let cameras = "cameras:\n  - name: scene\n    topic: /a\n";
+        let config = BridgeConfig::parse(&format!(
+            "reactor:\n  model: m\ncapture:\n  hz: 15\n{cameras}"
+        ))
+        .unwrap();
+        assert_eq!(config.capture.hz, Some(15.0));
+        assert_eq!(config.capture.trigger, None);
+
+        for hz in ["0", "-1", ".nan", ".inf"] {
+            let text = format!("reactor:\n  model: m\ncapture:\n  hz: {hz}\n{cameras}");
+            assert!(error_of(&text).contains("not a rate above zero"), "{hz}");
+        }
+        assert!(error_of(&format!(
+            "reactor:\n  model: m\ncapture:\n  hz: 15\n  trigger: scene\n{cameras}"
+        ))
+        .contains("both set"));
+        assert!(error_of(&format!(
+            "reactor:\n  model: m\ncapture:\n  trigger: wrist\n{cameras}"
+        ))
+        .contains("\"wrist\" is not one of the cameras"));
+        assert!(error_of("reactor:\n  model: m\ncapture:\n  rate: 15\n").contains("rate"));
+    }
+
+    #[test]
+    fn a_camera_reads_raw_images_unless_it_says_compressed() {
+        let config = BridgeConfig::parse(FULL).unwrap();
+        assert_eq!(config.cameras[0].kind, ImageType::Image);
+        assert_eq!(config.cameras[1].kind, ImageType::CompressedImage);
+        assert!(error_of(
+            "reactor:\n  model: m\ncameras:\n  - name: scene\n    topic: /a\n    type: depth\n"
+        )
+        .contains("depth"));
     }
 
     #[test]
@@ -269,6 +369,7 @@ cameras:
         assert_eq!(config.node.name, DEFAULT_NODE_NAME);
         assert_eq!(config.node.namespace, "");
         assert!(config.cameras.is_empty());
+        assert_eq!(config.capture, CaptureSection::default());
     }
 
     #[test]

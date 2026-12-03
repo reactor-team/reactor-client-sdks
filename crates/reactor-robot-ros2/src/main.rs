@@ -2,7 +2,9 @@
 //!
 //! It reads its YAML configuration ([`config`]), starts its ROS 2 node, and
 //! connects a robot to the model the configuration names, publishing the
-//! cameras it lists. It keeps the robot connected, reconnecting as the SDK
+//! cameras it lists. It subscribes to each camera's topic and sends their
+//! images as captures, each stamped from the images' `header.stamp`
+//! ([`cameras`]). It keeps the robot connected, reconnecting as the SDK
 //! does, until it is interrupted (Ctrl-C), then disconnects it.
 //!
 //! The node comes with the `ros` feature, built against the ROS 2
@@ -15,14 +17,19 @@
 //! cannot start or its robot cannot connect, and 2 for a command line it
 //! cannot read.
 
+// Without the node, nothing delivers a camera's messages: what reads them
+// is built and tested all the same.
+#[cfg_attr(not(feature = "ros"), allow(dead_code))]
+mod cameras;
 mod config;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use reactor_ffi::robot::{block_on, connect, ReactorRobot};
 
+use crate::cameras::{CameraHub, CaptureLoop};
 use crate::config::BridgeConfig;
 
 const USAGE: &str = "\
@@ -91,12 +98,59 @@ fn run(path: &std::path::Path) -> ExitCode {
         Err((_, message)) => return failed(&format!("could not connect: {message}")),
     };
     log_connected(&handle);
+    let captures = match start_cameras(&config, &mut node, &handle) {
+        Ok(captures) => captures,
+        Err(message) => {
+            handle.close();
+            return failed(&message);
+        }
+    };
     // Only once connected: until then, Ctrl-C stops the process as usual.
     let interrupted = interrupt_channel();
     node.spin_until(&interrupted);
     log::info!("interrupted; disconnecting");
+    if let Some((hub, captures)) = captures {
+        let stats = captures.stop();
+        log::info!(
+            "sent {} captures ({} ticks without a new frame, {} missed, {} not sent)",
+            stats.captures,
+            stats.idle_ticks,
+            stats.missed_ticks,
+            stats.send_errors
+        );
+        for (name, camera) in hub.stats() {
+            log::info!("camera {name:?}: {camera:?}");
+        }
+    }
     handle.close();
     ExitCode::SUCCESS
+}
+
+/// Subscribes to the cameras' topics and starts sending their captures to
+/// the robot; `None` when no camera is listed.
+fn start_cameras(
+    config: &BridgeConfig,
+    node: &mut node::Node,
+    handle: &ReactorRobot,
+) -> Result<Option<(Arc<CameraHub>, CaptureLoop)>, String> {
+    if config.cameras.is_empty() {
+        log::info!("no camera listed: the bridge sends no capture");
+        return Ok(None);
+    }
+    let robot = Arc::clone(handle.robot());
+    let (schedule, reference) =
+        cameras::schedule(&config.capture, &config.cameras, robot.model_hz())?;
+    log::info!(
+        "capturing {schedule:?}, grouped on camera {:?}",
+        config.cameras[reference].name
+    );
+    let hub = Arc::new(CameraHub::new(&config.cameras, reference, robot.clock()));
+    node.subscribe_cameras(&config.cameras, &hub)
+        .map_err(|message| format!("could not subscribe to the cameras: {message}"))?;
+    let captures = CaptureLoop::start(Arc::clone(&hub), schedule, move |capture| {
+        robot.send(capture).map(drop).map_err(|e| e.to_string())
+    });
+    Ok(Some((hub, captures)))
 }
 
 fn log_connected(handle: &ReactorRobot) {
@@ -124,15 +178,25 @@ fn interrupt_channel() -> mpsc::Receiver<()> {
 #[cfg(feature = "ros")]
 mod node {
     use std::sync::mpsc::{Receiver, TryRecvError};
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::config::BridgeConfig;
+    use futures::executor::LocalPool;
+    use futures::task::LocalSpawnExt;
+    use futures::StreamExt;
+
+    use crate::cameras::{ros_type, CameraHub};
+    use crate::config::{BridgeConfig, CameraEntry};
 
     /// How long one turn of the node's executor waits for work, which bounds
     /// how long an interrupt waits to be seen.
     const SPIN_PERIOD: Duration = Duration::from_millis(100);
 
-    pub struct Node(r2r::Node);
+    pub struct Node {
+        node: r2r::Node,
+        /// Runs the subscriptions' streams, on the thread that spins.
+        pool: LocalPool,
+    }
 
     impl Node {
         /// Starts the node the configuration names, in a ROS 2 context of
@@ -146,14 +210,60 @@ mod node {
                 config.node.name,
                 config.node.namespace
             );
-            Ok(Self(node))
+            Ok(Self {
+                node,
+                pool: LocalPool::new(),
+            })
         }
 
-        /// Runs the node's executor until `interrupted` receives, or its
-        /// sender is gone.
+        /// Subscribes to the topic of each camera, untyped, with the
+        /// sensor-data QoS, and hands each message to `hub` as it arrives.
+        pub fn subscribe_cameras(
+            &mut self,
+            cameras: &[CameraEntry],
+            hub: &Arc<CameraHub>,
+        ) -> Result<(), String> {
+            for (index, camera) in cameras.iter().enumerate() {
+                let mut messages = self
+                    .node
+                    .subscribe_untyped(
+                        &camera.topic,
+                        ros_type(camera.kind),
+                        r2r::QosProfile::sensor_data(),
+                    )
+                    .map_err(|e| format!("{}: {e}", camera.topic))?;
+                let hub = Arc::clone(hub);
+                let name = camera.name.clone();
+                self.pool
+                    .spawner()
+                    .spawn_local(async move {
+                        while let Some(message) = messages.next().await {
+                            match message {
+                                // A refusal is logged and counted by the hub.
+                                Ok(message) => drop(hub.receive(index, &message)),
+                                Err(error) => {
+                                    log::warn!("camera {name:?}: unreadable message: {error}")
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                log::info!(
+                    "camera {:?}: subscribed to {} ({})",
+                    camera.name,
+                    camera.topic,
+                    ros_type(camera.kind)
+                );
+            }
+            Ok(())
+        }
+
+        /// Runs the node's executor, and the subscriptions it feeds, until
+        /// `interrupted` receives, or its sender is gone.
         pub fn spin_until(&mut self, interrupted: &Receiver<()>) {
             while let Err(TryRecvError::Empty) = interrupted.try_recv() {
-                self.0.spin_once(SPIN_PERIOD);
+                self.node.spin_once(SPIN_PERIOD);
+                self.pool.run_until_stalled();
             }
         }
     }
@@ -163,8 +273,10 @@ mod node {
 #[cfg(not(feature = "ros"))]
 mod node {
     use std::sync::mpsc::Receiver;
+    use std::sync::Arc;
 
-    use crate::config::BridgeConfig;
+    use crate::cameras::CameraHub;
+    use crate::config::{BridgeConfig, CameraEntry};
 
     pub struct Node;
 
@@ -172,6 +284,17 @@ mod node {
         pub fn start(_: &BridgeConfig) -> Result<Self, String> {
             log::warn!("built without the `ros` feature: no ROS 2 node runs");
             Ok(Self)
+        }
+
+        /// Subscribes to nothing: no topic delivers a frame, and no capture
+        /// is sent.
+        pub fn subscribe_cameras(
+            &mut self,
+            _: &[CameraEntry],
+            _: &Arc<CameraHub>,
+        ) -> Result<(), String> {
+            log::warn!("built without the `ros` feature: no camera topic is read");
+            Ok(())
         }
 
         /// Waits until `interrupted` receives, or its sender is gone.
