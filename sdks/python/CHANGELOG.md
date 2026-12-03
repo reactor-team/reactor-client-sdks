@@ -21,6 +21,14 @@ versioning follows [Semantic Versioning](https://semver.org/).
   `connect()` with `UnknownCameraError`. `run_stats` tells what the run did.
 - **`robot.set(**fields)`** sets the model's fields with their `set_<field>`
   commands at every connect, and at once while connected.
+- **`robot.execute(cb)`** plays each row of a chunk when it is due on the
+  robot's clock and reports the rows played to the model; **`robot.on_hold(cb)`**
+  hears once per hold why the robot has no fresh actions, with
+  `Robot(action_timeout_ms=...)` for how long it waits for a chunk.
+- **A robot reconnects on its own** after losing its session: it holds, retries
+  with a backoff, joins, sets its fields and publishes its cameras again, while
+  its run goes on. `robot.on_connection(cb)` follows each step;
+  `Robot(reconnect=False)` turns it off, and a mapping tunes the backoff.
 
 ## [1.15.0] - 2026-11-19
 

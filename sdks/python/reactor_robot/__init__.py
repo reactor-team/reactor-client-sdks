@@ -97,20 +97,34 @@ dataset or an MCAP file::
         print(step.step, step.capture_time_us, step.chunk)
     ep.record("episodes/0001")
 
+Have the SDK play each chunk on the robot's clock with `execute`, hear why
+the robot holds with `on_hold`, and follow its connection, which it gets back
+on its own after a loss, with `on_connection`::
+
+    @robot.execute
+    def play(row):
+        arm.command(row.values)
+
+    robot.on_hold(lambda hold: arm.stop())
+    robot.on_connection(lambda event: print(event.state, event.attempt))
+
 Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
 """
 
 from ._operator import Operator, OperatorActions, OperatorEpisode, ViewFrame
 from ._robot import (
+    ActionRow,
     Actions,
     Capture,
     CaptureSkippedError,
+    ConnectionEvent,
     Episode,
     EpisodeEnded,
     EpisodeRecording,
     EpisodeResult,
     EpisodeScope,
     EpisodeStep,
+    Hold,
     InvalidArgumentError,
     MediaReceived,
     NotConnectedError,
@@ -134,6 +148,9 @@ __all__ = [
     "ViewFrame",
     "Capture",
     "Actions",
+    "ActionRow",
+    "Hold",
+    "ConnectionEvent",
     "Episode",
     "EpisodeEnded",
     "EpisodeResult",
