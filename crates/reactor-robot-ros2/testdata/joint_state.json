@@ -1,0 +1,1 @@
+{"header":{"stamp":{"sec":1767225600,"nanosec":20000000},"frame_id":"base_link"},"name":["shoulder_joint","elbow_joint"],"position":[0.125,-1.5],"velocity":[0.0,0.25],"effort":[3.5,-0.75]}

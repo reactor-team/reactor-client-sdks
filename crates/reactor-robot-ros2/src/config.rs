@@ -15,12 +15,18 @@
 //!   - name: scene                      # the track name the model declares
 //!     topic: /camera/color/image_raw   # the ROS 2 topic it is read from
 //!     type: image                      # image (the default) or compressed_image
+//! state:                               # topics read into each capture's state
+//!   - topic: /joint_states             # the ROS 2 topic, of a stamped message
+//!     type: sensor_msgs/msg/JointState # the default
+//!     fields: [name, position, velocity] # the fields copied (default below)
+//!     key: arm                         # under state.arm; by default, at the top
+//!     max_skew_ms: 100                 # the default: how far from a capture
 //! ```
 //!
 //! Every key outside these is refused, so a misspelt one fails at startup
 //! rather than being ignored.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use reactor_robot::RobotConfig;
@@ -48,6 +54,10 @@ pub struct BridgeConfig {
     /// publishes every camera the model declares.
     #[serde(default)]
     pub cameras: Vec<CameraEntry>,
+    /// The topics read into the state of each capture, in this order. See
+    /// [`state`](crate::state).
+    #[serde(default)]
+    pub state: Vec<StateEntry>,
 }
 
 /// The `reactor` section: the model and where its session is started.
@@ -124,6 +134,48 @@ pub struct CameraEntry {
     pub kind: ImageType,
 }
 
+/// The ROS 2 type of a state topic when `type` is not given.
+pub const JOINT_STATE_TYPE: &str = "sensor_msgs/msg/JointState";
+
+/// The fields of a `sensor_msgs/msg/JointState` copied when `fields` is not
+/// given: the joints' names, positions and velocities, without the efforts.
+pub const JOINT_STATE_FIELDS: [&str; 3] = ["name", "position", "velocity"];
+
+/// How far, in milliseconds, a state message's stamp may be from a
+/// capture's for the capture to take it, when `max_skew_ms` is not given.
+pub const DEFAULT_MAX_SKEW_MS: f64 = 100.0;
+
+/// One topic whose messages go into the state of the captures.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateEntry {
+    /// The ROS 2 topic the messages are read from.
+    pub topic: String,
+    /// The topic's message type, which has a `header.stamp`;
+    /// [`JOINT_STATE_TYPE`] by default.
+    #[serde(default = "default_state_type", rename = "type")]
+    pub kind: String,
+    /// The top-level fields of the message copied into the state. By
+    /// default, [`JOINT_STATE_FIELDS`] for a joint state, and every field but
+    /// `header` for any other type.
+    pub fields: Option<Vec<String>>,
+    /// The key of the state the fields go under, as an object; by default
+    /// they go at the top level of the state.
+    pub key: Option<String>,
+    /// How far, in milliseconds, the message's stamp may be from a capture's
+    /// for the capture to take it; [`DEFAULT_MAX_SKEW_MS`] by default.
+    #[serde(default = "default_max_skew_ms")]
+    pub max_skew_ms: f64,
+}
+
+fn default_state_type() -> String {
+    JOINT_STATE_TYPE.to_owned()
+}
+
+fn default_max_skew_ms() -> f64 {
+    DEFAULT_MAX_SKEW_MS
+}
+
 fn default_api_url() -> String {
     DEFAULT_API_URL.to_owned()
 }
@@ -175,7 +227,10 @@ impl BridgeConfig {
     /// [`ConfigError::Invalid`] when a value is not valid: an empty model or
     /// URL, a node name or namespace ROS 2 refuses, a camera without a name
     /// or topic, or named twice, a capture rate not above zero, or a
-    /// capture trigger that is not one of the cameras, or set with a rate.
+    /// capture trigger that is not one of the cameras, or set with a rate,
+    /// or a state entry without a topic or a type, with an empty or repeated
+    /// field or key, with a skew not above zero, or whose fields or key land
+    /// on a key of the state another entry writes.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: BridgeConfig = serde_yaml::from_str(text)?;
         config.check()?;
@@ -238,6 +293,69 @@ impl BridgeConfig {
                 ));
             }
         }
+        self.check_state()
+    }
+
+    /// Checks the state entries, and that no two of them write one key of
+    /// the state: an entry with a `key` writes that key, and one without
+    /// writes each of its fields.
+    fn check_state(&self) -> Result<(), ConfigError> {
+        let invalid = |message: String| Err(ConfigError::Invalid(message));
+        // Each key of the state, and the entry that writes it.
+        let mut writers: HashMap<&str, usize> = HashMap::new();
+        for (index, entry) in self.state.iter().enumerate() {
+            let at = format!("state[{index}]");
+            if entry.topic.is_empty() {
+                return invalid(format!("{at}.topic is empty"));
+            }
+            if !entry.kind.contains('/') {
+                return invalid(format!(
+                    "{at}.type {:?} is not a ROS 2 message type, such as {JOINT_STATE_TYPE}",
+                    entry.kind
+                ));
+            }
+            if !(entry.max_skew_ms.is_finite() && entry.max_skew_ms > 0.0) {
+                return invalid(format!(
+                    "{at}.max_skew_ms {} is not a duration above zero",
+                    entry.max_skew_ms
+                ));
+            }
+            if let Some(fields) = &entry.fields {
+                if fields.is_empty() {
+                    return invalid(format!("{at}.fields is empty"));
+                }
+                let mut seen = HashSet::new();
+                for field in fields {
+                    if field.is_empty() {
+                        return invalid(format!("{at}.fields has an empty field"));
+                    }
+                    if !seen.insert(field.as_str()) {
+                        return invalid(format!("{at}.fields lists {field:?} twice"));
+                    }
+                }
+            }
+            let written: Vec<&str> = match (&entry.key, &entry.fields) {
+                (Some(key), _) if key.is_empty() => return invalid(format!("{at}.key is empty")),
+                (Some(key), _) => vec![key.as_str()],
+                (None, Some(fields)) => fields.iter().map(String::as_str).collect(),
+                (None, None) if entry.kind == JOINT_STATE_TYPE => JOINT_STATE_FIELDS.to_vec(),
+                (None, None) => {
+                    return invalid(format!(
+                        "{at} reads every field of {}, so it needs a key to put them under, \
+                         or the fields to copy",
+                        entry.kind
+                    ))
+                }
+            };
+            for key in written {
+                if let Some(other) = writers.insert(key, index) {
+                    return invalid(format!(
+                        "state[{other}] and {at} both write the state's {key:?}; \
+                         give one of them a key"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -286,6 +404,12 @@ cameras:
   - name: wrist
     topic: /wrist/image_raw/compressed
     type: compressed_image
+state:
+  - topic: /joint_states
+  - topic: /gripper/joint_states
+    fields: [position]
+    key: gripper
+    max_skew_ms: 20
 ";
 
     fn error_of(text: &str) -> String {
@@ -350,6 +474,71 @@ cameras:
     }
 
     #[test]
+    fn state_topics_are_joint_states_at_the_top_level_by_default() {
+        let config = BridgeConfig::parse(FULL).unwrap();
+        assert_eq!(
+            config.state,
+            [
+                StateEntry {
+                    topic: "/joint_states".into(),
+                    kind: JOINT_STATE_TYPE.into(),
+                    fields: None,
+                    key: None,
+                    max_skew_ms: DEFAULT_MAX_SKEW_MS,
+                },
+                StateEntry {
+                    topic: "/gripper/joint_states".into(),
+                    kind: JOINT_STATE_TYPE.into(),
+                    fields: Some(vec!["position".into()]),
+                    key: Some("gripper".into()),
+                    max_skew_ms: 20.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_state_entry_is_checked_and_two_never_write_one_key() {
+        let state = |entries: &str| format!("reactor:\n  model: m\nstate:\n{entries}");
+        assert!(error_of(&state("  - topic: \"\"\n")).contains("state[0].topic is empty"));
+        assert!(error_of(&state("  - type: sensor_msgs/msg/JointState\n")).contains("topic"));
+        assert!(error_of(&state("  - topic: /j\n    type: JointState\n"))
+            .contains("not a ROS 2 message type"));
+        for skew in ["0", "-1", ".nan"] {
+            assert!(
+                error_of(&state(&format!("  - topic: /j\n    max_skew_ms: {skew}\n")))
+                    .contains("not a duration above zero"),
+                "{skew}"
+            );
+        }
+        assert!(error_of(&state("  - topic: /j\n    fields: []\n")).contains("fields is empty"));
+        assert!(error_of(&state("  - topic: /j\n    fields: [a, a]\n")).contains("twice"));
+        assert!(error_of(&state("  - topic: /j\n    key: \"\"\n")).contains("key is empty"));
+        assert!(error_of(&state(
+            "  - topic: /w\n    type: geometry_msgs/msg/WrenchStamped\n"
+        ))
+        .contains("needs a key"));
+        assert!(error_of(&state("  - topic: /j\n    topc: /k\n")).contains("topc"));
+
+        // Two joint states at the top level both write name, position and
+        // velocity; a key, or other fields, keep them apart.
+        assert!(error_of(&state("  - topic: /a\n  - topic: /b\n"))
+            .contains("state[0] and state[1] both write the state's \"name\""));
+        assert!(error_of(&state(
+            "  - topic: /a\n  - topic: /b\n    fields: [effort, position]\n"
+        ))
+        .contains("\"position\""));
+        assert!(
+            error_of(&state("  - topic: /a\n  - topic: /b\n    key: position\n"))
+                .contains("\"position\"")
+        );
+        assert!(BridgeConfig::parse(&state(
+            "  - topic: /a\n  - topic: /b\n    fields: [effort]\n  - topic: /c\n    key: c\n"
+        ))
+        .is_ok());
+    }
+
+    #[test]
     fn a_camera_reads_raw_images_unless_it_says_compressed() {
         let config = BridgeConfig::parse(FULL).unwrap();
         assert_eq!(config.cameras[0].kind, ImageType::Image);
@@ -369,6 +558,7 @@ cameras:
         assert_eq!(config.node.name, DEFAULT_NODE_NAME);
         assert_eq!(config.node.namespace, "");
         assert!(config.cameras.is_empty());
+        assert!(config.state.is_empty());
         assert_eq!(config.capture, CaptureSection::default());
     }
 

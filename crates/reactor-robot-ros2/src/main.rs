@@ -4,7 +4,8 @@
 //! connects a robot to the model the configuration names, publishing the
 //! cameras it lists. It subscribes to each camera's topic and sends their
 //! images as captures, each stamped from the images' `header.stamp`
-//! ([`cameras`]). It keeps the robot connected, reconnecting as the SDK
+//! ([`cameras`]), and puts into each capture the state its state topics
+//! gave nearest its stamp ([`state`]). It keeps the robot connected, reconnecting as the SDK
 //! does, until it is interrupted (Ctrl-C), then disconnects it.
 //!
 //! The node comes with the `ros` feature, built against the ROS 2
@@ -22,6 +23,9 @@
 #[cfg_attr(not(feature = "ros"), allow(dead_code))]
 mod cameras;
 mod config;
+// As the cameras: nothing delivers a state message without the node.
+#[cfg_attr(not(feature = "ros"), allow(dead_code))]
+mod state;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,6 +35,7 @@ use reactor_ffi::robot::{block_on, connect, ReactorRobot};
 
 use crate::cameras::{CameraHub, CaptureLoop};
 use crate::config::BridgeConfig;
+use crate::state::StateHub;
 
 const USAGE: &str = "\
 usage: reactor-robot-ros2 <CONFIG>
@@ -109,7 +114,7 @@ fn run(path: &std::path::Path) -> ExitCode {
     let interrupted = interrupt_channel();
     node.spin_until(&interrupted);
     log::info!("interrupted; disconnecting");
-    if let Some((hub, captures)) = captures {
+    if let Some((hub, states, captures)) = captures {
         let stats = captures.stop();
         log::info!(
             "sent {} captures ({} ticks without a new frame, {} missed, {} not sent)",
@@ -121,20 +126,29 @@ fn run(path: &std::path::Path) -> ExitCode {
         for (name, camera) in hub.stats() {
             log::info!("camera {name:?}: {camera:?}");
         }
+        for (topic, state) in states.stats() {
+            log::info!("state {topic:?}: {state:?}");
+        }
     }
     handle.close();
     ExitCode::SUCCESS
 }
 
-/// Subscribes to the cameras' topics and starts sending their captures to
-/// the robot; `None` when no camera is listed.
+/// The cameras, the state topics, and the loop that sends their captures.
+type Captures = (Arc<CameraHub>, Arc<StateHub>, CaptureLoop);
+
+/// Subscribes to the cameras' and the state's topics and starts sending
+/// their captures to the robot; `None` when no camera is listed.
 fn start_cameras(
     config: &BridgeConfig,
     node: &mut node::Node,
     handle: &ReactorRobot,
-) -> Result<Option<(Arc<CameraHub>, CaptureLoop)>, String> {
+) -> Result<Option<Captures>, String> {
     if config.cameras.is_empty() {
         log::info!("no camera listed: the bridge sends no capture");
+        if !config.state.is_empty() {
+            log::warn!("the state topics listed are not read: a camera's frames start captures");
+        }
         return Ok(None);
     }
     let robot = Arc::clone(handle.robot());
@@ -147,10 +161,15 @@ fn start_cameras(
     let hub = Arc::new(CameraHub::new(&config.cameras, reference, robot.clock()));
     node.subscribe_cameras(&config.cameras, &hub)
         .map_err(|message| format!("could not subscribe to the cameras: {message}"))?;
-    let captures = CaptureLoop::start(Arc::clone(&hub), schedule, move |capture| {
+    let states = Arc::new(StateHub::new(&config.state, robot.clock()));
+    node.subscribe_state(&config.state, &states)
+        .map_err(|message| format!("could not subscribe to the state topics: {message}"))?;
+    let filler = Arc::clone(&states);
+    let captures = CaptureLoop::start(Arc::clone(&hub), schedule, move |mut capture| {
+        filler.fill(&mut capture);
         robot.send(capture).map(drop).map_err(|e| e.to_string())
     });
-    Ok(Some((hub, captures)))
+    Ok(Some((hub, states, captures)))
 }
 
 fn log_connected(handle: &ReactorRobot) {
@@ -186,7 +205,8 @@ mod node {
     use futures::StreamExt;
 
     use crate::cameras::{ros_type, CameraHub};
-    use crate::config::{BridgeConfig, CameraEntry};
+    use crate::config::{BridgeConfig, CameraEntry, StateEntry};
+    use crate::state::StateHub;
 
     /// How long one turn of the node's executor waits for work, which bounds
     /// how long an interrupt waits to be seen.
@@ -258,6 +278,40 @@ mod node {
             Ok(())
         }
 
+        /// Subscribes to the topic of each state entry, untyped, with the
+        /// sensor-data QoS, which takes a reliable publisher's messages as
+        /// well, and hands each message to `hub` as it arrives.
+        pub fn subscribe_state(
+            &mut self,
+            entries: &[StateEntry],
+            hub: &Arc<StateHub>,
+        ) -> Result<(), String> {
+            for (index, entry) in entries.iter().enumerate() {
+                let mut messages = self
+                    .node
+                    .subscribe_untyped(&entry.topic, &entry.kind, r2r::QosProfile::sensor_data())
+                    .map_err(|e| format!("{}: {e}", entry.topic))?;
+                let hub = Arc::clone(hub);
+                let topic = entry.topic.clone();
+                self.pool
+                    .spawner()
+                    .spawn_local(async move {
+                        while let Some(message) = messages.next().await {
+                            match message {
+                                // A refusal is logged and counted by the hub.
+                                Ok(message) => drop(hub.receive(index, &message)),
+                                Err(error) => {
+                                    log::warn!("state {topic:?}: unreadable message: {error}")
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                log::info!("state: subscribed to {} ({})", entry.topic, entry.kind);
+            }
+            Ok(())
+        }
+
         /// Runs the node's executor, and the subscriptions it feeds, until
         /// `interrupted` receives, or its sender is gone.
         pub fn spin_until(&mut self, interrupted: &Receiver<()>) {
@@ -276,7 +330,8 @@ mod node {
     use std::sync::Arc;
 
     use crate::cameras::CameraHub;
-    use crate::config::{BridgeConfig, CameraEntry};
+    use crate::config::{BridgeConfig, CameraEntry, StateEntry};
+    use crate::state::StateHub;
 
     pub struct Node;
 
@@ -294,6 +349,15 @@ mod node {
             _: &Arc<CameraHub>,
         ) -> Result<(), String> {
             log::warn!("built without the `ros` feature: no camera topic is read");
+            Ok(())
+        }
+
+        /// Subscribes to nothing: no state topic delivers a message.
+        pub fn subscribe_state(
+            &mut self,
+            _: &[StateEntry],
+            _: &Arc<StateHub>,
+        ) -> Result<(), String> {
             Ok(())
         }
 
