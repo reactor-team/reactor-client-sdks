@@ -4,6 +4,9 @@
 //! * [`push()`]: the camera's driver hands each frame over as it arrives,
 //!   from any thread, with its stamp; each capture takes the newest one, once,
 //!   and only while it is fresh ([`push`](mod@self::push)).
+//! * `v4l2()`: a Linux camera, read by the SDK on a thread of its own and
+//!   converted to RGB8, whose frames each capture takes as from a push
+//!   source ([`v4l2`](mod@self::v4l2)). Linux only.
 //!
 //! A source is registered by its reader:
 //!
@@ -20,5 +23,9 @@
 //! [`Robot::camera`]: crate::Robot::camera
 
 pub mod push;
+pub mod v4l2;
 
 pub use push::{push, PushError, PushSource, PushStats, DEFAULT_PUSH_MAX_AGE_MS};
+pub use v4l2::{convert_to_rgb8, ConvertError, V4l2PixelFormat};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use v4l2::{v4l2, V4l2Config, V4l2Error, V4l2Source, V4l2Stats, DEFAULT_V4L2_BUFFERS};
