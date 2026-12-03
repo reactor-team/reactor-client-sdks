@@ -209,6 +209,7 @@ fn default_action_timeout_ms() -> Option<u64> {
 enum ConnectMode {
     #[default]
     Streamed,
+    Stepped,
 }
 
 /// The object form of the configuration's `reconnect`.
@@ -276,6 +277,7 @@ impl ConnectConfig {
     fn robot_config(&self) -> RobotConfig {
         let mode = match self.mode {
             ConnectMode::Streamed => Mode::Streamed,
+            ConnectMode::Stepped => Mode::Stepped,
         };
         RobotConfig::new(&self.api_url, &self.model)
             .with_local(self.local)
@@ -457,6 +459,8 @@ fn prepare(
     let reactor = robot.reactor().clone();
     spawn_tracked(&tasks, async move { reactor.run_ice_flush().await });
     spawn_tracked(&tasks, robot.keep_connected());
+    // Runs a stepped robot's steps; a streamed robot's ends at once.
+    spawn_tracked(&tasks, robot.keep_stepping());
     // Each connection, the first and every reconnect, gets its own heartbeat
     // and stats reporter; each ends with its connection.
     let reactor = robot.reactor().clone();
@@ -516,7 +520,10 @@ pub(crate) fn stop_tasks(tasks: &TaskSet) {
 /// `jwt` (string or null; null for a local runtime), `local` (bool, default
 /// false: talk to a local runtime's HTTP API), `cameras` (the camera tracks to
 /// publish; empty, the default, publishes every video input of the model),
-/// `mode` (`"streamed"`, the default and only mode), `readers` (the cameras
+/// `mode` (`"streamed"`, the default: each capture goes out as it is sent,
+/// its frames as video and its state as an `observe` message; or
+/// `"stepped"`: each capture is one step request, one step in flight at a
+/// time, and the newest capture waits for it in a slot of one), `readers` (the cameras
 /// the host gives a reader with [`reactor_robot_camera`] once connected;
 /// each must be a camera the robot publishes, or the connect fails with
 /// `REACTOR_ROBOT_UNKNOWN_CAMERA`), `set` (an object of the model's

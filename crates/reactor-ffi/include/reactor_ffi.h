@@ -1371,7 +1371,10 @@ typedef int (*reactor_robot_read_state_fn)(const char **state_json_out, void *us
  *   jwt      string or null (null for a local runtime)
  *   local    bool, default false: talk to a local runtime's HTTP API
  *   cameras  array of camera track names; empty (default) = every video input
- *   mode     "streamed" (default, the only mode)
+ *   mode     "streamed" (default): each capture goes out as it is sent, its
+ *            frames as video and its state as an observe message; or
+ *            "stepped": each capture is one step request, one step in flight
+ *            at a time, the newest capture waiting for it in a slot of one
  *   readers  array of the cameras you give a reader with reactor_robot_camera()
  *            once connected; each must be a camera the robot publishes, or the
  *            connect fails with REACTOR_ROBOT_UNKNOWN_CAMERA
