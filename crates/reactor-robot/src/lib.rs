@@ -118,7 +118,7 @@ pub mod send;
 pub mod status;
 pub mod stepped;
 
-pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
+pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage, StepActions};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::{
     Clock, DriftMonitor, DriftWarning, DEFAULT_DRIFT_SUSTAIN_US, DEFAULT_SYNC_TOLERANCE_US,
@@ -158,4 +158,7 @@ pub use robot::{Robot, RobotError, SendObservationError, CONNECT_RETRY};
 pub use run::{CameraFrame, ReaderId, ReaderStats, Readers, RunError, RunHandle, RunStats};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};
-pub use stepped::{observe_command, Slotted, StepDone, StepDriver, StepSink, StepStats, Stepper};
+pub use stepped::{
+    deliver_step_actions, observe_command, Slotted, StepDone, StepDriver, StepSink, StepStats,
+    Stepper,
+};
