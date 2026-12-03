@@ -89,6 +89,17 @@ camera's view, against the same model, which must show the camera on
 and one for the state, and has `run()` tick against the same model until enough
 actions came back: each frame must pair with the state of its own tick.
 
+`test_managed_loop_e2e.py` has `run()` tick, `execute` play every chunk and
+`on_hold` listen while a second client has the model close the robot's
+connection, against a variant of the reference policy that waits for the
+robot's `executed` report before each step, `reactor/robot-echo-executed` by
+default; point it at another with `REACTOR_ROBOT_EXECUTED_MODEL_NAME`. The
+model must echo the robot's `task` field and the rows it reported in each
+action's `extra`, and offer an operator the `drop_robot_connection` command,
+which closes the robot's connection and keeps the session. The robot must hold,
+reconnect on its own, set `task` again, and play the chunks after the cut in the
+same run.
+
 `test_operator_episodes_e2e.py` has an operator end the episode a robot runs,
 and start and end one of its own, against a variant of the reference policy
 whose episodes a client starts, `reactor/robot-echo-episodes` by default; point

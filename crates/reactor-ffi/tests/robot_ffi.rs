@@ -50,12 +50,14 @@ use reactor_ffi::{
     reactor_robot_clock_now_us, reactor_robot_connect, reactor_robot_connect_cancel,
     reactor_robot_connect_free, reactor_robot_connect_wait, reactor_robot_destroy,
     reactor_robot_end_episode, reactor_robot_episode_record, reactor_robot_episode_run,
-    reactor_robot_episode_steps, reactor_robot_media_received, reactor_robot_on_actions,
+    reactor_robot_episode_steps, reactor_robot_execute, reactor_robot_media_received,
+    reactor_robot_on_actions, reactor_robot_on_connection, reactor_robot_on_hold,
     reactor_robot_run_stats, reactor_robot_send, reactor_robot_session_id, reactor_robot_set,
     reactor_robot_start, reactor_robot_start_episode, reactor_robot_state, reactor_robot_stop,
-    ReactorEpisodeRun, ReactorRobot, ReactorRobotActions, ReactorRobotConnect, ReactorRobotFrame,
+    ReactorEpisodeRun, ReactorRobot, ReactorRobotActionRow, ReactorRobotActions,
+    ReactorRobotConnect, ReactorRobotConnectionEvent, ReactorRobotFrame, ReactorRobotHold,
 };
-use reactor_robot::RobotConfig;
+use reactor_robot::{ReconnectConfig, RobotConfig};
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -112,7 +114,10 @@ impl HttpClient for LocalRuntime {
             (Method::Post, p) if p == format!("{transport}/connections") => {
                 ok(json!({"connection_id": 1}))
             }
-            (Method::Post, p) if p == format!("{transport}/connections/1/sdp_params") => {
+            // A reconnect puts a new offer on the connection it had.
+            (Method::Post | Method::Put, p)
+                if p == format!("{transport}/connections/1/sdp_params") =>
+            {
                 ok(json!({}))
             }
             (Method::Get, p) if p == format!("{transport}/connections/1/sdp_params") => {
@@ -154,6 +159,8 @@ struct PolicyTransport {
     sent: Mutex<Vec<Value>>,
     /// Episodes started in the session, and whether the newest still runs.
     episodes: Mutex<(u64, bool)>,
+    /// The `join`s the robot sent, one per connection.
+    joins: AtomicUsize,
 }
 
 impl PolicyTransport {
@@ -262,6 +269,7 @@ impl PeerTransport for PolicyTransport {
             if let Some(data_client_message::Payload::Command(command)) = message.payload {
                 let data = command.data.map(struct_to_value).unwrap_or(Value::Null);
                 if command.r#type == "join" {
+                    self.joins.fetch_add(1, Ordering::SeqCst);
                     self.joined(&message.request_id, &data["role"]);
                     return Ok(());
                 }
@@ -319,6 +327,7 @@ fn connect(
         events: tx,
         sent: Mutex::default(),
         episodes: Mutex::default(),
+        joins: AtomicUsize::new(0),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime::default()) as SharedHttp,
@@ -350,6 +359,7 @@ fn start_registered(
         events: tx,
         sent: Mutex::default(),
         episodes: Mutex::default(),
+        joins: AtomicUsize::new(0),
     });
     let deps = ReactorDeps {
         http: http.unwrap_or_else(|| Arc::new(LocalRuntime::default()) as SharedHttp),
@@ -1025,6 +1035,7 @@ fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
         events: tx,
         sent: Mutex::default(),
         episodes: Mutex::default(),
+        joins: AtomicUsize::new(0),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime::default()) as SharedHttp,
@@ -1110,6 +1121,18 @@ fn a_config_that_does_not_parse_fails_connect_before_any_network() {
         (
             r#"{"api_url": "http://localhost", "model": "m", "readers": [""]}"#,
             "no name",
+        ),
+        (
+            r#"{"api_url": "http://localhost", "model": "m", "reconnect": {"tries": 3}}"#,
+            "reconnect: unknown field `tries`",
+        ),
+        (
+            r#"{"api_url": "http://localhost", "model": "m", "reconnect": "yes"}"#,
+            "reconnect must be true, false or an object",
+        ),
+        (
+            r#"{"api_url": "http://localhost", "model": "m", "action_timeout_ms": -1}"#,
+            "expected u64",
         ),
     ] {
         let config = CString::new(raw).unwrap();
@@ -1607,6 +1630,202 @@ fn the_run_entry_points_refuse_null_arguments() {
         assert_eq!(
             reactor_robot_run_stats(robot, ptr::null_mut(), ptr::null_mut()),
             REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+/// `(step, index, values, due_us)` of a row played.
+type PlayedRow = (u64, usize, Vec<f64>, i64);
+
+/// What the playback, hold and connection callbacks copied out of each call.
+#[derive(Default)]
+struct Followed {
+    /// Each row played.
+    rows: Mutex<Vec<PlayedRow>>,
+    /// `(reason, last_step, detail)` of each hold.
+    holds: Mutex<Vec<(String, i64, Option<String>)>>,
+    /// `(state, attempt, session_id)` of each step of the connection.
+    connection: Mutex<Vec<(String, u32, Option<String>)>>,
+}
+
+unsafe fn text(s: *const c_char) -> Option<String> {
+    (!s.is_null()).then(|| CStr::from_ptr(s).to_str().unwrap().to_owned())
+}
+
+unsafe extern "C" fn play_row(row: *const ReactorRobotActionRow, user_data: *mut c_void) {
+    let followed = &*(user_data as *const Followed);
+    let r = &*row;
+    let values = std::slice::from_raw_parts(r.values, r.columns).to_vec();
+    assert_eq!(r.rows, 2);
+    followed
+        .rows
+        .lock()
+        .unwrap()
+        .push((r.step, r.index, values, r.due_us));
+}
+
+unsafe extern "C" fn heard_hold(hold: *const ReactorRobotHold, user_data: *mut c_void) {
+    let followed = &*(user_data as *const Followed);
+    let h = &*hold;
+    followed
+        .holds
+        .lock()
+        .unwrap()
+        .push((text(h.reason).unwrap(), h.last_step, text(h.detail)));
+}
+
+unsafe extern "C" fn heard_connection(
+    event: *const ReactorRobotConnectionEvent,
+    user_data: *mut c_void,
+) {
+    let followed = &*(user_data as *const Followed);
+    let e = &*event;
+    followed.connection.lock().unwrap().push((
+        text(e.state).unwrap(),
+        e.attempt,
+        text(e.session_id),
+    ));
+}
+
+/// An `actions` message of `step` with two rows, captured now on the robot's
+/// clock, so both are due within 40 ms.
+fn due_now(step: u64) -> Value {
+    json!({"type": "actions", "data": {
+        "step": step,
+        "capture_time_us": reactor_robot_clock_now_us(),
+        "chunk": [[step as f64, 0.5], [step as f64 + 0.25, 0.75]],
+        "dt_ms": 20.0,
+        "generate_ms": 4.0,
+        "observation_age_ms": 6.0,
+    }})
+}
+
+#[test]
+fn a_robot_that_loses_its_connection_holds_reconnects_and_plays_on_through_the_c_abi() {
+    let quick = ReconnectConfig {
+        initial_ms: 5,
+        max_ms: 20,
+        max_attempts: None,
+    };
+    let (robot, transport) = connect(
+        RobotConfig::new(API_URL, "robot-echo")
+            .with_local(true)
+            .with_action_timeout_ms(None)
+            .with_reconnect(Some(quick)),
+    );
+    let robot = robot.expect("the robot connects");
+    let followed = Box::new(Followed::default());
+    let user_data = &*followed as *const Followed as *mut c_void;
+    unsafe {
+        assert_eq!(
+            reactor_robot_execute(robot, Some(play_row), user_data),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_robot_on_hold(robot, Some(heard_hold), user_data),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_robot_on_connection(robot, Some(heard_connection), user_data),
+            REACTOR_ROBOT_OK
+        );
+    }
+    transport.broadcast(due_now(0));
+    wait_for("the first chunk to play", || {
+        followed.rows.lock().unwrap().len() == 2
+    });
+    {
+        let rows = followed.rows.lock().unwrap();
+        assert_eq!(
+            (rows[0].0, rows[0].1, rows[0].2.clone()),
+            (0, 0, vec![0.0, 0.5])
+        );
+        assert_eq!(
+            (rows[1].0, rows[1].1, rows[1].2.clone()),
+            (0, 1, vec![0.25, 0.75])
+        );
+        assert_eq!(rows[1].3 - rows[0].3, 20_000, "dt_ms apart");
+    }
+    assert_eq!(transport.joins.load(Ordering::SeqCst), 1);
+
+    // The link drops: the robot holds, then comes back on the same session,
+    // joined again.
+    let _ = transport
+        .events
+        .unbounded_send(PeerEvent::ConnectionStateChanged(
+            PeerConnectionState::Failed,
+        ));
+    wait_for("the reconnect", || {
+        let connection = followed.connection.lock().unwrap();
+        connection
+            .last()
+            .is_some_and(|(state, _, _)| state == "reconnected")
+    });
+    assert_eq!(
+        *followed.holds.lock().unwrap(),
+        [("disconnected".to_string(), 0, None)]
+    );
+    // The first connect's `connected` may come before the callback was set.
+    let mut connection = followed.connection.lock().unwrap().clone();
+    connection.retain(|(state, _, _)| state != "connected");
+    assert_eq!(
+        connection[0],
+        ("disconnected".into(), 0, Some("sess_1".into()))
+    );
+    assert_eq!(connection[1].0, "reconnecting");
+    assert_eq!(connection[1].1, 1);
+    let back = connection.last().unwrap();
+    assert_eq!(back.2.as_deref(), Some("sess_1"));
+    assert_eq!(transport.joins.load(Ordering::SeqCst), 2);
+    unsafe {
+        let id = reactor_robot_session_id(robot);
+        assert_eq!(text(id).as_deref(), Some("sess_1"));
+        reactor_free_string(id);
+    }
+
+    // The next chunk ends the hold and plays.
+    transport.broadcast(due_now(1));
+    wait_for("the chunk after the reconnect to play", || {
+        followed.rows.lock().unwrap().len() == 4
+    });
+    assert_eq!(followed.holds.lock().unwrap().len(), 1);
+
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+    // No step of the connection is heard once the robot is gone.
+    let heard = followed.connection.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(followed.connection.lock().unwrap().len(), heard);
+}
+
+#[test]
+fn the_playback_hold_and_connection_entry_points_refuse_null_arguments() {
+    let (robot, _transport) = connected();
+    unsafe {
+        assert_eq!(
+            reactor_robot_execute(ptr::null_mut(), Some(play_row), ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_execute(robot, None, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_on_hold(ptr::null_mut(), None, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_on_connection(ptr::null_mut(), None, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        // Null stops delivery.
+        assert_eq!(
+            reactor_robot_on_hold(robot, None, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_robot_on_connection(robot, None, ptr::null_mut()),
+            REACTOR_ROBOT_OK
         );
         assert_eq!(reactor_robot_destroy(robot), 0);
     }

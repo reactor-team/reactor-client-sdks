@@ -343,6 +343,9 @@ ROBOT_FUNCTIONS = (
     "reactor_capture_free",
     "reactor_robot_send",
     "reactor_robot_on_actions",
+    "reactor_robot_execute",
+    "reactor_robot_on_hold",
+    "reactor_robot_on_connection",
     "reactor_robot_destroy",
     "reactor_robot_session_id",
     "reactor_robot_media_received",
@@ -432,6 +435,24 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     lib.reactor_robot_on_actions.argtypes = [
         ctypes.c_void_p,  # robot
         ctypes.c_void_p,  # callback (ROBOT_ON_ACTIONS_FN, NULL = stop delivery)
+        ctypes.c_void_p,  # user_data
+    ]
+    lib.reactor_robot_execute.restype = ctypes.c_int
+    lib.reactor_robot_execute.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_void_p,  # callback (ROBOT_EXECUTE_FN, not NULL)
+        ctypes.c_void_p,  # user_data
+    ]
+    lib.reactor_robot_on_hold.restype = ctypes.c_int
+    lib.reactor_robot_on_hold.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_void_p,  # callback (ROBOT_ON_HOLD_FN, NULL = stop delivery)
+        ctypes.c_void_p,  # user_data
+    ]
+    lib.reactor_robot_on_connection.restype = ctypes.c_int
+    lib.reactor_robot_on_connection.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_void_p,  # callback (ROBOT_ON_CONNECTION_FN, NULL = stop delivery)
         ctypes.c_void_p,  # user_data
     ]
     # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
@@ -888,6 +909,69 @@ class ReactorRobotActions(ctypes.Structure):
 
 # (const ReactorRobotActions*, void*) -> void
 ROBOT_ON_ACTIONS_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotActions), ctypes.c_void_p)
+
+
+class ReactorRobotActionRow(ctypes.Structure):
+    """One row of a chunk, as `reactor_robot_execute` hands it over when due.
+
+    Borrowed for the duration of the callback: `values` is invalid once the
+    callback returns.
+    """
+
+    _fields_ = [
+        ("step", ctypes.c_uint64),
+        ("index", ctypes.c_size_t),
+        ("rows", ctypes.c_size_t),
+        ("values", ctypes.POINTER(ctypes.c_double)),  # `columns` values
+        ("columns", ctypes.c_size_t),
+        ("due_us", ctypes.c_int64),
+        ("capture_time_us", ctypes.c_int64),
+        ("dt_ms", ctypes.c_double),
+        ("episode_id", ctypes.c_uint64),  # 0 when the model runs no episodes
+    ]
+
+
+# (const ReactorRobotActionRow*, void*) -> void
+ROBOT_EXECUTE_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotActionRow), ctypes.c_void_p)
+
+
+class ReactorRobotHold(ctypes.Structure):
+    """A hold as it started, as `reactor_robot_on_hold` hands it over.
+
+    Borrowed for the duration of the callback.
+    """
+
+    _fields_ = [
+        ("reason", ctypes.c_char_p),
+        ("since_us", ctypes.c_int64),
+        ("last_step", ctypes.c_int64),  # -1 when no chunk came before it
+        ("detail", ctypes.c_char_p),  # or NULL
+    ]
+
+
+# (const ReactorRobotHold*, void*) -> void
+ROBOT_ON_HOLD_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotHold), ctypes.c_void_p)
+
+
+class ReactorRobotConnectionEvent(ctypes.Structure):
+    """A step of the robot's connection, as `reactor_robot_on_connection`
+    hands it over.
+
+    Borrowed for the duration of the callback.
+    """
+
+    _fields_ = [
+        ("state", ctypes.c_char_p),
+        ("attempt", ctypes.c_uint32),
+        ("session_id", ctypes.c_char_p),  # or NULL
+        ("detail", ctypes.c_char_p),  # or NULL
+    ]
+
+
+# (const ReactorRobotConnectionEvent*, void*) -> void
+ROBOT_ON_CONNECTION_FN = ctypes.CFUNCTYPE(
+    None, ctypes.POINTER(ReactorRobotConnectionEvent), ctypes.c_void_p
+)
 
 
 class ReactorRobotFrame(ctypes.Structure):

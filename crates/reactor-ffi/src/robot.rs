@@ -28,6 +28,13 @@
 //! kept to the same boundary. The model's fields are set with
 //! [`reactor_robot_set`], and named in the connect's configuration to be set
 //! as it connects.
+//!
+//! A host that has the SDK play the chunks sets [`reactor_robot_execute`],
+//! hears why the robot holds with [`reactor_robot_on_hold`], and follows the
+//! robot's connection with [`reactor_robot_on_connection`]: a robot that
+//! loses its session reconnects on its own, with a backoff, and joins, sets
+//! its fields and publishes its cameras again. These callbacks are kept to
+//! the same boundary as the actions callback.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -37,14 +44,17 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::StreamExt;
+use reactor_core::events::ReactorEvent;
 use reactor_core::http::StaticAuth;
 use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
+use reactor_core::state::ReactorStatus;
 use reactor_robot::{
-    Actions, CameraFrame, CancelToken, Capture, CaptureError, Clock, EpisodeError, EpisodeStart,
-    EpisodeStep, FutureError, Image, Mode, ReaderId, ResultsError, Robot, RobotConfig, RobotError,
-    RunError, RunStats, SendError, SetError,
+    ActionRow, Actions, CameraFrame, CancelToken, Capture, CaptureError, Clock, ConnectionEvent,
+    EpisodeError, EpisodeStart, EpisodeStep, FutureError, Hold, Image, Mode, ReaderId,
+    ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError, RunError, RunStats, SendError,
+    SetError, DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -179,6 +189,19 @@ struct ConnectConfig {
     readers: Vec<String>,
     #[serde(default)]
     set: serde_json::Map<String, serde_json::Value>,
+    /// Missing: the default; null: never hold for `no_actions`.
+    #[serde(default = "default_action_timeout_ms")]
+    action_timeout_ms: Option<u64>,
+    /// Missing or `true`: the default; `false`: never; an object: some of it
+    /// overridden. Read into `reconnect_config` by [`ConnectConfig::parse`].
+    #[serde(default)]
+    reconnect: Option<serde_json::Value>,
+    #[serde(skip)]
+    reconnect_config: Option<ReconnectConfig>,
+}
+
+fn default_action_timeout_ms() -> Option<u64> {
+    Some(DEFAULT_ACTION_TIMEOUT_MS)
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -188,6 +211,40 @@ enum ConnectMode {
     Streamed,
 }
 
+/// The object form of the configuration's `reconnect`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconnectJson {
+    #[serde(default)]
+    initial_ms: Option<u64>,
+    #[serde(default)]
+    max_ms: Option<u64>,
+    #[serde(default)]
+    max_attempts: Option<u32>,
+}
+
+/// How a robot reconnects, from the configuration's `reconnect`: missing or
+/// `true` as [`DEFAULT_RECONNECT`], `false` never, or an object overriding
+/// some of it.
+fn reconnect_config(raw: Option<&serde_json::Value>) -> Result<Option<ReconnectConfig>, String> {
+    match raw {
+        None | Some(serde_json::Value::Bool(true)) => Ok(Some(DEFAULT_RECONNECT)),
+        Some(serde_json::Value::Bool(false)) => Ok(None),
+        Some(object @ serde_json::Value::Object(_)) => {
+            let json: ReconnectJson = serde_json::from_value(object.clone())
+                .map_err(|e| format!("robot config is not valid: reconnect: {e}"))?;
+            Ok(Some(ReconnectConfig {
+                initial_ms: json.initial_ms.unwrap_or(DEFAULT_RECONNECT.initial_ms),
+                max_ms: json.max_ms.unwrap_or(DEFAULT_RECONNECT.max_ms),
+                max_attempts: json.max_attempts,
+            }))
+        }
+        Some(other) => Err(format!(
+            "robot config is not valid: reconnect must be true, false or an object, not {other}"
+        )),
+    }
+}
+
 impl ConnectConfig {
     fn parse(raw: &str) -> Result<ConnectConfig, String> {
         let value: serde_json::Value =
@@ -195,8 +252,9 @@ impl ConnectConfig {
         if !value.is_object() {
             return Err("robot config must be a JSON object".into());
         }
-        let config: ConnectConfig =
+        let mut config: ConnectConfig =
             serde_json::from_value(value).map_err(|e| format!("robot config is not valid: {e}"))?;
+        config.reconnect_config = reconnect_config(config.reconnect.as_ref())?;
         if config.set.keys().any(String::is_empty) {
             return Err("robot config is not valid: a field to set needs a name".into());
         }
@@ -223,6 +281,8 @@ impl ConnectConfig {
             .with_local(self.local)
             .with_mode(mode)
             .with_cameras(self.cameras.iter().cloned())
+            .with_action_timeout_ms(self.action_timeout_ms)
+            .with_reconnect(self.reconnect_config)
     }
 }
 
@@ -396,6 +456,28 @@ fn prepare(
     });
     let reactor = robot.reactor().clone();
     spawn_tracked(&tasks, async move { reactor.run_ice_flush().await });
+    spawn_tracked(&tasks, robot.keep_connected());
+    // Each connection, the first and every reconnect, gets its own heartbeat
+    // and stats reporter; each ends with its connection.
+    let reactor = robot.reactor().clone();
+    let mut events = reactor.subscribe();
+    let per_connection = Arc::clone(&tasks);
+    spawn_tracked(&tasks, async move {
+        while let Some(event) = events.next().await {
+            if matches!(event, ReactorEvent::StatusChanged(ReactorStatus::Ready)) {
+                let heartbeat = Arc::clone(&reactor);
+                spawn_tracked(
+                    &per_connection,
+                    async move { heartbeat.run_heartbeat().await },
+                );
+                let stats = Arc::clone(&reactor);
+                spawn_tracked(
+                    &per_connection,
+                    async move { stats.run_client_stats().await },
+                );
+            }
+        }
+    });
 
     Box::new(ReactorRobot {
         robot,
@@ -405,23 +487,14 @@ fn prepare(
     })
 }
 
-/// The robot of `handle` once its connect ended with `result`: with its
-/// heartbeat and stats reporter running, or its tasks stopped.
+/// The robot of `handle` once its connect ended with `result`: kept, with
+/// the tasks that follow it, or with its tasks stopped.
 fn finish_connect(
     handle: Box<ReactorRobot>,
     result: Result<(), RobotError>,
 ) -> Result<Box<ReactorRobot>, Failure> {
     match result {
-        Ok(()) => {
-            let reactor = handle.robot.reactor().clone();
-            spawn_tracked(&handle.tasks, async move { reactor.run_heartbeat().await });
-            let reactor = handle.robot.reactor().clone();
-            spawn_tracked(
-                &handle.tasks,
-                async move { reactor.run_client_stats().await },
-            );
-            Ok(handle)
-        }
+        Ok(()) => Ok(handle),
         Err(error) => {
             // Connect already disconnected the robot; what is left is its tasks.
             stop_tasks(&handle.tasks);
@@ -446,10 +519,16 @@ pub(crate) fn stop_tasks(tasks: &TaskSet) {
 /// `mode` (`"streamed"`, the default and only mode), `readers` (the cameras
 /// the host gives a reader with [`reactor_robot_camera`] once connected;
 /// each must be a camera the robot publishes, or the connect fails with
-/// `REACTOR_ROBOT_UNKNOWN_CAMERA`), and `set` (an object of the model's
+/// `REACTOR_ROBOT_UNKNOWN_CAMERA`), `set` (an object of the model's
 /// fields to set as the robot connects, each as its `set_<field>` command,
 /// and again at every connect; one the model refuses fails the connect with
-/// `REACTOR_ROBOT_CORE_ERROR`). An unknown key is refused.
+/// `REACTOR_ROBOT_CORE_ERROR`), `action_timeout_ms` (how long the robot
+/// waits for its next chunk before it holds with `no_actions`; default 1000,
+/// null never), and `reconnect` (`true`, the default: reconnect once the
+/// session is lost, 250 ms before the first attempt, doubling up to 5 s, for
+/// as long as it takes; `false`: never; or an object of `initial_ms`,
+/// `max_ms` and `max_attempts` overriding some of that). An unknown key is
+/// refused.
 ///
 /// The connect runs on this library's threads: it starts a session, waits
 /// until it is ready, joins it as `robot` and publishes the cameras, trying
@@ -1491,6 +1570,263 @@ pub unsafe extern "C" fn reactor_robot_on_actions(
             return;
         };
         callback(&raw, user_data as *mut c_void);
+    });
+    REACTOR_ROBOT_OK
+}
+
+/// One row of a chunk, handed to the callback set with
+/// [`reactor_robot_execute`] when it is due.
+///
+/// Borrowed for the duration of the callback: `values` is invalid once the
+/// callback returns, so copy what you keep.
+#[repr(C)]
+pub struct ReactorRobotActionRow {
+    /// The step of the chunk, counted from 0 in the session.
+    pub step: u64,
+    /// The row's index in its chunk, from 0.
+    pub index: usize,
+    /// How many rows the chunk has.
+    pub rows: usize,
+    /// The row's `columns` values.
+    pub values: *const f64,
+    /// Values in the row; at least one.
+    pub columns: usize,
+    /// When the row is due, in microseconds on the robot's clock: the chunk's
+    /// `capture_time_us` plus `index * dt_ms`.
+    pub due_us: i64,
+    /// The stamp of the capture the chunk's step observed.
+    pub capture_time_us: i64,
+    /// Milliseconds between two consecutive rows.
+    pub dt_ms: f64,
+    /// The episode the step ran in, from 1 in the session; 0 from a model
+    /// that runs no episodes.
+    pub episode_id: u64,
+}
+
+/// The callback each row is handed to.
+pub type ReactorRobotExecuteFn = unsafe extern "C" fn(*const ReactorRobotActionRow, *mut c_void);
+
+/// A hold, as it started, handed to the callback set with
+/// [`reactor_robot_on_hold`].
+///
+/// Borrowed for the duration of the callback: copy the strings you keep.
+#[repr(C)]
+pub struct ReactorRobotHold {
+    /// Why: `no_actions`, `actions_failed`, `disconnected`, `episode_ended`
+    /// or `policy_disabled`.
+    pub reason: *const c_char,
+    /// When it started, in microseconds on the robot's clock.
+    pub since_us: i64,
+    /// The step of the newest chunk handed on in the connection before the
+    /// hold, or -1 when none was.
+    pub last_step: i64,
+    /// What the reason came with, for a person to read, or null.
+    pub detail: *const c_char,
+}
+
+/// The callback each hold is handed to.
+pub type ReactorRobotOnHoldFn = unsafe extern "C" fn(*const ReactorRobotHold, *mut c_void);
+
+/// A step of the robot's connection, handed to the callback set with
+/// [`reactor_robot_on_connection`].
+///
+/// Borrowed for the duration of the callback: copy the strings you keep.
+#[repr(C)]
+pub struct ReactorRobotConnectionEvent {
+    /// Where the connection stands: `connected`, `disconnected`,
+    /// `reconnecting`, `reconnected` or `failed`.
+    pub state: *const c_char,
+    /// The reconnect attempt, from 1 since the connection was lost; 0 for
+    /// `connected` and `disconnected`.
+    pub attempt: u32,
+    /// The session the robot is connected to, or lost; null when none.
+    pub session_id: *const c_char,
+    /// For a person to read, or null.
+    pub detail: *const c_char,
+}
+
+/// The callback each step of the connection is handed to.
+pub type ReactorRobotOnConnectionFn =
+    unsafe extern "C" fn(*const ReactorRobotConnectionEvent, *mut c_void);
+
+/// `text` as a C string, with any NUL dropped.
+fn c_string(text: &str) -> CString {
+    CString::new(text.replace('\0', "")).unwrap_or_default()
+}
+
+/// Set the callback that plays the policy's actions, one row at a time,
+/// each when it is due on the robot's clock, replacing the one set before.
+///
+/// Row `i` of a chunk is due at the chunk's `capture_time_us` plus
+/// `i * dt_ms`. A row whose time passed before it could play is skipped; a
+/// chunk of a later step replaces the rows not yet played of the one before;
+/// a chunk of a step that is not after the newest is ignored. The callback
+/// runs on one thread of the SDK, never the caller's nor the one the actions
+/// callback runs on, one row at a time, in order: it should hand the row to
+/// the robot and return. It plays the same chunks the actions callback
+/// receives, each before that callback runs. Once every row of a chunk was
+/// reached, the robot reports to the model how many played, with
+/// `executed {step, rows}`, when its role may send it. The rows still queued
+/// are dropped when the connection is lost.
+///
+/// Every callback set, and its `user_data`, stays callable until
+/// [`reactor_robot_destroy`] returns 0.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `callback`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `user_data` must be safe to use from
+/// the SDK's thread.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_execute(
+    robot: *mut ReactorRobot,
+    callback: Option<ReactorRobotExecuteFn>,
+    user_data: *mut c_void,
+) -> c_int {
+    let (Some(robot), Some(callback)) = (robot.as_ref(), callback) else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    let gate = Arc::clone(&robot.gate);
+    let user_data = UserData(user_data as usize);
+    robot.robot.execute(move |row: ActionRow| {
+        let values = row.values();
+        let raw = ReactorRobotActionRow {
+            step: row.step(),
+            index: row.index,
+            rows: row.actions.chunk.rows(),
+            values: values.as_ptr(),
+            columns: values.len(),
+            due_us: row.due_us,
+            capture_time_us: row.actions.capture_time_us,
+            dt_ms: row.actions.dt_ms,
+            episode_id: row.actions.episode_id.unwrap_or(0),
+        };
+        let Some(_admitted) = gate.enter() else {
+            return;
+        };
+        // SAFETY: the host vouched for the callback and its user_data until
+        // destroy, which the gate keeps.
+        unsafe { callback(&raw, user_data.0 as *mut c_void) };
+    });
+    REACTOR_ROBOT_OK
+}
+
+/// Set the callback that hears of each time the robot holds, replacing the
+/// one set before; null stops delivery.
+///
+/// A hold starts when the robot is left without fresh actions: no chunk
+/// within `action_timeout_ms`, a step the policy failed, the session no
+/// longer ready, the running episode's end, or an operator turning the
+/// policy off. The callback is called once per hold, with the reason it
+/// started for; the hold ends at the next chunk. It runs on one thread of the
+/// SDK, never the caller's nor the one the actions callback runs on, one call
+/// at a time; it should bring the robot to rest and return.
+///
+/// Every callback set, and its `user_data`, stays callable until
+/// [`reactor_robot_destroy`] returns 0.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `user_data` must be safe to use from
+/// the SDK's thread.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_on_hold(
+    robot: *mut ReactorRobot,
+    callback: Option<ReactorRobotOnHoldFn>,
+    user_data: *mut c_void,
+) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    let gate = Arc::clone(&robot.gate);
+    let user_data = UserData(user_data as usize);
+    robot.robot.on_hold(move |hold: Hold| {
+        let Some(callback) = callback else {
+            return;
+        };
+        let reason = c_string(hold.reason.as_str());
+        let detail = hold.detail.as_deref().map(c_string);
+        let raw = ReactorRobotHold {
+            reason: reason.as_ptr(),
+            since_us: hold.since_us,
+            last_step: hold
+                .last_step
+                .and_then(|s| i64::try_from(s).ok())
+                .unwrap_or(-1),
+            detail: detail.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+        };
+        let Some(_admitted) = gate.enter() else {
+            return;
+        };
+        // SAFETY: as for the row callback.
+        unsafe { callback(&raw, user_data.0 as *mut c_void) };
+    });
+    REACTOR_ROBOT_OK
+}
+
+/// Set the callback that hears of each step of the robot's connection,
+/// replacing the one set before; null stops delivery.
+///
+/// A robot whose session stops being ready while it is connected holds with
+/// `disconnected`, and reconnects as its configuration's `reconnect` says:
+/// it resumes the same session, or starts a new one when the runtime no
+/// longer keeps it, and joins, sets its fields and publishes its cameras
+/// again. The frames it had queued are dropped, so the first frame each
+/// camera sends on the new connection is a keyframe of a fresh capture. The
+/// callback hears `disconnected`, then `reconnecting` before each attempt,
+/// and `reconnected` once back, or `failed` when the robot gave up and is
+/// disconnected. It runs on one thread of the SDK, never the caller's nor the
+/// one the actions callback runs on, one call at a time, in order. The first
+/// connect's `connected` is told as the robot is handed out, so a callback
+/// set after may not hear it.
+///
+/// Every callback set, and its `user_data`, stays callable until
+/// [`reactor_robot_destroy`] returns 0.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `user_data` must be safe to use from
+/// the SDK's thread.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_on_connection(
+    robot: *mut ReactorRobot,
+    callback: Option<ReactorRobotOnConnectionFn>,
+    user_data: *mut c_void,
+) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    let gate = Arc::clone(&robot.gate);
+    let user_data = UserData(user_data as usize);
+    robot.robot.on_connection(move |event: ConnectionEvent| {
+        let Some(callback) = callback else {
+            return;
+        };
+        let state = c_string(event.state.as_str());
+        let session_id = event.session_id.as_deref().map(c_string);
+        let detail = event.detail.as_deref().map(c_string);
+        let raw = ReactorRobotConnectionEvent {
+            state: state.as_ptr(),
+            attempt: event.attempt,
+            session_id: session_id.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            detail: detail.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+        };
+        let Some(_admitted) = gate.enter() else {
+            return;
+        };
+        // SAFETY: as for the row callback.
+        unsafe { callback(&raw, user_data.0 as *mut c_void) };
     });
     REACTOR_ROBOT_OK
 }
