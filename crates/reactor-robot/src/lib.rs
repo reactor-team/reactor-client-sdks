@@ -51,6 +51,11 @@
 //! against the model as the robot connects, and the fields sent at every
 //! connect ([`registry`](crate::registry)).
 //!
+//! A robot whose model steps on request, in [`Mode::Stepped`], sends each
+//! capture as one step request: its frames and its state under its stamp,
+//! with at most one step in flight and the newest capture waiting for it in
+//! a slot of one, replacing an older one there ([`stepped`](crate::stepped)).
+//!
 //! A robot that plays the chunks as they come has the SDK play them with
 //! [`Robot::execute`]: each row handed on when it is due on the robot's
 //! clock, `dt_ms` apart from the capture it answers, late rows skipped, and
@@ -111,6 +116,7 @@ pub mod robot;
 pub mod run;
 pub mod send;
 pub mod status;
+pub mod stepped;
 
 pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
@@ -152,3 +158,4 @@ pub use robot::{Robot, RobotError, SendObservationError, CONNECT_RETRY};
 pub use run::{CameraFrame, ReaderId, ReaderStats, Readers, RunError, RunHandle, RunStats};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};
+pub use stepped::{observe_command, Slotted, StepDone, StepDriver, StepSink, StepStats, Stepper};

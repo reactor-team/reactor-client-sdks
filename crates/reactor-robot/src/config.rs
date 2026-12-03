@@ -15,12 +15,18 @@ pub enum Mode {
     /// observation it has.
     #[default]
     Streamed,
+    /// The model runs its policy once per step request, on the capture the
+    /// request carries: each [`Robot::send`](crate::Robot::send) is one, with
+    /// at most one step in flight and the newest capture waiting for it
+    /// ([`stepped`](crate::stepped)).
+    Stepped,
 }
 
 impl Mode {
     fn generation(self) -> GenerationMode {
         match self {
             Mode::Streamed => GenerationMode::Streamed,
+            Mode::Stepped => GenerationMode::Stepped,
         }
     }
 }
@@ -34,7 +40,8 @@ pub struct RobotConfig {
     pub api_url: String,
     /// The model to start a session of.
     pub model: String,
-    /// How the model generates. Only [`Mode::Streamed`] for now.
+    /// How the model generates: [`Mode::Streamed`], the default, or
+    /// [`Mode::Stepped`].
     pub mode: Mode,
     /// The cameras this robot publishes, by track name. Each must be a video
     /// input the model declares. Empty, the default, publishes every video
@@ -146,6 +153,15 @@ mod tests {
         assert!(options.local);
         assert_eq!(options.api_url, "http://localhost:8080");
         assert_eq!(options.model_name, "robot-echo");
+    }
+
+    #[test]
+    fn a_stepped_robot_asks_for_a_stepped_session() {
+        let options = RobotConfig::new("http://localhost", "m")
+            .with_mode(Mode::Stepped)
+            .reactor_options();
+        assert_eq!(options.generation, GenerationMode::Stepped);
+        assert!(!options.auto_resume_tracks);
     }
 
     #[test]
