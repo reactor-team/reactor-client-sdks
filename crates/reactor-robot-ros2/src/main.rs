@@ -5,8 +5,11 @@
 //! cameras it lists. It subscribes to each camera's topic and sends their
 //! images as captures, each stamped from the images' `header.stamp`
 //! ([`cameras`]), and puts into each capture the state its state topics
-//! gave nearest its stamp ([`state`]). It keeps the robot connected, reconnecting as the SDK
-//! does, until it is interrupted (Ctrl-C), then disconnects it.
+//! gave nearest its stamp ([`state`]). It publishes the policy's actions, and
+//! the robot's holds, on the topic its `actions` section names, as a joint
+//! trajectory or as JSON ([`actions`]). It keeps the robot connected,
+//! reconnecting as the SDK does, until it is interrupted (Ctrl-C), then
+//! disconnects it.
 //!
 //! The node comes with the `ros` feature, built against the ROS 2
 //! distribution sourced in the environment. Without it the bridge does the
@@ -18,6 +21,10 @@
 //! cannot start or its robot cannot connect, and 2 for a command line it
 //! cannot read.
 
+// Without the node, no topic takes the actions: what publishes them is built
+// and tested all the same.
+#[cfg_attr(not(feature = "ros"), allow(dead_code))]
+mod actions;
 // Without the node, nothing delivers a camera's messages: what reads them
 // is built and tested all the same.
 #[cfg_attr(not(feature = "ros"), allow(dead_code))]
@@ -33,6 +40,7 @@ use std::sync::{mpsc, Arc};
 
 use reactor_ffi::robot::{block_on, connect, ReactorRobot};
 
+use crate::actions::ActionsBridge;
 use crate::cameras::{CameraHub, CaptureLoop};
 use crate::config::BridgeConfig;
 use crate::state::StateHub;
@@ -103,6 +111,13 @@ fn run(path: &std::path::Path) -> ExitCode {
         Err((_, message)) => return failed(&format!("could not connect: {message}")),
     };
     log_connected(&handle);
+    let actions = match start_actions(&config, &mut node, &handle) {
+        Ok(actions) => actions,
+        Err(message) => {
+            handle.close();
+            return failed(&message);
+        }
+    };
     let captures = match start_cameras(&config, &mut node, &handle) {
         Ok(captures) => captures,
         Err(message) => {
@@ -130,8 +145,43 @@ fn run(path: &std::path::Path) -> ExitCode {
             log::info!("state {topic:?}: {state:?}");
         }
     }
+    if let Some(actions) = actions {
+        log::info!("actions: {:?}", actions.stats());
+    }
     handle.close();
     ExitCode::SUCCESS
+}
+
+/// Publishes the policy's actions, and the robot's holds, as the `actions`
+/// section says; `None` when there is none.
+fn start_actions(
+    config: &BridgeConfig,
+    node: &mut node::Node,
+    handle: &ReactorRobot,
+) -> Result<Option<Arc<ActionsBridge>>, String> {
+    let Some(section) = &config.actions else {
+        log::info!("no actions section: the policy's actions are not published");
+        return Ok(None);
+    };
+    let publish = node
+        .publisher(&section.topic, section.ros_type())
+        .map_err(|message| format!("could not publish the actions: {message}"))?;
+    log::info!(
+        "actions: publishing on {} ({})",
+        section.topic,
+        section.ros_type()
+    );
+    let bridge = Arc::new(ActionsBridge::new(section.clone(), publish));
+    let robot = handle.robot();
+    let (chunks, clock) = (Arc::clone(&bridge), robot.clock());
+    // A refusal is logged and counted by the bridge.
+    robot.on_actions(move |actions| drop(chunks.chunk(&actions, clock.now_us())));
+    let holds = Arc::clone(&bridge);
+    robot.on_hold(move |hold| {
+        log::info!("holding: {}", hold.reason);
+        holds.hold(&hold);
+    });
+    Ok(Some(bridge))
 }
 
 /// The cameras, the state topics, and the loop that sends their captures.
@@ -197,13 +247,14 @@ fn interrupt_channel() -> mpsc::Receiver<()> {
 #[cfg(feature = "ros")]
 mod node {
     use std::sync::mpsc::{Receiver, TryRecvError};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use futures::executor::LocalPool;
     use futures::task::LocalSpawnExt;
     use futures::StreamExt;
 
+    use crate::actions::Publish;
     use crate::cameras::{ros_type, CameraHub};
     use crate::config::{BridgeConfig, CameraEntry, StateEntry};
     use crate::state::StateHub;
@@ -312,6 +363,24 @@ mod node {
             Ok(())
         }
 
+        /// A publisher on `topic` of messages of `kind`, given as JSON, with
+        /// the default QoS: reliable, as a controller's command topic is.
+        pub fn publisher(&mut self, topic: &str, kind: &str) -> Result<Publish, String> {
+            let publisher = self
+                .node
+                .create_publisher_untyped(topic, kind, r2r::QosProfile::default())
+                .map_err(|e| format!("{topic}: {e}"))?;
+            // Published from the SDK's threads, one at a time.
+            let publisher = Mutex::new(publisher);
+            Ok(Box::new(move |message| {
+                publisher
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .publish(message)
+                    .map_err(|e| e.to_string())
+            }))
+        }
+
         /// Runs the node's executor, and the subscriptions it feeds, until
         /// `interrupted` receives, or its sender is gone.
         pub fn spin_until(&mut self, interrupted: &Receiver<()>) {
@@ -329,6 +398,7 @@ mod node {
     use std::sync::mpsc::Receiver;
     use std::sync::Arc;
 
+    use crate::actions::Publish;
     use crate::cameras::CameraHub;
     use crate::config::{BridgeConfig, CameraEntry, StateEntry};
     use crate::state::StateHub;
@@ -350,6 +420,12 @@ mod node {
         ) -> Result<(), String> {
             log::warn!("built without the `ros` feature: no camera topic is read");
             Ok(())
+        }
+
+        /// A publisher that publishes nothing: no topic takes the actions.
+        pub fn publisher(&mut self, topic: &str, _: &str) -> Result<Publish, String> {
+            log::warn!("built without the `ros` feature: nothing is published on {topic}");
+            Ok(Box::new(|_| Ok(())))
         }
 
         /// Subscribes to nothing: no state topic delivers a message.

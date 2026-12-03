@@ -21,6 +21,11 @@
 //!     fields: [name, position, velocity] # the fields copied (default below)
 //!     key: arm                         # under state.arm; by default, at the top
 //!     max_skew_ms: 100                 # the default: how far from a capture
+//! actions:                             # where the policy's actions go
+//!   publish: joint_trajectory          # joint_trajectory (the default) or json
+//!   topic: /arm_controller/joint_trajectory # required
+//!   joints: [shoulder, elbow, wrist]   # the columns sent (default: every one)
+//!   on_hold: hold                      # hold (the default) or stop
 //! ```
 //!
 //! Every key outside these is refused, so a misspelt one fails at startup
@@ -58,6 +63,9 @@ pub struct BridgeConfig {
     /// [`state`](crate::state).
     #[serde(default)]
     pub state: Vec<StateEntry>,
+    /// Where the policy's actions are published; none, the default, publishes
+    /// none. See [`actions`](crate::actions).
+    pub actions: Option<ActionsSection>,
 }
 
 /// The `reactor` section: the model and where its session is started.
@@ -168,6 +176,68 @@ pub struct StateEntry {
     pub max_skew_ms: f64,
 }
 
+/// How the policy's actions are published.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionsFormat {
+    /// Each chunk as a `trajectory_msgs/msg/JointTrajectory` of positions,
+    /// for a ros2_control joint trajectory controller. The default.
+    #[default]
+    JointTrajectory,
+    /// Each chunk, and each hold, as JSON in a `std_msgs/msg/String`, for a
+    /// node of the host's own to act on.
+    Json,
+}
+
+/// What a joint trajectory does when the robot holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnHold {
+    /// Publish nothing: the controller plays out the trajectory it has and
+    /// keeps the last point. The default.
+    #[default]
+    Hold,
+    /// Publish an empty trajectory, which a joint trajectory controller
+    /// takes as stopping where the joints are now.
+    Stop,
+}
+
+/// The `actions` section: where, and as what, the policy's actions go.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionsSection {
+    /// The message the actions are published as,
+    /// [`ActionsFormat::JointTrajectory`] by default.
+    #[serde(default)]
+    pub publish: ActionsFormat,
+    /// The ROS 2 topic they are published on.
+    pub topic: String,
+    /// The joints of a trajectory, each the name of a column of the chunk,
+    /// in the order sent; by default, every column, by the names the policy
+    /// gives. A policy that names no column needs them listed, one per
+    /// column, in the chunk's order. Only for a joint trajectory.
+    pub joints: Option<Vec<String>>,
+    /// What a joint trajectory does when the robot holds, [`OnHold::Hold`]
+    /// by default. Only for a joint trajectory: JSON publishes every hold.
+    pub on_hold: Option<OnHold>,
+}
+
+/// The type of the messages a joint trajectory is published as.
+pub const JOINT_TRAJECTORY_TYPE: &str = "trajectory_msgs/msg/JointTrajectory";
+
+/// The type of the messages JSON is published as.
+pub const STRING_TYPE: &str = "std_msgs/msg/String";
+
+impl ActionsSection {
+    /// The ROS 2 type of the messages published.
+    pub fn ros_type(&self) -> &'static str {
+        match self.publish {
+            ActionsFormat::JointTrajectory => JOINT_TRAJECTORY_TYPE,
+            ActionsFormat::Json => STRING_TYPE,
+        }
+    }
+}
+
 fn default_state_type() -> String {
     JOINT_STATE_TYPE.to_owned()
 }
@@ -230,7 +300,9 @@ impl BridgeConfig {
     /// capture trigger that is not one of the cameras, or set with a rate,
     /// or a state entry without a topic or a type, with an empty or repeated
     /// field or key, with a skew not above zero, or whose fields or key land
-    /// on a key of the state another entry writes.
+    /// on a key of the state another entry writes, or an actions section
+    /// without a topic, with an empty or repeated joint, or with joints or
+    /// `on_hold` for JSON.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: BridgeConfig = serde_yaml::from_str(text)?;
         config.check()?;
@@ -293,7 +365,43 @@ impl BridgeConfig {
                 ));
             }
         }
-        self.check_state()
+        self.check_state()?;
+        self.check_actions()
+    }
+
+    fn check_actions(&self) -> Result<(), ConfigError> {
+        let invalid = |message: String| Err(ConfigError::Invalid(message));
+        let Some(actions) = &self.actions else {
+            return Ok(());
+        };
+        if actions.topic.is_empty() {
+            return invalid("actions.topic is empty".into());
+        }
+        if actions.publish == ActionsFormat::Json {
+            if actions.joints.is_some() {
+                return invalid("actions.joints is for a joint trajectory, not json".into());
+            }
+            if actions.on_hold.is_some() {
+                return invalid(
+                    "actions.on_hold is for a joint trajectory: json publishes every hold".into(),
+                );
+            }
+        }
+        if let Some(joints) = &actions.joints {
+            if joints.is_empty() {
+                return invalid("actions.joints is empty".into());
+            }
+            let mut seen = HashSet::new();
+            for joint in joints {
+                if joint.is_empty() {
+                    return invalid("actions.joints has an empty joint".into());
+                }
+                if !seen.insert(joint.as_str()) {
+                    return invalid(format!("actions.joints lists {joint:?} twice"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks the state entries, and that no two of them write one key of
@@ -539,6 +647,57 @@ state:
     }
 
     #[test]
+    fn actions_are_a_joint_trajectory_that_holds_by_default() {
+        let actions = |section: &str| format!("reactor:\n  model: m\nactions:\n{section}");
+        let config = BridgeConfig::parse(&actions("  topic: /arm/joint_trajectory\n")).unwrap();
+        assert_eq!(
+            config.actions,
+            Some(ActionsSection {
+                publish: ActionsFormat::JointTrajectory,
+                topic: "/arm/joint_trajectory".into(),
+                joints: None,
+                on_hold: None,
+            })
+        );
+        assert_eq!(config.actions.unwrap().ros_type(), JOINT_TRAJECTORY_TYPE);
+
+        let config =
+            BridgeConfig::parse(&actions("  topic: /t\n  joints: [a, b]\n  on_hold: stop\n"))
+                .unwrap()
+                .actions
+                .unwrap();
+        assert_eq!(config.joints, Some(vec!["a".into(), "b".into()]));
+        assert_eq!(config.on_hold, Some(OnHold::Stop));
+
+        let json = BridgeConfig::parse(&actions("  publish: json\n  topic: /t\n"))
+            .unwrap()
+            .actions
+            .unwrap();
+        assert_eq!(json.ros_type(), STRING_TYPE);
+    }
+
+    #[test]
+    fn an_actions_section_is_checked() {
+        let actions = |section: &str| format!("reactor:\n  model: m\nactions:\n{section}");
+        assert!(error_of(&actions("  joints: [a]\n")).contains("topic"));
+        assert!(error_of(&actions("  topic: \"\"\n")).contains("actions.topic is empty"));
+        assert!(error_of(&actions("  topic: /t\n  joints: []\n")).contains("joints is empty"));
+        assert!(error_of(&actions("  topic: /t\n  joints: [a, \"\"]\n")).contains("empty joint"));
+        assert!(error_of(&actions("  topic: /t\n  joints: [a, a]\n")).contains("twice"));
+        assert!(error_of(&actions("  topic: /t\n  on_hold: brake\n")).contains("brake"));
+        assert!(error_of(&actions("  topic: /t\n  publish: twist\n")).contains("twist"));
+        assert!(
+            error_of(&actions("  publish: json\n  topic: /t\n  joints: [a]\n"))
+                .contains("not json")
+        );
+        assert!(
+            error_of(&actions("  publish: json\n  topic: /t\n  on_hold: stop\n"))
+                .contains("every hold")
+        );
+        assert!(error_of(&actions("  topic: /t\n  topc: /u\n")).contains("topc"));
+    }
+
+    #[test]
     fn a_camera_reads_raw_images_unless_it_says_compressed() {
         let config = BridgeConfig::parse(FULL).unwrap();
         assert_eq!(config.cameras[0].kind, ImageType::Image);
@@ -559,6 +718,7 @@ state:
         assert_eq!(config.node.namespace, "");
         assert!(config.cameras.is_empty());
         assert!(config.state.is_empty());
+        assert_eq!(config.actions, None);
         assert_eq!(config.capture, CaptureSection::default());
     }
 
