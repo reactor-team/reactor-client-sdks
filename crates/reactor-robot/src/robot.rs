@@ -57,7 +57,7 @@ use crate::actions::{Actions, ActionsDelivery};
 use crate::capture::{Capture, CaptureError, Image};
 use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
-use crate::config::RobotConfig;
+use crate::config::{Mode, RobotConfig};
 use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeResult, EpisodeStart};
 use crate::execute::{ActionRow, Executor, PlaybackStats};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
@@ -71,6 +71,7 @@ use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::run::{self, CameraFrame, Readers, RunError, RunHandle, RunStats};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
+use crate::stepped::{Slotted, StepDone, StepStats, Stepper};
 
 /// Why a [`Robot`] did not connect.
 ///
@@ -207,6 +208,9 @@ pub struct Robot {
     connection: ConnectionDelivery,
     /// Whether the robot wants its connection, and the reconnect running.
     link: Link,
+    /// In [`Mode::Stepped`], the step in flight and the capture waiting for
+    /// it.
+    stepper: Stepper,
 }
 
 impl Robot {
@@ -239,6 +243,7 @@ impl Robot {
             holds,
             connection: ConnectionDelivery::start(),
             link: Link::default(),
+            stepper: Stepper::new(),
         }
     }
 
@@ -288,6 +293,13 @@ impl Robot {
     /// frame sent to a full queue drops the oldest one waiting, counted in
     /// [`Robot::send_stats`].
     ///
+    /// In [`Mode::Stepped`] the capture is one step request instead: its
+    /// frames, stamped as above, and its state as the request's `observe`
+    /// call. At most one step is in flight: a capture sent meanwhile waits in
+    /// a slot of one, and replaces, unsent, one already waiting there; the
+    /// steps run on [`Robot::keep_stepping`], and [`Robot::step_stats`]
+    /// counts them ([`stepped`](crate::stepped)). Never waits either.
+    ///
     /// Returns the [`PendingActions`] of the capture: the first actions the
     /// policy computes from it, to await, to block on with
     /// [`PendingActions::result`], or to drop when the robot takes its
@@ -318,6 +330,21 @@ impl Robot {
         let capture_time_us = capture.capture_time_us();
         // Noted before anything leaves, so no answer can come first.
         let pending = self.actions.pending().register(capture_time_us);
+        if self.config.mode == Mode::Stepped {
+            drop(guard);
+            self.holds.sent();
+            let slotted = self.stepper.submit(capture);
+            if let Slotted::Replaced {
+                replaced_capture_time_us,
+            } = slotted
+            {
+                log::debug!(
+                    "capture {replaced_capture_time_us} us replaced in the step slot by capture \
+                     {capture_time_us} us"
+                );
+            }
+            return Ok(pending);
+        }
         let (frames, state) = capture.into_parts();
         for frame in frames {
             queues.enqueue(frame);
@@ -787,6 +814,47 @@ impl Robot {
         }
     }
 
+    /// The future that runs a stepped robot's steps, for the host to spawn
+    /// once on its async runtime, next to [`Robot::keep_connected`]; in
+    /// [`Mode::Streamed`] it has nothing to do, and ends at once.
+    ///
+    /// It takes the capture [`Robot::send`] left in the step slot, sends it
+    /// as a step request, waits for the step's result, then takes the next,
+    /// one step at a time ([`stepped`](crate::stepped)). A step that fails,
+    /// refused by the model or lost with the connection, is logged, and the
+    /// next capture steps all the same. Without it running, no step runs.
+    ///
+    /// The future ends once the robot is dropped; it holds the robot's core
+    /// client, not the robot.
+    pub fn keep_stepping(&self) -> impl Future<Output = ()> + Send + 'static {
+        let stepped = self.config.mode == Mode::Stepped;
+        let driver = self.stepper.driver();
+        let reactor = Arc::clone(&self.reactor);
+        async move {
+            if !stepped {
+                return;
+            }
+            let done: StepDone = Box::new(|capture_time_us, outcome| match outcome {
+                Ok(output) => log::debug!(
+                    "step {} of capture {capture_time_us} us took {:.3} s",
+                    output.step,
+                    output.elapsed
+                ),
+                Err(error) => {
+                    log::warn!("the step of capture {capture_time_us} us failed: {error}")
+                }
+            });
+            driver.drive(&reactor, done).await;
+        }
+    }
+
+    /// What the steps of a stepped robot have done since it was created: the
+    /// captures sent, those replaced in the slot, and the steps started,
+    /// completed and failed. All zero in [`Mode::Streamed`].
+    pub fn step_stats(&self) -> StepStats {
+        self.stepper.stats()
+    }
+
     /// Reconnects while the robot wants its connection and its session is
     /// not ready; returns once it is back, gave up, or was disconnected.
     async fn recover(&self, events: &mut UnboundedReceiver<ReactorEvent>) {
@@ -914,9 +982,11 @@ impl Robot {
     /// Drops what a lost connection held: the frames queued for its
     /// encoders, so the first frame of the next connection is a keyframe of a
     /// fresh capture; its role; its clock offset; the captures waiting for
-    /// their actions; and the rows not played yet.
+    /// their actions; the capture waiting for a step; and the rows not
+    /// played yet.
     fn drop_connection(&self) {
         self.queues.lock().unwrap().take();
+        self.stepper.clear();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().take();
         self.actions.pending().disconnect();
@@ -1334,6 +1404,7 @@ impl Robot {
         self.link.release();
         self.stop();
         self.queues.lock().unwrap().take();
+        self.stepper.clear();
         self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().take();
