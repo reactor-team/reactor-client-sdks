@@ -1,0 +1,37 @@
+[package]
+name        = "reactor-robot-ros2"
+description = "ROS 2 bridge of the Robot SDK: a node that connects a robot to a policy model, configured by YAML"
+version.workspace    = true
+edition.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+# A crate of its own, and a binary rather than a library: nothing in
+# libreactor_ffi, the wheels or the npm package depends on it, so none of them
+# needs ROS 2 to build. It links the robot SDK through reactor-ffi's Rust API,
+# as the `reactor-robot` command-line tool does.
+[[bin]]
+name = "reactor-robot-ros2"
+path = "src/main.rs"
+
+[features]
+# The ROS 2 node, through r2r: it builds against the ROS 2 distribution sourced
+# in the environment (Humble or Jazzy), so it is off by default, and the
+# workspace builds, lints and tests without ROS 2 installed. Without it the
+# bridge reads its configuration and connects its robot, with no node.
+ros = ["dep:r2r"]
+
+[dependencies]
+reactor-ffi   = { path = "../reactor-ffi" }
+reactor-robot = { workspace = true }
+serde         = { workspace = true }
+serde_yaml    = "0.9"
+thiserror     = { workspace = true }
+tokio         = { workspace = true }
+log           = { workspace = true }
+env_logger    = { workspace = true }
+# r2r over rclrs: it is a plain crate that cargo builds against the sourced
+# distribution, with no colcon workspace of generated message crates, and it
+# subscribes to a topic by type name with the message as JSON, which lets the
+# bridge take whatever image and state types the YAML names.
+r2r           = { version = "0.9", optional = true }
