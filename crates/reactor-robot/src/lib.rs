@@ -52,7 +52,8 @@
 //! connect ([`registry`](crate::registry)). A camera whose driver delivers
 //! frames on its own callback is read through a push source: the driver
 //! pushes each frame with its stamp, and each capture takes the newest, once,
-//! while it is fresh ([`sources`](crate::sources)).
+//! while it is fresh; a Linux camera can be read and converted to RGB8 by the
+//! SDK itself, through V4L2 ([`sources`](crate::sources)).
 //!
 //! A robot whose model steps on request, in [`Mode::Stepped`], sends each
 //! capture as one step request: its frames and its state under its stamp,
