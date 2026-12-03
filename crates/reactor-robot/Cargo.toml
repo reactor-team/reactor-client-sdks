@@ -12,6 +12,11 @@ repository.workspace = true
 # library reaches libreactor_ffi or the wheels; the command-line tool turns it
 # on through reactor-ffi's own `export` feature.
 export = ["dep:parquet", "dep:mcap"]
+# `sources::realsense`: an Intel RealSense camera's color stream, through
+# librealsense 2.50 or newer, linked as `realsense2`. Off by default, so a
+# build without librealsense installed keeps working; nothing turns it on for
+# libreactor_ffi or the wheels.
+realsense = []
 
 [dependencies]
 futures      = { workspace = true }
