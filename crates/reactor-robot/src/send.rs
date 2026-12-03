@@ -251,7 +251,7 @@ fn drain(track: &str, shared: &Shared, sink: &dyn FrameSink) {
 
 /// Converts `frame`'s pixels into `out` as opaque BGRA, the layout the
 /// encoders take.
-fn to_bgra(frame: &CapturedFrame, out: &mut Vec<u8>) {
+pub(crate) fn to_bgra(frame: &CapturedFrame, out: &mut Vec<u8>) {
     out.clear();
     match frame.format {
         PixelFormat::Rgb8 => {
