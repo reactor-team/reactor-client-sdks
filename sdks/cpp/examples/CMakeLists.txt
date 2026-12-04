@@ -1,4 +1,5 @@
-# The nine examples. One capability each, numbered as in sdks/python/examples.
+# The examples. One capability each, numbered as in sdks/python/examples; 00 is
+# the docs quickstart.
 #
 # Built by default when this project is top-level, so `mise run build:cpp`
 # compiles them — an example that would die on its first line cannot then reach a
@@ -10,6 +11,7 @@
 find_package(SDL2 QUIET)
 
 set(REACTOR_EXAMPLES
+  00_quickstart
   01_connect_and_receive
   02_upload_image
   03_pause_and_resume

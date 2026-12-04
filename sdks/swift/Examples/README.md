@@ -31,6 +31,7 @@ consumer gets the library from the XCFramework. This is the development loop.
 
 | # | Teaches | Model |
 |---|---|---|
+| 00 | the docs quickstart: connect, `set_autoplay`, `enqueue` one clip, print frame sizes | `reactor/fast-h3-omni` |
 | 01 | connect, send the model's first command, read the reply, count frames | `reactor/helios` |
 | 02 | upload a file, pass the `FileRef` into a command | `reactor/helios` |
 | 03 | pause and resume a track | `reactor/helios` |

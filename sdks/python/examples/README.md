@@ -10,6 +10,7 @@ has no native frame-metadata example).
 
 | # | Example | Teaches | Model |
 |---|---|---|---|
+| 00 | [`00_quickstart.py`](00_quickstart.py) | The docs quickstart: connect, `set_autoplay`, `enqueue` one clip, print frame shapes | FastH3-Omni |
 | 01 | [`01_connect_and_receive.py`](01_connect_and_receive.py) | Connect, send the model's first command, read the reply, count frames | Helios |
 | 02 | [`02_upload_image.py`](02_upload_image.py) | `upload_file`, then passing the `FileRef` into a command | Helios |
 | 03 | [`03_pause_and_resume.py`](03_pause_and_resume.py) | `track.pause()` / `track.resume()` — nothing generated while paused | Helios |
