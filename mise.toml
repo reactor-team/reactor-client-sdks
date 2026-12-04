@@ -792,6 +792,16 @@ run = "python3 scripts/check-abi-parity.py"
 description = "[Quality] Verify every SDK declares a class for every error.rs code"
 run = "python3 scripts/check-error-codes-parity.py"
 
+[tasks."lint:docs-regions"]
+description = "[Quality] Verify the docs region markers in the SDK examples are well formed"
+# The docs site copies code out of the examples by file and region name. A
+# region opened and never closed, or a name used twice in one file, would break
+# a docs page without failing anything here.
+run = [
+    "python3 scripts/test_check_docs_regions.py",
+    "python3 scripts/check-docs-regions.py",
+]
+
 [tasks."lint:mise-lock"]
 description = "[Quality] Verify mise.lock covers every declared tool + lockfile platform"
 run = "python3 scripts/check-mise-lock.py"
@@ -826,6 +836,7 @@ depends = [
     "lint:android",
     "lint:abi",
     "lint:error-codes",
+    "lint:docs-regions",
     "lint:shell",
     "lint:secrets",
     "lint:mise-tools-root",

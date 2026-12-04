@@ -53,6 +53,7 @@ function countFrames(video: HTMLVideoElement): void {
   video.requestVideoFrameCallback(onFrame);
 }
 
+// docs:start receive-frames
 reactor.on('trackReceived', (name, track) => {
   log(`track received: ${name}`);
   if (name === 'main_video') {
@@ -60,6 +61,7 @@ reactor.on('trackReceived', (name, track) => {
     countFrames(videoEl);
   }
 });
+// docs:end receive-frames
 
 reactor.on('error', (error) => {
   statusEl.textContent = `error: ${error.message}`;
@@ -75,15 +77,18 @@ button.addEventListener('click', async () => {
   }
 
   log(`connecting to ${MODEL_NAME}...`);
+  // docs:start connect
   await reactor.connect(auth.jwt);
+  // docs:end connect
   log(`session ${reactor.getSessionId() ?? '?'} is ready`);
   // Registration started when the SDK first named the session; awaiting it
   // here reports a failure — see shared/token-server.ts.
   await auth.register(reactor.getSessionId()!);
 
   // Helios' own minimum, in its own order.
-  log(`sending set_prompt: "${PROMPT}"`);
+  log(`sending set_prompt: "${PROMPT}", then start`);
+  // docs:start send-command
   await reactor.sendCommand('set_prompt', { prompt: PROMPT });
-  log('sending start');
   await reactor.sendCommand('start');
+  // docs:end send-command
 });
