@@ -340,6 +340,9 @@ jobs:
           version: ${{ env.MISE_VERSION }}
           sha256: ${{ env.MISE_SHA256 }}
       - run: mise run lint:python
+      # mypy over sdks/python/examples against this checkout's reactor_sdk, so a
+      # renamed or removed public method fails here and names the example.
+      - run: mise run lint:python:examples
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
       # Builds the cdylib so the ctypes contract tests run instead of skipping —
@@ -434,6 +437,10 @@ jobs:
       # Builds the SDK against the real reactor-wasm output above — the one thing
       # a local checkout without a Rust toolchain can't verify.
       - run: mise run build:js
+      # Each example under sdks/js/examples is its own project, outside the
+      # SDK's tsconfig.json: type-check them against the build just made, so a
+      # renamed or removed public API fails here and names the example.
+      - run: mise run lint:js:examples
       - run: mise run test:js
 
   js-integration-tests:

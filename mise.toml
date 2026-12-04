@@ -155,14 +155,24 @@ run = "ruff format ."
 description = "[Quality] Lint + format-check the Python SDK with ruff"
 dir = "sdks/python"
 # compileall covers the examples: ruff parses them, but only a compile catches a
-# `python examples/…` that would die on the first line. Importing them would be
-# the stronger check and needs the native library, which this task does not build
-# — the ctypes contract tests in `test:python` are where that is covered.
+# `python examples/…` that would die on the first line. Whether they still match
+# the SDK's API is `lint:python:examples`. Importing them would need the native
+# library, which this task does not build — the ctypes contract tests in
+# `test:python` are where that is covered.
 run = [
     "ruff check .",
     "ruff format --check .",
     "python3 -m compileall -q examples/*.py",
 ]
+
+[tasks."lint:python:examples"]
+description = "[Quality] Type-check the Python examples against the SDK in this checkout (mypy)"
+dir = "sdks/python"
+# A renamed or removed public method fails here and names the example that still
+# calls it. A type check only, so no libreactor_ffi needed; see [tool.mypy] in
+# pyproject.toml. Its own task rather than part of `lint:python`, which the
+# pre-commit hook runs: `uv run` may download mypy, and that hook stays offline.
+run = "uv run --group dev --locked mypy"
 
 [tasks."build:wheel"]
 description = "[Build] Build the Python SDK wheel with libreactor_ffi bundled"
@@ -266,6 +276,14 @@ description = "[Build] Build the JS SDK to dist/ (needs build:wasm first)"
 dir = "sdks/js"
 depends = ["install:js"]
 run = "npm run build"
+
+[tasks."lint:js:examples"]
+description = "[Quality] Type-check every JS example against the SDK built in this checkout (needs build:js first)"
+dir = "sdks/js"
+# Each example is its own project (own package.json + tsconfig.json) that
+# `lint:js`'s type-check never reads. They link the SDK as `file:../..`, so
+# this sees this checkout's dist/ types, not a release from npm.
+run = "node scripts/check-examples.mjs"
 
 [tasks."install:js:integration-tests"]
 description = "[Setup] npm install the JS SDK integration test harness"
@@ -800,6 +818,7 @@ depends = [
     "clippy",
     "clippy:wasm",
     "lint:python",
+    "lint:python:examples",
     "lint:js",
     "lint:cpp",
     "lint:swift",

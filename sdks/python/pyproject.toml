@@ -32,7 +32,15 @@ build-backend = "hatchling.build"
 # present in the isolated build environment. psutil is only used by
 # endurance-tests/ (current RSS + CPU sampling) — pulled in here rather than a
 # separate group since every other dev tool already lives in one flat group.
-dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "hatchling", "numpy", "psutil>=6.0"]
+# mypy type-checks examples/ against this package in `lint:python:examples`.
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "hatchling",
+    "numpy",
+    "psutil>=6.0",
+    "mypy>=2.4",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["reactor_sdk"]
@@ -56,6 +64,21 @@ testpaths = ["tests"]
 # resolves to the installed package rather than a sibling directory.
 addopts = "-q --import-mode=importlib"
 asyncio_mode = "auto"
+
+# Checks examples/ against the SDK in this checkout, so a renamed or removed
+# public method fails `lint:python:examples` and names the example that still
+# calls it. Only a type check: importing the examples would need libreactor_ffi.
+[tool.mypy]
+python_version = "3.10"
+files = ["examples"]
+# The examples' helpers are not all annotated; check their bodies anyway.
+check_untyped_defs = true
+warn_unused_ignores = true
+
+# examples/display.py imports pygame lazily, for REACTOR_SHOW=1 only.
+[[tool.mypy.overrides]]
+module = ["pygame", "pygame.*"]
+ignore_missing_imports = true
 
 [tool.ruff]
 target-version = "py310"
