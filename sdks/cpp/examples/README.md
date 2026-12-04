@@ -10,6 +10,7 @@ frame-metadata example), and `09` matches the Python SDK's `09`.
 
 | # | Example | Teaches | Model |
 |---|---|---|---|
+| 00 | [`00_quickstart.cpp`](00_quickstart.cpp) | The docs quickstart: connect, `set_autoplay`, `enqueue` one clip, print frame sizes | `reactor/fast-h3-omni` |
 | 01 | [`01_connect_and_receive.cpp`](01_connect_and_receive.cpp) | Connect, send the model's first command, read the reply, count frames | `reactor/helios` |
 | 02 | [`02_upload_image.cpp`](02_upload_image.cpp) | `upload_file`, then passing the `FileRef` into a command | `reactor/helios` |
 | 03 | [`03_pause_and_resume.cpp`](03_pause_and_resume.cpp) | `track.pause()` / `resume()` — nothing is generated while paused | `reactor/helios` |

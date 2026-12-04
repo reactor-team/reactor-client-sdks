@@ -209,6 +209,8 @@ jobs:
       - name: Error-code parity (error.rs / errors.ts / errors.py / errors.hpp)
         run: mise run lint:error-codes
       - run: mise run lint:shell
+      - name: Docs regions in the SDK examples (well formed, unique per file)
+        run: mise run lint:docs-regions
       - name: Secret scan (git history)
         run: mise run lint:secrets
       - run: mise run lint:mise-tools-root

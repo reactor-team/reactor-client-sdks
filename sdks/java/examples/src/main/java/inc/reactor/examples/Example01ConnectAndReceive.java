@@ -55,9 +55,12 @@ public final class Example01ConnectAndReceive {
             // Most handlers return nothing and answer with a message instead.
             reactor.onMessage(message -> System.out.println("message: " + message.toJsonString()));
 
+            // docs:start connect
             reactor.connect().join();
+            // docs:end connect
             System.out.println("session: " + reactor.sessionId().orElseThrow());
 
+            // docs:start send-command
             System.out.println("set_prompt -> "
                     + reactor.sendCommand(
                                     "set_prompt",
@@ -65,9 +68,11 @@ public final class Example01ConnectAndReceive {
                             .join());
             System.out.println("start -> "
                     + reactor.sendCommand("start", JsonValue.object().build()).join());
+            // docs:end send-command
 
             // By name, as the model's schema declares it. reactor.tracks() lists them; asking by
             // name is what an application that knows its model does.
+            // docs:start receive-frames
             Track output = reactor.track(OUTPUT_TRACK);
             AtomicInteger frames = new AtomicInteger();
 
@@ -78,6 +83,7 @@ public final class Example01ConnectAndReceive {
                 // Copied here: the frame's pixels belong to the FFI and are gone when this returns.
                 window.submit(frame.toByteArray(), frame.width(), frame.height());
             });
+            // docs:end receive-frames
 
             window.hold(Duration.ofSeconds(Examples.seconds(15)));
             System.out.println("frames: " + frames.get());

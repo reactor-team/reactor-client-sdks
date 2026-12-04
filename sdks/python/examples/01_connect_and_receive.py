@@ -59,13 +59,18 @@ async def main() -> None:
 
     # Disconnects and releases the client on the way out, even if the body raises.
     async with reactor:
+        # docs:start connect
         await reactor.connect()
+        # docs:end connect
         print(f"session: {reactor.session_id}")
 
+        # docs:start send-command
         print(f"set_prompt -> {await reactor.send_command('set_prompt', {'prompt': PROMPT})}")
         print(f"start -> {await reactor.send_command('start', {})}")
+        # docs:end send-command
 
         # By name, as the model's schema declares it. `reactor.tracks` lists them.
+        # docs:start receive-frames
         output = reactor.track(OUTPUT_TRACK)
         frames = 0
         window = display.window(f"{MODEL} · {OUTPUT_TRACK}", enabled=SHOW)
@@ -78,6 +83,8 @@ async def main() -> None:
             if frames == 1:
                 print(f"first frame: {width}x{height}")
             window.submit(data, width, height)
+
+        # docs:end receive-frames
 
         # Sleeps, and draws while it waits when there is a window.
         await window.hold(SECONDS)

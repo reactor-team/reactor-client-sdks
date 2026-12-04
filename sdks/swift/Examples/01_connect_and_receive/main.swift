@@ -31,22 +31,28 @@ await runExample {
     defer { reactor.close() }
     let subscriptions = watch(reactor)
 
+    // docs:start connect
     try await reactor.connect()
+    // docs:end connect
     print("session: \(reactor.sessionID ?? "none")")
 
+    // docs:start send-command
     print(
         "set_prompt -> \(String(describing: try await reactor.sendCommand("set_prompt", ["prompt": .string(prompt)])))"
     )
     print("start -> \(String(describing: try await reactor.sendCommand("start")))")
+    // docs:end send-command
 
     // By name, as the model's schema declares it. `reactor.tracks` lists them, and
     // that is for discovery — an app that knows its model asks by name.
+    // docs:start receive-frames
     let output = try reactor.track(outputTrack)
     let counter = FrameCounter(label: "01")
 
     // Runs inline on the library's delivery thread: while it runs, the FFI keeps
     // only the newest frame. Blocking here is the backpressure.
     let frames = try output.onFrame { counter.submit($0) }
+    // docs:end receive-frames
 
     try await hold(Env.seconds(default: 15), "\(model) · \(outputTrack)")
     counter.report()

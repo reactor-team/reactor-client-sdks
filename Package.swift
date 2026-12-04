@@ -106,6 +106,8 @@ let package = Package(
         // The seven examples, numbered as in sdks/python/examples/ so the set is
         // comparable across bindings at a glance. Product names carry the numbers
         // because that is what a reader types: `swift run 01_connect_and_receive`.
+        // 00 is the docs quickstart: the code the quickstart page shows, built here.
+        .executable(name: "00_quickstart", targets: ["Example00Quickstart"]),
         .executable(name: "01_connect_and_receive", targets: ["Example01ConnectAndReceive"]),
         .executable(name: "02_upload_image", targets: ["Example02UploadImage"]),
         .executable(name: "03_pause_and_resume", targets: ["Example03PauseAndResume"]),
@@ -199,6 +201,12 @@ let package = Package(
             name: "ExampleSupport",
             dependencies: ["Reactor"],
             path: "sdks/swift/Examples/Support"
+        ),
+        // No ExampleSupport: the quickstart is self-contained, like the docs page.
+        .executableTarget(
+            name: "Example00Quickstart",
+            dependencies: ["Reactor"],
+            path: "sdks/swift/Examples/00_quickstart"
         ),
         .executableTarget(
             name: "Example01ConnectAndReceive",
