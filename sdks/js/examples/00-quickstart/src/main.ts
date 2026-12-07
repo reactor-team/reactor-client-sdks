@@ -38,6 +38,7 @@ reactor.on('statusChanged', async (status: string) => {
   queued = true;
   const autoplay = await reactor.sendCommand('set_autoplay', { enabled: true });
 
+  // set_autoplay replies { enabled }, so undefined means the model refused it.
   if (autoplay === undefined) {
     return;
   }
