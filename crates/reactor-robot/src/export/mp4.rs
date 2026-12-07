@@ -129,7 +129,8 @@ fn boxes(data: &[u8], range: Range<usize>) -> Result<Vec<Mp4Box>, Mp4Error> {
             }
             n => (8, n as usize),
         };
-        if size < header || at + size > range.end {
+        let end = at.checked_add(size);
+        if size < header || end.is_none_or(|end| end > range.end) {
             return Err(error(format!(
                 "box {} runs past its parent",
                 String::from_utf8_lossy(&kind)
@@ -572,6 +573,16 @@ mod tests {
         let read: Vec<&[u8]> = track.samples.iter().map(|s| s.data.as_slice()).collect();
         assert_eq!(read, refs);
         assert!(track.samples.iter().all(|s| s.sync));
+    }
+
+    #[test]
+    fn a_box_whose_64_bit_size_overflows_is_an_error_not_a_panic() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"moov");
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+        data.extend_from_slice(&[0; 8]);
+        assert!(boxes(&data, 0..data.len()).is_err());
     }
 
     #[test]
