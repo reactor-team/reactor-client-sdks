@@ -1412,9 +1412,15 @@ class Robot:
         def connection(raw: Any, _user_data: Any) -> None:
             try:
                 robot = weak()
-                route = None if robot is None else robot._connection_route
+                if robot is None:
+                    return
+                event = ConnectionEvent._from_native(raw.contents)
+                if event.state in ("disconnected", "failed"):
+                    # The library dropped every capture waiting; so do these.
+                    robot._fail_waiting("the robot lost its session before the capture got actions")
+                route = robot._connection_route
                 if route is not None:
-                    _route_to(route[1], route[0], ConnectionEvent._from_native(raw.contents))
+                    _route_to(route[1], route[0], event)
             except Exception:
                 _log.exception("could not deliver a connection event")
 
@@ -2752,16 +2758,17 @@ class Robot:
         self._end_set_worker(worker)
         # The library hands back no outcome once destroyed: the waits still
         # open end here.
+        self._fail_waiting("the robot closed before the capture got actions")
+
+    def _fail_waiting(self, why: str) -> None:
+        """Fail every capture still waiting for its actions with
+        `NotConnectedError`, and forget them."""
         with self._waiting_lock:
             waiting, self._waiting = self._waiting, {}
         for ref in waiting.values():
             future = ref()
             if future is not None:
-                future._fail(
-                    NotConnectedError(
-                        _ffi.ROBOT_NOT_CONNECTED, "the robot closed before the capture got actions"
-                    )
-                )
+                future._fail(NotConnectedError(_ffi.ROBOT_NOT_CONNECTED, why))
 
     def __del__(self) -> None:
         try:

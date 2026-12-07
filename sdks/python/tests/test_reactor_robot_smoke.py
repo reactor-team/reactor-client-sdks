@@ -1141,6 +1141,21 @@ class TestPlaybackHoldsAndConnection:
         lib.hold(b"no_actions", 4, None)
         assert len(holds) == 2
 
+    def test_a_lost_session_fails_the_captures_still_waiting(self, lib: FakeRobotLib) -> None:
+        robot = Robot("robot-echo", local=True)
+        robot.connect().result(5)
+        try:
+            with robot.capture() as capture:
+                capture.state({"joints": [0.0]})
+            pending = robot.send(capture)
+
+            lib.connection(b"disconnected", 0, b"sess_1", b"the session stopped being ready")
+
+            with pytest.raises(NotConnectedError, match="lost its session"):
+                pending.result(1)
+        finally:
+            robot.close()
+
     async def test_connection_events_run_on_the_loop_they_were_set_with(
         self, lib: FakeRobotLib
     ) -> None:
