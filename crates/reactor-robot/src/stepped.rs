@@ -161,8 +161,9 @@ struct Slot {
     waiting: Option<Capture>,
     /// The stamp of the capture whose step is in flight.
     in_flight: Option<i64>,
-    /// The task driving the steps, while it waits for a capture.
-    driver: Option<Waker>,
+    /// The tasks driving the steps, while they wait for a capture or for the
+    /// step in flight to end.
+    drivers: Vec<Waker>,
     closed: bool,
 }
 
@@ -181,8 +182,9 @@ impl Stepper {
     }
 
     /// What drives this stepper's steps. Drive one at a time: a second
-    /// driver running at once would take captures in turn, not in addition,
-    /// and never run two steps together, but nothing is gained by it.
+    /// driver running at once takes captures in turn, not in addition, and
+    /// waits for the step in flight to end before it starts another, so two
+    /// steps never run together, but nothing is gained by it.
     pub fn driver(&self) -> StepDriver {
         StepDriver {
             shared: Arc::clone(&self.shared),
@@ -210,11 +212,9 @@ impl Stepper {
             None if slot.in_flight.is_some() => Slotted::Waiting,
             None => Slotted::Next,
         };
-        let driver = slot.driver.take();
+        let drivers = std::mem::take(&mut slot.drivers);
         drop(slot);
-        if let Some(driver) = driver {
-            driver.wake();
-        }
+        drivers.into_iter().for_each(Waker::wake);
         slotted
     }
 
@@ -263,11 +263,9 @@ impl Drop for Stepper {
         let mut slot = self.shared.slot.lock().unwrap();
         slot.closed = true;
         slot.waiting = None;
-        let driver = slot.driver.take();
+        let drivers = std::mem::take(&mut slot.drivers);
         drop(slot);
-        if let Some(driver) = driver {
-            driver.wake();
-        }
+        drivers.into_iter().for_each(Waker::wake);
     }
 }
 
@@ -290,8 +288,14 @@ impl StepDriver {
                 Err(_) => &self.shared.failed,
             };
             counter.fetch_add(1, Ordering::Relaxed);
-            // Free before `done` runs, so a capture it sends goes next.
-            self.shared.slot.lock().unwrap().in_flight = None;
+            // Free before `done` runs, so a capture it sends goes next, and
+            // wake any other driver that waits for the step to end.
+            let drivers = {
+                let mut slot = self.shared.slot.lock().unwrap();
+                slot.in_flight = None;
+                std::mem::take(&mut slot.drivers)
+            };
+            drivers.into_iter().for_each(Waker::wake);
             done(capture_time_us, outcome);
         }
     }
@@ -304,13 +308,16 @@ impl StepDriver {
             if slot.closed {
                 return Poll::Ready(None);
             }
-            match slot.waiting.take() {
+            // A step in flight, maybe another driver's, keeps the capture
+            // waiting: at most one step runs at a time.
+            let free = slot.in_flight.is_none();
+            match slot.waiting.take_if(|_| free) {
                 Some(capture) => {
                     slot.in_flight = Some(capture.capture_time_us());
                     Poll::Ready(Some(capture))
                 }
                 None => {
-                    slot.driver = Some(cx.waker().clone());
+                    slot.drivers.push(cx.waker().clone());
                     Poll::Pending
                 }
             }

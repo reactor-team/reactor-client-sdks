@@ -304,3 +304,32 @@ async fn an_idle_driver_ends_once_the_stepper_is_dropped() {
         .expect("the driver did not end")
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_drivers_never_run_two_steps_together() {
+    let stepper = Stepper::new();
+    let (sink, mut requests) = HeldSteps::new();
+    let (_first, mut done_first) = drive(&stepper, Arc::clone(&sink));
+    let (_second, mut done_second) = drive(&stepper, Arc::clone(&sink));
+
+    stepper.submit(capture(1));
+    assert_eq!(next(&mut requests).await.capture_time_us, 1);
+    // A capture submitted while step 1 runs waits, whichever driver is free.
+    stepper.submit(capture(2));
+    nothing(&mut requests).await;
+    assert_eq!(stepper.waiting(), Some(2));
+
+    sink.end(Ok(output(1)));
+    assert_eq!(next(&mut requests).await.capture_time_us, 2);
+    sink.end(Ok(output(2)));
+    let mut ended = Vec::new();
+    for _ in 0..2 {
+        tokio::select! {
+            Some(step) = done_first.recv() => ended.push(step.0),
+            Some(step) = done_second.recv() => ended.push(step.0),
+        }
+    }
+    ended.sort_unstable();
+    assert_eq!(ended, [1, 2]);
+    assert_eq!(sink.most_in_flight.load(Ordering::SeqCst), 1);
+}
