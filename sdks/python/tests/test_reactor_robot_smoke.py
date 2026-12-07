@@ -465,6 +465,20 @@ class TestConnect:
         assert robot.session_id is None
         assert lib.destroyed == []
 
+    def test_a_connect_that_is_no_longer_the_robots_releases_only_its_own_robot(
+        self, lib: FakeRobotLib
+    ) -> None:
+        robot = Robot("robot-echo", local=True)
+        robot.connect().result(5)
+        kept = robot._handle
+        stale: RobotFuture[Robot] = RobotFuture()
+
+        assert not robot._attach(lib, 99, stale)
+
+        assert lib.destroyed == [99]
+        assert robot._handle == kept
+        robot.close()
+
     def test_a_cancel_before_the_library_started_still_reaches_it(self, lib: FakeRobotLib) -> None:
         lib.connect_gate = threading.Event()
         started = threading.Event()

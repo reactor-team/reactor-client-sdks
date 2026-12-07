@@ -973,22 +973,40 @@ class Robot:
             _check(lib, status, error)
             if not handle.value:
                 raise RobotError(_ffi.ROBOT_CORE_ERROR, "connect returned no robot")
-            self._attach(lib, handle.value)
+            if not self._attach(lib, handle.value, future):
+                raise concurrent.futures.CancelledError()
             if not future._resolve(self):
-                # Cancelled just as it connected: nobody takes the robot.
-                self.close()
+                # Cancelled just as it attached: this connect's robot only.
+                self._detach(handle.value)
         except Exception as error:
             future._fail(error)
 
-    def _attach(self, lib: Any, handle: int) -> None:
-        """Take the connected robot `handle` of `lib`, and route its actions."""
+    def _attach(self, lib: Any, handle: int, future: RobotFuture[Robot]) -> bool:
+        """Take the connected robot `handle` of `lib` for the connect `future`,
+        and route its actions; False, with the handle released, when that
+        connect is no longer this robot's, because it was cancelled or closed
+        and maybe followed by another."""
         status = lib.reactor_robot_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
         if status != _ffi.ROBOT_OK:
             lib.reactor_robot_destroy(ctypes.c_void_p(handle))
             raise RobotError(status, "could not set the actions callback")
         with self._lock:
-            self._lib = lib
-            self._handle = handle
+            current = self._connecting is future and not future.cancelled()
+            if current:
+                self._lib = lib
+                self._handle = handle
+        if not current:
+            lib.reactor_robot_destroy(ctypes.c_void_p(handle))
+        return current
+
+    def _detach(self, handle: int) -> None:
+        """Release `handle` if it is still the robot's, leaving any other alone."""
+        with self._lock:
+            if self._handle != handle:
+                return
+            self._handle = None
+        if self._lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
+            _WEDGED.append(self._trampoline)
 
     def __enter__(self) -> Robot:
         """Connect, blocking until the robot is connected or the connect
@@ -1518,7 +1536,9 @@ class Robot:
         """
         with self._lock:
             handle, self._handle = self._handle, None
-            connecting = self._connecting
+            # A connect still running sees it is no longer this robot's, and
+            # releases only what it connected itself.
+            connecting, self._connecting = self._connecting, None
         if connecting is not None:
             connecting.cancel()
         if handle is None:
