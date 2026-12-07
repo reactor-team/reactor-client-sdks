@@ -45,9 +45,7 @@ int main() {
 
   try {
     std::cout << "connecting to " << MODEL << "...\n";
-    // docs:start connect
     client.connect().get();
-    // docs:end connect
     std::cout << "session " << client.session_id().value_or("?") << " is ready\n";
 
     // What the session declared. Worth printing once: it is the answer to "why is
@@ -60,7 +58,6 @@ int main() {
     std::atomic<int> frames{0};
     examples::Display display{"01 — connect and receive"};
 
-    // docs:start receive-frames
     auto video = client.track("main_video");
     auto subscription = video.on_frame([&](const reactor::VideoFrame& frame) {
       // Inline, on the library's thread. Counting is free; anything slow here
@@ -68,13 +65,10 @@ int main() {
       ++frames;
       display.show(frame);
     });
-    // docs:end receive-frames
 
     // Helios' own minimum, in its own order.
-    // docs:start send-command
     client.send_command("set_prompt", {{"prompt", "a red fox in tall grass, cinematic"}}).get();
     client.send_command("start").get();
-    // docs:end send-command
     std::cout << "started; receiving for 10s\n";
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
