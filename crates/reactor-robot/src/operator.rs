@@ -370,6 +370,7 @@ impl Frames {
 
     /// Matches the frames of `watched`, out of the model's `tracks`, from now
     /// on. A view watched before keeps its matcher; any other starts anew.
+    /// Frames already queued for an output no longer watched are dropped.
     fn watch(&self, tracks: &[TrackCapability], watched: &[String]) {
         let mut watching = self.watching.lock().unwrap();
         let mut views = std::mem::take(&mut watching.views);
@@ -386,6 +387,13 @@ impl Frames {
             }
         }
         watching.outputs = outputs;
+        let delivered: Vec<&str> = watching
+            .views
+            .values()
+            .map(|(camera, _)| camera.as_str())
+            .chain(watching.outputs.iter().map(String::as_str))
+            .collect();
+        self.delivery.retain(&delivered);
     }
 
     /// A frame of `output`, as the transport decoded it.
@@ -486,6 +494,15 @@ impl FrameDelivery {
         self.ready.notify_one();
     }
 
+    /// Drops the queued frames of every track not in `tracks`, so an output
+    /// no longer watched delivers nothing more.
+    fn retain(&self, tracks: &[&str]) {
+        let mut queue = self.queue.lock().unwrap();
+        queue
+            .frames
+            .retain(|(track, _)| tracks.contains(&track.as_str()));
+    }
+
     fn close(&self) {
         let mut queue = self.queue.lock().unwrap();
         queue.closed = true;
@@ -572,6 +589,33 @@ mod tests {
             kind,
             direction,
         }
+    }
+
+    fn frame() -> ViewFrame {
+        ViewFrame {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+            capture_time_us: None,
+        }
+    }
+
+    #[test]
+    fn frames_queued_for_an_output_no_longer_watched_are_dropped() {
+        let delivery = FrameDelivery {
+            queue: SyncMutex::default(),
+            ready: Condvar::new(),
+            callback: SyncMutex::new(None),
+        };
+        delivery.push("scene".into(), frame());
+        delivery.push("main_video".into(), frame());
+        delivery.push("scene".into(), frame());
+
+        delivery.retain(&["main_video"]);
+
+        let queue = delivery.queue.lock().unwrap();
+        let tracks: Vec<&str> = queue.frames.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(tracks, ["main_video"]);
     }
 
     /// Two cameras, of which only `scene` has a view, and two other outputs.
