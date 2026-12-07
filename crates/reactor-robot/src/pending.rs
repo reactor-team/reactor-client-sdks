@@ -106,13 +106,16 @@ impl PendingActions {
     /// outcome is then [`FutureError::Cancelled`], unless the wait already
     /// finished, which keeps its outcome.
     pub fn cancel(&self) -> bool {
-        let running = self.future.cancel();
         if let Some((captures, id)) = &self.registration {
             if let Some(captures) = captures.upgrade() {
-                captures.release(*id);
+                if !captures.release(*id) {
+                    // Answered already, even if never driven: the answer
+                    // waits in the wait, which keeps it.
+                    return false;
+                }
             }
         }
-        running
+        self.future.cancel()
     }
 
     /// The token that cancels the wait, to keep where this cannot go.
@@ -280,8 +283,13 @@ impl PendingCaptures {
         }
     }
 
-    fn release(&self, id: u64) {
-        self.inner.lock().unwrap().waiting.retain(|w| w.id != id);
+    /// Forgets the capture `id`; returns whether it was still waiting, that
+    /// is, had not been answered yet.
+    fn release(&self, id: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.waiting.len();
+        inner.waiting.retain(|w| w.id != id);
+        inner.waiting.len() != before
     }
 }
 
@@ -380,6 +388,15 @@ mod tests {
             cancelled.result(Some(Duration::ZERO)),
             Err(PendingError::Future(FutureError::Cancelled))
         );
+    }
+
+    #[test]
+    fn cancelling_a_wait_already_answered_keeps_the_answer() {
+        let captures = Arc::new(PendingCaptures::default());
+        let pending = captures.register(10);
+        captures.answer(&actions(10, None));
+        assert!(!pending.cancel(), "the wait had already finished");
+        assert_eq!(pending.result(Some(Duration::ZERO)), Ok(actions(10, None)));
     }
 
     #[test]
