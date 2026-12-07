@@ -401,7 +401,8 @@ pub(crate) fn period_of(hz: f64) -> Result<Duration, RunError> {
     if !(hz.is_finite() && hz > 0.0) {
         return Err(RunError::InvalidRate { hz });
     }
-    let period = Duration::from_secs_f64(1.0 / hz);
+    // A rate so low its period overflows a Duration is refused, not a panic.
+    let period = Duration::try_from_secs_f64(1.0 / hz).map_err(|_| RunError::InvalidRate { hz })?;
     if period < Duration::from_micros(1) {
         return Err(RunError::InvalidRate { hz });
     }
@@ -593,5 +594,21 @@ impl Ticker {
             stats.readers[index].empty += 1;
         }
         added
+    }
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_whose_period_overflows_is_refused_not_a_panic() {
+        for hz in [1e-300, f64::MIN_POSITIVE] {
+            assert!(
+                matches!(period_of(hz), Err(RunError::InvalidRate { .. })),
+                "{hz}"
+            );
+        }
+        assert_eq!(period_of(50.0).unwrap(), Duration::from_millis(20));
     }
 }
