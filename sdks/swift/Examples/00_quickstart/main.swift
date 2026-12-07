@@ -20,25 +20,33 @@ guard let apiKey = ProcessInfo.processInfo.environment["REACTOR_API_KEY"] else {
 }
 let reactor = try await Reactor(model: "reactor/fast-h3-omni", apiKey: apiKey)
 
-try await reactor.connect()
+do {
+    try await reactor.connect()
 
-// Could just as well be registered before connect() — Swift accepts any
-// track name until the session declares its tracks.
-let output = try reactor.track("main_video")
-let frames = try output.onFrame { frame in
-    print("Frame: \(frame.width)x\(frame.height)")
+    // Could just as well be registered before connect() — Swift accepts any
+    // track name until the session declares its tracks.
+    let output = try reactor.track("main_video")
+    let frames = try output.onFrame { frame in
+        print("Frame: \(frame.width)x\(frame.height)")
+    }
+
+    try await reactor.sendCommand("set_autoplay", ["enabled": true])
+    try await reactor.sendCommand(
+        "enqueue",
+        [
+            "prompt":
+                "A river winds through an alpine valley. The camera glides forward as water rushes and birds call.",
+            "seconds": 8,
+        ])
+
+    print("Waiting for the clip. Press Enter to disconnect.")
+    _ = await Task.detached { readLine() }.value
+    // Keeps the frame handler registered until Enter.
+    withExtendedLifetime(frames) {}
+} catch {
+    print("failed: \(error)")
 }
-
-try await reactor.sendCommand("set_autoplay", ["enabled": true])
-try await reactor.sendCommand(
-    "enqueue",
-    [
-        "prompt":
-            "A river winds through an alpine valley. The camera glides forward as water rushes and birds call.",
-        "seconds": 8,
-    ])
-
-print("Waiting for the clip. Press Enter to disconnect.")
-_ = await Task.detached { readLine() }.value
-try await reactor.disconnect()
+// Disconnect on every path: a client that goes away without disconnecting
+// leaves the session running.
+try? await reactor.disconnect()
 // docs:end quickstart

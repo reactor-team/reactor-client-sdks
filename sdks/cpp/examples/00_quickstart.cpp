@@ -26,25 +26,36 @@ int main() {
 
   reactor::Reactor client{"reactor/fast-h3-omni", reactor::ApiKey{api_key}};
 
-  client.connect().get();
+  try {
+    client.connect().get();
 
-  // Register once connect() resolves — earlier throws, since the session has
-  // not declared its tracks yet.
-  auto output = client.track("main_video");
-  auto frames = output.on_frame([](const reactor::VideoFrame& frame) {
-    std::cout << "Frame: " << frame.width << "x" << frame.height << '\n';
-  });
+    // Register once connect() resolves — earlier throws, since the session has
+    // not declared its tracks yet.
+    auto output = client.track("main_video");
+    auto frames = output.on_frame([](const reactor::VideoFrame& frame) {
+      std::cout << "Frame: " << frame.width << "x" << frame.height << '\n';
+    });
 
-  client.send_command("set_autoplay", {{"enabled", true}}).get();
-  client
-      .send_command("enqueue", {{"prompt",
-                                 "A river winds through an alpine valley. The camera glides "
-                                 "forward as water rushes and birds call."},
-                                {"seconds", 8}})
-      .get();
+    client.send_command("set_autoplay", {{"enabled", true}}).get();
+    client
+        .send_command("enqueue", {{"prompt",
+                                   "A river winds through an alpine valley. The camera glides "
+                                   "forward as water rushes and birds call."},
+                                  {"seconds", 8}})
+        .get();
 
-  std::cout << "Waiting for the clip. Press Enter to disconnect.\n";
-  std::cin.get();
-  client.disconnect().get();
+    std::cout << "Waiting for the clip. Press Enter to disconnect.\n";
+    std::cin.get();
+    client.disconnect().get();
+  } catch (const reactor::ReactorError& error) {
+    std::cerr << "failed: " << error.what() << '\n';
+    // Disconnect anyway: a client that goes away without disconnecting leaves
+    // the session running.
+    try {
+      client.disconnect().get();
+    } catch (const reactor::ReactorError&) {
+    }
+    return 1;
+  }
 }
 // docs:end quickstart

@@ -28,7 +28,7 @@ async def main():
     # Subscribe before enabling playback so the first frames are received.
     @reactor.on_status(ReactorStatus.READY)
     async def on_ready(status):
-        output = reactor.tracks.with_direction("recvonly").with_kind("video").one()
+        output = reactor.track("main_video")
 
         @output.on_frame
         def on_frame(frame):
@@ -47,8 +47,11 @@ async def main():
             },
         )
 
-    await reactor.connect()
-    await asyncio.Event().wait()  # run until interrupted
+    # Disconnects on the way out, Ctrl-C included: a client that goes away
+    # without disconnecting leaves the session running.
+    async with reactor:
+        await reactor.connect()
+        await asyncio.Event().wait()  # run until interrupted
 
 
 asyncio.run(main())

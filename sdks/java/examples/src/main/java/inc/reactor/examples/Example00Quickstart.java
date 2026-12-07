@@ -32,14 +32,16 @@ public final class Example00Quickstart {
     @SuppressWarnings("try") // `frames` is a resource for its close() only; the body never names it
     public static void main(String[] args) throws Exception {
         // docs:start quickstart
-        String apiUrl = "https://api.reactor.inc";
-        String jwt = Reactor.fetchJwt(apiUrl, System.getenv("REACTOR_API_KEY"), JsonValue.parse("""
-                    {"models": ["reactor/fast-h3-omni"], "max_sessions": 1}
-                    """), false)
-                .join();
+        String apiKey = System.getenv("REACTOR_API_KEY");
+        if (apiKey == null) {
+            System.err.println("set REACTOR_API_KEY");
+            System.exit(1);
+        }
 
-        try (Reactor reactor = Reactor.open(
-                ReactorOptions.builder(apiUrl, "reactor/fast-h3-omni").jwt(jwt).build())) {
+        // The client exchanges the key for a token scoped to this model on connect.
+        try (Reactor reactor = Reactor.open(ReactorOptions.builder("https://api.reactor.inc", "reactor/fast-h3-omni")
+                .apiKey(apiKey)
+                .build())) {
             try {
                 reactor.connect().join();
                 try (Subscription frames = reactor.track("main_video").onFrame((VideoFrame frame) -> {
