@@ -37,6 +37,12 @@ if (examples.length === 0) {
 function run(cwd, command, args) {
   const result = spawnSync(command, args, { cwd, stdio: 'inherit' });
 
+  if (result.error) {
+    console.error(`could not run ${command}: ${result.error.message}`);
+  } else if (result.signal) {
+    console.error(`${command} was killed by ${result.signal}`);
+  }
+
   return result.status === 0;
 }
 

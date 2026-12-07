@@ -68,6 +68,8 @@ asyncio_mode = "auto"
 # Checks examples/ against the SDK in this checkout, so a renamed or removed
 # public method fails `lint:python:examples` and names the example that still
 # calls it. Only a type check: importing the examples would need libreactor_ffi.
+# mypy finds reactor_sdk through the editable install, so it reads the SDK's types
+# but does not report errors inside reactor_sdk/ itself.
 [tool.mypy]
 python_version = "3.10"
 files = ["examples"]
