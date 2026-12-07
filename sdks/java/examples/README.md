@@ -30,10 +30,11 @@ A frame count proves something arrived, not that it was the right something.
 `REACTOR_SHOW=1` is how you check the second part, and it is the only thing the
 examples share a file for.
 
-## The nine
+## The examples
 
 | # | Teaches | Model |
 | --- | --- | --- |
+| 00 | The docs quickstart: connect, `set_autoplay`, `enqueue` one clip, print frame sizes | `reactor/fast-h3-omni` |
 | 01 | Connect, send the model's first command, read the reply, count frames | `reactor/helios` |
 | 02 | Upload a file, pass the reference into a command | `reactor/helios` |
 | 03 | Pause and resume a track | `reactor/helios` |

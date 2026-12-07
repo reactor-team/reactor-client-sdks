@@ -8,6 +8,8 @@ on the request/reply side of messaging.
 
 | # | Example | Teaches | Model |
 |---|---|---|---|
+| 00 | [`00-quickstart`](00-quickstart) | The docs quickstart: connect, `set_autoplay`, `enqueue` one clip, play video and audio | FastH3-Omni |
+| 00 | [`00-quickstart-react`](00-quickstart-react) | The same, in React: `ReactorProvider`, `useReactor`, `ReactorView` | FastH3-Omni |
 | 01 | [`01-connect-and-receive`](01-connect-and-receive) | Connect, send the model's first command, render the reply | Helios |
 | 02 | [`02-upload-image`](02-upload-image) | `uploadFile()`, then passing the `FileRef` into a command | Helios |
 | 03 | [`03-pause-and-resume`](03-pause-and-resume) | `pauseTrack()` / `resumeTrack()` — nothing generated while paused | Helios |
