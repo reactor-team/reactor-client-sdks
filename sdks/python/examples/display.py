@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from typing import Any
 
 # ── the window ────────────────────────────────────────────────────────────────
 
@@ -36,7 +37,7 @@ class Display:
         self._tiles = tiles
         self._lock = threading.Lock()
         self._latest: dict[int, tuple[bytes, int, int]] = {}
-        self._screen = None
+        self._screen: Any = None
         self._box: tuple[int, int] | None = None
         self._closed = False
         self._submitted = 0
