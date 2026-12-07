@@ -596,7 +596,8 @@ class TestContextManager:
         assert _ffi.has_robot(lib)
         assert not _ffi.has_robot_accessors(lib)
 
-        robot = Robot.connect("robot-echo", local=True)
+        robot = Robot("robot-echo", local=True)
+        robot.connect().result(5)
         with robot.capture() as capture:
             capture.state({"joints": [0.0]})
         robot.send(capture)

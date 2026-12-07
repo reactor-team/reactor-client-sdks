@@ -1019,10 +1019,10 @@ class Robot:
             RobotError: The library predates this accessor.
         """
         lib = self._lib
-        self._require_accessors("session_id")
         with self._lock:
             if self._handle is None:
                 return None
+            self._require_accessors("session_id")
             ptr = lib.reactor_robot_session_id(ctypes.c_void_p(self._handle))
         if not ptr:
             return None
