@@ -241,6 +241,20 @@ fn clear_drops_the_queue_and_forgets_the_steps() {
 }
 
 #[test]
+fn a_row_that_fails_after_a_newer_chunk_arrived_still_counts_as_failed() {
+    let mut playback = Playback::new();
+    playback.offer(chunk(1, 0, 3, 20.0));
+    let Next::Play(row) = playback.next(0) else {
+        panic!("row 0 is due");
+    };
+    // A newer chunk arrives while the callback of row 0 runs, then it fails.
+    playback.offer(chunk(2, 10_000, 3, 20.0));
+    playback.fail(&row);
+    let stats = playback.stats();
+    assert_eq!((stats.played, stats.failed), (0, 1));
+}
+
+#[test]
 fn nothing_queued_is_idle() {
     let mut playback = Playback::new();
     assert_eq!(playback.next(0), Next::Idle);

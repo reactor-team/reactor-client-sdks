@@ -224,17 +224,20 @@ impl Playback {
     /// all: counted in [`PlaybackStats::failed`] instead of
     /// [`PlaybackStats::played`], and left out of its chunk's report.
     ///
-    /// Only the row last handed on can fail: a row of a chunk no longer
-    /// playing, or once another row was handed on, changes nothing.
+    /// The stats count it as failed whatever happened since; its chunk's
+    /// report leaves it out only while that chunk still plays and no other
+    /// row was handed on, as a newer chunk or a later row has its own report.
     pub fn fail(&mut self, row: &ActionRow) {
+        if self.stats.played > 0 {
+            self.stats.played -= 1;
+            self.stats.failed += 1;
+        }
         let playing = self
             .current
             .as_ref()
             .is_some_and(|actions| Arc::ptr_eq(actions, &row.actions));
         if playing && self.cursor == row.index + 1 && self.played_rows > 0 {
             self.played_rows -= 1;
-            self.stats.played -= 1;
-            self.stats.failed += 1;
         }
     }
 
