@@ -29,7 +29,7 @@ from reactor_robot import (
     RobotError,
     UnknownCameraError,
 )
-from reactor_sdk import _ffi
+from reactor_sdk import LOCAL_API_URL, _ffi
 
 
 def _value(arg: Any) -> Any:
@@ -192,6 +192,16 @@ class TestConnect:
             "cameras": ["scene"],
             "mode": "streamed",
         }
+
+    def test_local_without_an_api_url_targets_the_local_runtime(self, lib: FakeRobotLib) -> None:
+        Robot.connect("robot-echo", local=True)
+
+        assert lib.connect_config["api_url"] == LOCAL_API_URL
+
+    def test_local_keeps_an_api_url_the_caller_chose(self, lib: FakeRobotLib) -> None:
+        Robot.connect("robot-echo", local=True, api_url="http://localhost:9000")
+
+        assert lib.connect_config["api_url"] == "http://localhost:9000"
 
     def test_a_failed_connect_raises_with_the_library_message_and_frees_it(
         self, lib: FakeRobotLib

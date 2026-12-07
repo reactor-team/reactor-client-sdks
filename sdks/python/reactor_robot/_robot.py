@@ -21,6 +21,7 @@ from typing import Any
 
 from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL, fetch_jwt
+from reactor_sdk.client import LOCAL_API_URL
 
 _log = logging.getLogger("reactor_robot")
 
@@ -396,7 +397,8 @@ class Robot:
             api_key: An API key to exchange for a token; `jwt` wins if both are
                 given. Neither is needed with `local`.
             jwt: A token to authenticate with.
-            api_url: The API's base URL. Defaults to production.
+            api_url: The API's base URL. Defaults to production, or to
+                `LOCAL_API_URL` with `local`.
             local: Talk to a local runtime's HTTP API, with no auth.
             cameras: The camera tracks to publish; empty, the default,
                 publishes every video input of the model.
@@ -406,6 +408,10 @@ class Robot:
             UnknownCameraError: A camera is not a video input of the model.
             RobotError: The session, the transport or a publish failed.
         """
+        # The production default with `local` means a local runtime, as for
+        # `Reactor`; any other `api_url` was a real choice and is kept.
+        if local and api_url == DEFAULT_API_URL:
+            api_url = LOCAL_API_URL
         if jwt is None and api_key is not None and not local:
             jwt = fetch_jwt(api_key, api_url, models=[model])
         config = {
