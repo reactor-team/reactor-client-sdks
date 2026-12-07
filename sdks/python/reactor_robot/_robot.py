@@ -469,8 +469,13 @@ class Robot:
     @property
     def session_id(self) -> str | None:
         """The id of the session the robot is connected to, for an `Operator`
-        to join; None once the robot is closed or its session has ended."""
+        to join; None once the robot is closed or its session has ended.
+
+        Raises:
+            RobotError: The library predates this accessor.
+        """
         lib = self._lib
+        self._require_accessors("session_id")
         with self._lock:
             if self._handle is None:
                 return None
@@ -488,7 +493,9 @@ class Robot:
 
         Raises:
             RuntimeError: The robot is closed.
+            RobotError: The library predates this accessor.
         """
+        self._require_accessors("media_received")
         video = ctypes.c_uint64()
         audio = ctypes.c_uint64()
         with self._lock:
@@ -499,6 +506,13 @@ class Robot:
         if status != _ffi.ROBOT_OK:
             raise RobotError(status, "could not read the media received")
         return MediaReceived(video_frames=video.value, audio_frames=audio.value)
+
+    def _require_accessors(self, name: str) -> None:
+        if not _ffi.has_robot_accessors(self._lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                f"{name} needs a newer libreactor_ffi than the one loaded",
+            )
 
     def capture(self) -> Capture:
         """Start a capture stamped now on the robot's clock.

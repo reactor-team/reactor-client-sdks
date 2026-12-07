@@ -654,6 +654,7 @@ fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
     let transport = Arc::new(PolicyTransport {
         events: tx,
         sent: Mutex::default(),
+        frames: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,

@@ -238,6 +238,22 @@ class TestConnect:
         with pytest.raises(RuntimeError, match="no robot functions"):
             Robot.connect("robot-echo", local=True)
 
+    def test_a_library_without_the_accessors_still_connects_and_sends(
+        self, lib: FakeRobotLib, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in _ffi.ROBOT_ACCESSORS:
+            monkeypatch.delattr(FakeRobotLib, name)
+        assert _ffi.has_robot(lib)
+        assert not _ffi.has_robot_accessors(lib)
+
+        robot = Robot.connect("robot-echo", local=True)
+        with robot.capture() as capture:
+            capture.state({"joints": [0.0]})
+        robot.send(capture)
+        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+            _ = robot.session_id
+        robot.close()
+
 
 # ── capture and send ───────────────────────────────────────────────────────
 
