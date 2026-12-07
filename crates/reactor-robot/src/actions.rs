@@ -691,7 +691,14 @@ fn deliver(
         let event = match incoming {
             Incoming::Event(event) => event,
             Incoming::Step(policy) => {
-                hand_on(policy, slots, episodes, pending);
+                // Step results come on a stream of their own, so one can be
+                // read after the disconnect that followed it: it is dropped,
+                // as a lost session never plays a chunk.
+                if ready {
+                    hand_on(policy, slots, episodes, pending);
+                } else {
+                    log::debug!("dropped a step's result read while the session was not ready");
+                }
                 continue;
             }
             Incoming::Closed => break,
@@ -962,6 +969,42 @@ mod tests {
         }
         thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(delivery.newest_step(), Some(5));
+    }
+
+    #[test]
+    fn a_step_result_read_after_the_session_was_lost_is_not_played() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = ActionsDelivery::start(rx, Weak::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let played = Arc::clone(&seen);
+        delivery.set_player(Arc::new(move |actions: Actions| {
+            played
+                .lock()
+                .unwrap()
+                .push(format!("play {}", actions.step));
+        }));
+        let stopped = Arc::clone(&seen);
+        delivery.set_stop_player(Arc::new(move || {
+            stopped.lock().unwrap().push("stop".into())
+        }));
+
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Ready))
+            .unwrap();
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Disconnected))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let step = Actions::parse(&actions()["data"]).unwrap();
+        delivery
+            .step_actions()
+            .sender
+            .unbounded_send(Ok(PolicyMessage::Actions(step)))
+            .unwrap();
+        thread::sleep(std::time::Duration::from_millis(50));
+
+        assert_eq!(*seen.lock().unwrap(), ["stop"]);
     }
 
     fn with(field: &str, value: Value) -> Value {
@@ -1286,6 +1329,11 @@ mod tests {
         let (sender, delivered) = std::sync::mpsc::channel();
         delivery.set(Arc::new(move |actions| sender.send(actions).unwrap()));
         let pending = delivery.pending().register(1_712_345_678_901);
+        // Step results are read while the session is ready, as they only come then.
+        events
+            .unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Ready))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
 
         let message = actions();
         delivery.step_actions().deliver(
