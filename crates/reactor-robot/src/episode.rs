@@ -618,6 +618,13 @@ pub(crate) async fn run(
             return Err(EpisodeError::Disconnected { id });
         }
         match future::select(changes.next(), events.next()).await {
+            Either::Right((Some(ReactorEvent::Message(message)), _)) => {
+                // A boundary the tracker cannot read never ends the episode
+                // for it, so the run would wait forever.
+                if let Some(Err(error)) = EpisodeMessage::parse(&message) {
+                    return Err(error);
+                }
+            }
             Either::Left((Some(()), _)) | Either::Right((Some(_), _)) => {}
             Either::Left((None, _)) | Either::Right((None, _)) => {
                 return Err(EpisodeError::Disconnected { id });

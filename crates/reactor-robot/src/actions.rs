@@ -462,13 +462,14 @@ fn deliver(
                 // Taken out of the lock, so the callback may set another.
                 let current = callback.lock().unwrap().clone();
                 let episode_id = actions.episode_id;
+                // Counted once the callback returned, so a robot waiting for
+                // an episode's last step finds it played; actions no callback
+                // took were not played, and do not count.
                 if let Some(current) = current {
                     call_guarded(&current, actions);
-                }
-                // Counted once the callback returned, so a robot waiting for
-                // an episode's last step finds it played.
-                if let Some(id) = episode_id {
-                    episodes.count_step(id);
+                    if let Some(id) = episode_id {
+                        episodes.count_step(id);
+                    }
                 }
             }
             Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(

@@ -385,6 +385,13 @@ impl Drop for Streaming {
 /// A connected robot on the transport, with the transport's events fed to it
 /// in order, and an actions callback set.
 async fn connected(max_episode_steps: Option<u64>) -> (Arc<Robot>, Arc<PolicyTransport>) {
+    connected_with(max_episode_steps, true).await
+}
+
+async fn connected_with(
+    max_episode_steps: Option<u64>,
+    with_callback: bool,
+) -> (Arc<Robot>, Arc<PolicyTransport>) {
     let (tx, mut rx) = mpsc::unbounded();
     let transport = Arc::new(PolicyTransport {
         events: tx,
@@ -410,7 +417,9 @@ async fn connected(max_episode_steps: Option<u64>) -> (Arc<Robot>, Arc<PolicyTra
             client.handle_peer_event(event).await;
         }
     });
-    robot.on_actions(|_| {});
+    if with_callback {
+        robot.on_actions(|_| {});
+    }
     tokio::time::timeout(Duration::from_secs(5), robot.connect())
         .await
         .expect("connect() must not hang")
@@ -564,4 +573,43 @@ async fn a_robot_that_disconnects_stops_running_its_episode() {
         Err(EpisodeError::Disconnected { id }) => assert_eq!(id, episode.id),
         other => panic!("expected Disconnected, got {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_episode_boundary_ends_the_run_with_an_error() {
+    let (robot, transport) = connected(None).await;
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    let running = {
+        let robot = Arc::clone(&robot);
+        tokio::spawn(async move { robot.run_episode(episode.id, None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    transport.broadcast(json!({"type": "episode_ended", "data": {"episode_id": "one"}}));
+    let result = within("run_episode()", running).await.unwrap();
+    assert!(
+        matches!(result, Err(EpisodeError::Malformed { .. })),
+        "{result:?}"
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_no_callback_took_do_not_count_toward_max_steps() {
+    let (robot, transport) = connected_with(None, false).await;
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    for n in 0..3 {
+        transport.step(json!(n));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let running = {
+        let robot = Arc::clone(&robot);
+        tokio::spawn(async move { robot.run_episode(episode.id, Some(3)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !running.is_finished(),
+        "no callback played those three chunks, so the episode has not reached 3 steps"
+    );
+    running.abort();
+    robot.disconnect().await;
 }
