@@ -22,7 +22,7 @@ use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::config::RobotConfig;
 use crate::join_role::{join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
-use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError};
+use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 
 /// Why a [`Robot`] did not connect.
 ///
@@ -133,7 +133,9 @@ impl Robot {
     ///
     /// [`SendError::NotConnected`] before [`Robot::connect`] succeeds or once
     /// the session is no longer ready, and [`SendError::UnknownCamera`] for a
-    /// frame of a camera the robot did not publish; either way nothing of the
+    /// frame of a camera the robot did not publish, and
+    /// [`SendError::ObserveNotAllowed`] for a capture with a state when the
+    /// robot's `joined` did not list `observe`; in each case nothing of the
     /// capture was sent. [`SendError::Core`] when the data channel refused the
     /// state, or it is larger than a message may be; the state is sent before
     /// the frames are queued, so none of them was either.
@@ -148,6 +150,16 @@ impl Robot {
                 camera: frame.track.clone(),
                 published: queues.cameras(),
             });
+        }
+        if capture.captured_state().is_some() {
+            if let Some(joined) = self.joined.lock().unwrap().as_ref() {
+                if !joined.commands.iter().any(|c| c == OBSERVE) {
+                    return Err(SendError::ObserveNotAllowed {
+                        role: joined.role.clone(),
+                        allowed: joined.commands.clone(),
+                    });
+                }
+            }
         }
         let capture_time_us = capture.capture_time_us();
         let (frames, state) = capture.into_parts();

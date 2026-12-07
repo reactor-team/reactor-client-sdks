@@ -24,7 +24,22 @@ pub fn commands_of(role: &str) -> Vec<&'static str> {
 /// `joined` when it is a `join` request, as a robot policy does: the role
 /// asked for, and the commands [`commands_of`] lists for it. Returns whether
 /// it was one.
+#[allow(
+    dead_code,
+    reason = "each test crate uses either this or answer_join_with"
+)]
 pub fn answer_join(events: &UnboundedSender<PeerEvent>, payload: &[u8]) -> bool {
+    answer_join_with(events, payload, commands_of)
+}
+
+/// [`answer_join`], with the commands each role may send taken from
+/// `commands`.
+#[allow(dead_code, reason = "each test crate uses either this or answer_join")]
+pub fn answer_join_with(
+    events: &UnboundedSender<PeerEvent>,
+    payload: &[u8],
+    commands: impl Fn(&str) -> Vec<&'static str>,
+) -> bool {
     let Ok(message) = DataClientMessage::decode(payload) else {
         return false;
     };
@@ -39,7 +54,7 @@ pub fn answer_join(events: &UnboundedSender<PeerEvent>, payload: &[u8]) -> bool 
     let joined = json!({
         "role": role,
         "step": role == "robot",
-        "commands": commands_of(&role),
+        "commands": commands(&role),
     });
     reply(events, &message.request_id, "joined", joined);
     true

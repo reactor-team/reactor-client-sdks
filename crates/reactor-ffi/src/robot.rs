@@ -225,6 +225,7 @@ fn send_failure(error: SendError) -> Failure {
     let status = match error {
         SendError::NotConnected => REACTOR_ROBOT_NOT_CONNECTED,
         SendError::UnknownCamera { .. } => REACTOR_ROBOT_UNKNOWN_CAMERA,
+        SendError::ObserveNotAllowed { .. } => REACTOR_ROBOT_INVALID_ARGUMENT,
         SendError::Core(_) => REACTOR_ROBOT_CORE_ERROR,
     };
     (status, error.to_string())
