@@ -643,16 +643,18 @@ struct Item {
 pub fn schedule(recording: &Recording, faults: &[Fault]) -> Result<Schedule, ReplayError> {
     check_faults(recording, faults)?;
     let origin = recording.captures[0].capture_time_us;
-    let cuts: Vec<(i64, i64)> = faults
-        .iter()
-        .filter_map(|f| match f {
-            Fault::Cut { at, duration_us } => {
-                let start = recording.captures[*at].capture_time_us - origin;
-                Some((start, start + duration_us))
-            }
-            _ => None,
-        })
-        .collect();
+    let cuts = merged(
+        faults
+            .iter()
+            .filter_map(|f| match f {
+                Fault::Cut { at, duration_us } => {
+                    let start = recording.captures[*at].capture_time_us - origin;
+                    Some((start, start + duration_us))
+                }
+                _ => None,
+            })
+            .collect(),
+    );
     let mut injected = Injected::default();
     let mut items: Vec<Item> = Vec::new();
     for (index, capture) in recording.captures.iter().enumerate() {
@@ -928,6 +930,20 @@ fn build_capture(
         capture.state(value)?;
     }
     Ok(capture)
+}
+
+/// `intervals` as disjoint half-open intervals in start order, overlapping or
+/// touching ones merged, so a held item leaves at the end of the whole cut.
+fn merged(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    intervals.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1253,6 +1269,31 @@ mod tests {
         assert_eq!(got[1].1, [("state".to_string(), 1, PERIOD_US)]);
         assert_eq!(got[2].1, [("state".to_string(), 2, 2 * PERIOD_US)]);
         assert_eq!(got[3].1.len(), 3, "the link is back for capture 3");
+    }
+
+    #[test]
+    fn overlapping_cuts_hold_the_states_until_the_last_one_ends() {
+        let rec = recording(6);
+        // Down from capture 1 (33-93 ms) and from capture 2 (66-126 ms).
+        let cuts = [Fault::cut("1:60").unwrap(), Fault::cut("2:60").unwrap()];
+        let schedule = schedule(&rec, &cuts).unwrap();
+        let end = 2 * PERIOD_US + 60_000;
+        let got = sends(&rec, &schedule);
+        let held: Vec<i64> = got
+            .iter()
+            .filter(|(_, items)| items.iter().all(|(track, _, _)| track == "state"))
+            .map(|(at, _)| *at)
+            .collect();
+        assert_eq!(held, [end, end, end], "captures 1, 2 and 3 are held");
+        assert!(got.iter().all(|(at, _)| *at <= PERIOD_US || *at >= end));
+    }
+
+    #[test]
+    fn merged_joins_overlapping_and_touching_intervals() {
+        assert_eq!(
+            merged(vec![(66, 126), (33, 93), (200, 210), (126, 130)]),
+            [(33, 130), (200, 210)]
+        );
     }
 
     #[test]
