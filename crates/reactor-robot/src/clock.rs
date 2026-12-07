@@ -28,7 +28,7 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 ///
 /// Readings are only meaningful relative to one another. They are not
 /// wall-clock time and cannot be converted to it.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Clock {
     _private: (),
 }
@@ -47,6 +47,13 @@ impl Clock {
     pub fn now_us(&self) -> i64 {
         let elapsed = epoch().elapsed();
         i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX)
+    }
+}
+
+impl Default for Clock {
+    /// Same as [`Clock::new`]: fixes the process-wide epoch if no clock has yet.
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -70,6 +77,13 @@ mod tests {
             assert!(now >= previous, "clock went back: {previous} -> {now}");
             previous = now;
         }
+    }
+
+    #[test]
+    fn default_is_new() {
+        let clock = Clock::default();
+        assert!(EPOCH.get().is_some(), "Clock::default() fixes the epoch");
+        assert!(clock.now_us() >= 0);
     }
 
     #[test]
