@@ -108,7 +108,9 @@ fn the_default_max_age_keeps_a_recent_frame() {
 #[test]
 fn a_stamp_not_newer_than_the_newest_is_refused_even_once_taken() {
     let source = sources::push();
-    let now = Clock::new().now_us();
+    // At least 1, so `now - 1` is a valid stamp even on a clock that just
+    // started, as the process clock of this test binary may have.
+    let now = Clock::new().now_us().max(1);
     source.push(image(&pixels(1)), now).unwrap();
     assert_eq!(
         source.push(image(&pixels(2)), now),
