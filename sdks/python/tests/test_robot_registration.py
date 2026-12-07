@@ -486,6 +486,31 @@ class TestSet:
         finally:
             robot.close()
 
+    def test_sets_while_connected_reach_the_model_in_call_order(
+        self, lib: FakeRobotLib, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        robot = _robot().connect().result(5)
+        first_in = threading.Event()
+        release = threading.Event()
+        send = lib.reactor_robot_set
+
+        def slow_first(robot_ptr: Any, fields_json: bytes, error_out: Any) -> int:
+            if not first_in.is_set():
+                first_in.set()
+                release.wait(5)
+            return send(robot_ptr, fields_json, error_out)
+
+        monkeypatch.setattr(lib, "reactor_robot_set", slow_first)
+        try:
+            futures = [robot.set(speed=n) for n in range(5)]
+            assert first_in.wait(5)
+            release.set()
+            for future in futures:
+                future.result(5)
+            assert lib.sets == [{"speed": n} for n in range(5)]
+        finally:
+            robot.close()
+
     def test_a_field_set_while_connecting_is_not_lost(self, lib: FakeRobotLib) -> None:
         robot = _robot()
         robot.set(task_description="pick")

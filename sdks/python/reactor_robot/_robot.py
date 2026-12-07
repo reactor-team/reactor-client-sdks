@@ -1135,6 +1135,9 @@ class Robot:
         self._readers: dict[str, CameraReader] = {}
         self._state: StateReader | None = None
         self._fields: dict[str, Any] = {}
+        # Connected sets, in call order, for one thread to send one at a time.
+        self._sets: queue.SimpleQueue[tuple[bytes, RobotFuture[None]]] = queue.SimpleQueue()
+        self._set_worker: threading.Thread | None = None
         # The C readers handed to the library, kept until it lets them go.
         self._native_readers: list[Any] = []
         # The library the robot came from, once connected, kept so that
@@ -1995,9 +1998,10 @@ class Robot:
 
         The fields are kept, each replacing the value it had, and set at
         every `connect`, once the robot joined and before its cameras are
-        published. While connected, those given here are also set now, on a
-        thread of their own: the future ends once the model took them. While
-        not, it ends at once, and they wait for the connect.
+        published. While connected, those given here are also set now, on the
+        robot's set thread, one call after another in the order they were
+        made: the future ends once the model took them. While not, it ends at
+        once, and they wait for the connect.
 
         The future fails with:
             RobotError: The robot's role may not set a field, as for one the
@@ -2017,10 +2021,33 @@ class Robot:
         if not connected or not fields:
             future._resolve(None)
             return future
-        threading.Thread(
-            target=self._run_set, args=(encoded, future), name="reactor-robot-set", daemon=True
-        ).start()
+        # One thread sends them in call order, so the model ends with the
+        # value of the last call.
+        with self._lock:
+            self._sets.put((encoded, future))
+            if self._set_worker is None:
+                self._set_worker = threading.Thread(
+                    target=Robot._send_sets,
+                    args=(weakref.ref(self), self._sets),
+                    name="reactor-robot-set",
+                    daemon=True,
+                )
+                self._set_worker.start()
         return future
+
+    @staticmethod
+    def _send_sets(
+        robot: weakref.ref[Robot], sets: queue.SimpleQueue[tuple[bytes, RobotFuture[None]]]
+    ) -> None:
+        """The set thread: each connected set in call order. Holds the robot
+        only while it sends, so a robot no longer used can still be freed."""
+        while True:
+            encoded, future = sets.get()
+            alive = robot()
+            if alive is None:
+                return
+            alive._run_set(encoded, future)
+            del alive
 
     def _run_set(self, encoded: bytes, future: RobotFuture[None]) -> None:
         try:
