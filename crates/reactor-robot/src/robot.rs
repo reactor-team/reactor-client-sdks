@@ -696,7 +696,9 @@ impl Robot {
     /// each before that callback runs.
     ///
     /// The callback may be set before [`Robot::connect`], and stays set across
-    /// connections; what was queued is dropped at [`Robot::disconnect`].
+    /// connections; what was queued is dropped at [`Robot::disconnect`] and
+    /// whenever the session stops being ready, and the next connection's
+    /// steps start afresh.
     pub fn execute(&self, callback: impl Fn(ActionRow) + Send + Sync + 'static) {
         let mut slot = self.executor.lock().unwrap();
         let executor = slot.get_or_insert_with(|| {
@@ -705,6 +707,12 @@ impl Robot {
             self.actions.set_player(Arc::new(move |actions| {
                 if let Some(executor) = player.upgrade() {
                     executor.offer(actions);
+                }
+            }));
+            let stopped = Arc::downgrade(&executor);
+            self.actions.set_stop_player(Arc::new(move || {
+                if let Some(executor) = stopped.upgrade() {
+                    executor.clear();
                 }
             }));
             executor

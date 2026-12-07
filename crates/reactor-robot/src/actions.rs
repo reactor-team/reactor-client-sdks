@@ -396,6 +396,7 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Option<ActionsCallback>>>,
+    stop_player: Arc<Mutex<Option<StopCallback>>>,
     episodes: Arc<EpisodeTracker>,
     pending: Arc<PendingCaptures>,
 }
@@ -410,11 +411,13 @@ impl ActionsDelivery {
     pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
         let player = Arc::new(Mutex::new(None));
+        let stop_player = Arc::new(Mutex::new(None));
         let episodes = Arc::new(EpisodeTracker::default());
         let pending = Arc::new(PendingCaptures::default());
         let slots = Slots {
             callback: Arc::clone(&callback),
             player: Arc::clone(&player),
+            stop_player: Arc::clone(&stop_player),
         };
         let tracker = Arc::clone(&episodes);
         let captures = Arc::clone(&pending);
@@ -425,6 +428,7 @@ impl ActionsDelivery {
         ActionsDelivery {
             callback,
             player,
+            stop_player,
             episodes,
             pending,
         }
@@ -454,12 +458,23 @@ impl ActionsDelivery {
     pub fn set_player(&self, player: ActionsCallback) {
         *self.player.lock().unwrap() = Some(player);
     }
+
+    /// Sets what drops everything the player queued, called on this thread
+    /// when the session stops being ready, after every chunk that came
+    /// before it was handed on, so nothing plays while disconnected.
+    pub fn set_stop_player(&self, stop: StopCallback) {
+        *self.stop_player.lock().unwrap() = Some(stop);
+    }
 }
+
+/// What drops everything a player queued.
+pub type StopCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
 /// What the actions thread hands each chunk to.
 struct Slots {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Option<ActionsCallback>>>,
+    stop_player: Arc<Mutex<Option<StopCallback>>>,
 }
 
 /// Calls `callback` with `actions`, logging a panic instead of letting it end
@@ -489,9 +504,14 @@ fn deliver(
             }
             ReactorEvent::StatusChanged(_) => {
                 // Only the loss of a session that was ready ends the captures
-                // sent on it: a status of its connect, read late, ends none.
+                // sent on it and stops the executor: a status of its connect,
+                // read late, does neither.
                 if std::mem::take(&mut ready) {
                     pending.disconnect();
+                    let stop = slots.stop_player.lock().unwrap().clone();
+                    if let Some(stop) = stop {
+                        stop();
+                    }
                 }
                 continue;
             }
@@ -517,19 +537,21 @@ fn deliver(
                 pending.answer(&actions);
                 // Taken out of the lock, so the callback may set another.
                 let player = slots.player.lock().unwrap().clone();
+                let played = player.is_some();
                 if let Some(player) = player {
                     player(actions.clone());
                 }
                 let current = slots.callback.lock().unwrap().clone();
                 let episode_id = actions.episode_id;
-                // Counted once the callback returned, so a robot waiting for
-                // an episode's last step finds it played; actions no callback
-                // took were not played, and do not count.
+                let taken = played || current.is_some();
                 if let Some(current) = current {
                     call_guarded(&current, actions);
-                    if let Some(id) = episode_id {
-                        episodes.count_step(id);
-                    }
+                }
+                // Counted once the callback returned, so a robot waiting for
+                // an episode's last step finds it played; actions neither the
+                // player nor a callback took were not played, and do not count.
+                if let (true, Some(id)) = (taken, episode_id) {
+                    episodes.count_step(id);
                 }
             }
             Some(Ok(PolicyMessage::Failed(failed))) => {
@@ -587,6 +609,34 @@ mod tests {
             "generate_ms": 41.3,
             "observation_age_ms": 44.0,
         }})
+    }
+
+    #[test]
+    fn the_player_is_stopped_after_the_chunks_before_a_lost_session() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = ActionsDelivery::start(rx);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let played = Arc::clone(&seen);
+        delivery.set_player(Arc::new(move |actions: Actions| {
+            played
+                .lock()
+                .unwrap()
+                .push(format!("play {}", actions.step));
+        }));
+        let stopped = Arc::clone(&seen);
+        delivery.set_stop_player(Arc::new(move || {
+            stopped.lock().unwrap().push("stop".into())
+        }));
+
+        tx.unbounded_send(ReactorEvent::Message(actions())).unwrap();
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Disconnected))
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(*seen.lock().unwrap(), ["play 7", "stop"]);
     }
 
     fn with(field: &str, value: Value) -> Value {
