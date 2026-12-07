@@ -118,8 +118,8 @@ pub struct Actions {
     pub chunk: Chunk,
     /// Milliseconds between two consecutive rows; finite and above zero.
     pub dt_ms: f64,
-    /// The name of each column, one per column, or `None` when the policy
-    /// left them unnamed.
+    /// The name of each column, one per column, distinct and free of NUL
+    /// characters, or `None` when the policy left them unnamed.
     pub names: Option<Vec<String>>,
     /// Anything else the policy returned with the chunk; empty when nothing.
     pub extra: Map<String, Value>,
@@ -162,7 +162,7 @@ impl PolicyMessage {
     /// field or holds a value it cannot have: a step or stamp that is not an
     /// integer, a chunk that is empty, ragged or holds something other than
     /// numbers, a `dt_ms` that is not above zero, or `names` that do not name
-    /// each column once.
+    /// each column once or hold a NUL character, which a C string cannot carry.
     pub fn parse(message: &Value) -> Option<Result<PolicyMessage, ActionsError>> {
         let data = message.get("data").unwrap_or(&Value::Null);
         match message.get("type").and_then(Value::as_str)? {
@@ -322,7 +322,7 @@ impl<'a> Fields<'a> {
         field: &'static str,
         columns: usize,
     ) -> Result<Option<Vec<String>>, ActionsError> {
-        let expected = "null or one distinct string per column";
+        let expected = "null or one distinct string per column, with no NUL character";
         let Some(value) = self.optional(field) else {
             return Ok(None);
         };
@@ -335,6 +335,7 @@ impl<'a> Fields<'a> {
         match names {
             Some(names)
                 if names.len() == columns
+                    && names.iter().all(|n| !n.contains('\0'))
                     && names
                         .iter()
                         .enumerate()
@@ -622,6 +623,7 @@ mod tests {
             json!(["j0", "j0"]),
             json!(["j0", 1]),
             json!("j0,j1"),
+            json!(["joint\u{0}1", "j1"]),
         ] {
             assert_eq!(refused(&with("names", bad.clone())), "names", "{bad}");
         }

@@ -502,7 +502,8 @@ impl ActionsView {
         let names = actions.names.as_ref().map(|names| {
             let owned: Vec<CString> = names
                 .iter()
-                .map(|n| CString::new(n.replace('\0', "")).unwrap_or_default())
+                // The parser refuses a name holding a NUL, so every name converts.
+                .map(|n| CString::new(n.as_str()).unwrap_or_default())
                 .collect();
             let pointers = owned.iter().map(|n| n.as_ptr()).collect();
             (owned, pointers)
