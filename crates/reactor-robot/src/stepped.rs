@@ -250,10 +250,14 @@ struct Window {
 impl Window {
     /// The window of a model with `history` instants `period_us` apart;
     /// `None` when it holds only the capture's own, or has no period.
+    ///
+    /// At most [`MAX_EARLIER_FRAMES`] instants before the capture's own are
+    /// looked for, as no more frames are kept: a larger `history`, whether
+    /// real or a malformed `joined`, costs no more than that per request.
     fn of(history: usize, period_us: Option<i64>) -> Option<Window> {
         let period_us = period_us.filter(|p| *p > 0)?;
         (history > 1).then_some(Window {
-            extra: history - 1,
+            extra: (history - 1).min(MAX_EARLIER_FRAMES),
             period_us,
         })
     }
@@ -546,6 +550,14 @@ impl StepDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_looks_back_no_further_than_the_frames_kept() {
+        let window = Window::of(usize::MAX, Some(10_000)).unwrap();
+        assert_eq!(window.extra, MAX_EARLIER_FRAMES);
+        assert_eq!(Window::of(3, Some(10_000)).unwrap().extra, 2);
+        assert_eq!(Window::of(1, Some(10_000)), None);
+    }
 
     #[test]
     fn the_state_goes_as_an_observe_call_with_the_capture_stamp() {
