@@ -228,7 +228,7 @@ mod linux {
 
     use super::device::{Device, Meta};
     use super::{convert_to_rgb8, sys, V4l2PixelFormat};
-    use crate::capture::Image;
+    use crate::capture::PixelFormat;
     use crate::clock::Clock;
     use crate::run::CameraFrame;
     use crate::sources::push::{PushSource, PushStats, DEFAULT_PUSH_MAX_AGE_MS};
@@ -539,9 +539,15 @@ mod linux {
                             return;
                         };
                         let stamp = stamp_us(&clock, meta.monotonic_ns);
-                        let image = Image::rgb8(format.width, format.height, &rgb);
-                        // A refused frame is counted in the push stats.
-                        let _ = push.push(image, stamp);
+                        // Handed over, not copied again. A refused frame is
+                        // counted in the push stats.
+                        let _ = push.push_owned(
+                            format.width,
+                            format.height,
+                            PixelFormat::Rgb8,
+                            rgb,
+                            stamp,
+                        );
                     })
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
