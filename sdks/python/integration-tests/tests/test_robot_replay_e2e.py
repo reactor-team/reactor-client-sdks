@@ -17,13 +17,17 @@ and stamps, with one fault after another, each on its own span of captures:
   the model's synchronizer counts sets taken with a camera repeated or
   missing, or dropped for one, as `late` and `late_dropped`, which go up;
 - the link cut for `CUT_MS`: the frames due meanwhile are lost, the states
-  arrive when it is back;
+  arrive when it is back. The model takes nothing in while it is down, its
+  `observe.accepted` and `sync.pushed` standing still across the statuses it
+  sends meanwhile, and takes every held state once it is back;
 - every stamp moved `JUMP_MS` back, further than the model's clock-jump
   threshold: the model counts a jump, and starts over from the new stamps.
 
 The tool prints each `robot_status` with the newest capture sent by then, so
 the test compares the counts before a fault with those after it, and does not
-depend on what the session's first seconds do to them.
+depend on what the session's first seconds do to them. The cut is long enough
+for the model's statuses, one a second, to land inside it at least three
+times.
 
 The binary comes from `REACTOR_ROBOT_CLI`, or from `target/release` or
 `target/debug` at the repository root; `cargo build -p reactor-ffi --release`
@@ -49,7 +53,7 @@ CAMERAS = ("scene", "wrist_left", "wrist_right")
 WIDTH, HEIGHT = 64, 48
 HZ = 30
 PERIOD_US = 1_000_000 // HZ
-CAPTURES = 300
+CAPTURES = 420
 
 # One fault after another, each on its own captures, with clean captures
 # before the first, while the session settles, and between them.
@@ -57,8 +61,10 @@ CLEAN_UNTIL = 90
 DELAY_MS = 400
 DELAY_SPAN = (90, 120)
 DROP_SPAN = (150, 180)
-CUT_AT, CUT_MS = 195, 500
-JUMP_AT, JUMP_MS = 240, -20_000
+CUT_AT, CUT_MS = 195, 3_500
+# The first capture due once the link is back.
+CUT_END = CUT_AT + -(-CUT_MS * 1000 // PERIOD_US)
+JUMP_AT, JUMP_MS = 360, -20_000
 
 TIMEOUT_S = 120.0
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -183,6 +189,23 @@ async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: 
     assert after_late is not None, "no robot_status between the faults and the jump"
     assert _late(after_late) > late_before, (
         f"late went from {late_before} to {_late(after_late)} across the delay and the drop"
+    )
+
+    # The cut, as the model saw it: while the link was down, with nothing
+    # sent after capture CUT_AT - 1, no state and no frame reached it. The
+    # first status of the cut may have been written before the last ones sent
+    # ahead of it arrived; the ones after it come a second later or more.
+    during = [s["status"] for s in statuses if s["sent_capture"] == CUT_AT - 1]
+    assert len(during) >= 3, f"{len(during)} robot_status inside the {CUT_MS} ms cut"
+    for counts in (lambda s: s["observe"]["accepted"], lambda s: int(s["sync"]["pushed"])):
+        seen = [counts(s) for s in during[1:]]
+        assert len(set(seen)) == 1, f"the model took input in while the link was down: {seen}"
+    # Once it was back, the model took every held state in: more than the
+    # captures sent after the cut and before the jump could account for.
+    assert JUMP_AT - CUT_END < injected["held"]
+    took = after_late["observe"]["accepted"] - during[-1]["observe"]["accepted"]
+    assert took >= injected["held"], (
+        f"the model took {took} states after the cut, {injected['held']} were held"
     )
 
     # The clock jump: none before it, one at least after.
