@@ -87,7 +87,7 @@ extern "C" {
  * it knows about exactly as before, and refusing to run would strand it for no
  * reason.
  */
-#define REACTOR_ABI_VERSION 3
+#define REACTOR_ABI_VERSION 4
 
 uint32_t reactor_abi_version(void);
 
