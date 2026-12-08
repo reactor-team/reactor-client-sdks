@@ -12,7 +12,7 @@
 //! {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
 //!                                      "seed": 7, "metadata": {}}}
 //! {"type": "end_episode",     "data": {"outcome": "success", "reason": "in the bin",
-//!                                      "episode_id": 3}}
+//!                                      "episode_id": 2}}
 //! {"type": "episode_ended",   "data": {"episode_id": 2, "outcome": "success",
 //!                                      "ended_by": "end_episode", "reason": "in the bin",
 //!                                      "steps": 41, "duration_ms": 2050.4}}
