@@ -697,7 +697,7 @@ fn episodes_start_and_end_through_the_c_abi_and_a_chunk_of_another_is_dropped() 
             [
                 json!({"type": "start_episode", "data":
                     {"task": "pick the cube", "seed": 7.0, "metadata": {"k": 1.0}}}),
-                json!({"type": "end_episode", "data": {"episode_id": 1.0, "aborted": true}}),
+                json!({"type": "end_episode", "data": {"outcome": "aborted", "episode_id": 1.0}}),
                 json!({"type": "start_episode", "data": {}}),
             ]
         );

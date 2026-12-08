@@ -157,7 +157,9 @@ struct EndConfig {
     #[serde(default)]
     result: Option<String>,
     #[serde(default)]
-    detail: Option<String>,
+    reason: Option<String>,
+    #[serde(default)]
+    episode_id: Option<u64>,
 }
 
 impl EndConfig {
@@ -178,8 +180,9 @@ impl EndConfig {
             })?),
         };
         Ok(EpisodeEnd {
-            result,
-            detail: config.detail,
+            outcome,
+            reason: config.reason,
+            episode_id: config.episode_id,
         })
     }
 }
@@ -615,9 +618,10 @@ pub unsafe extern "C" fn reactor_operator_start_episode(
 /// how it turned out.
 ///
 /// `end_json` is null, to declare nothing (the model records the episode as
-/// aborted), or a JSON object: `result` (`"success"`, `"failure"` or
-/// `"aborted"`) and `detail` (string), each optional. An unknown key is
-/// refused. Blocks until the model announced the end; the robot hears it as
+/// aborted), or a JSON object: `outcome` (`"success"`, `"failure"` or
+/// `"aborted"`), `reason` (string) and `episode_id` (the episode to end, and
+/// no other that started since; a different one running counts as none),
+/// each optional. An unknown key is refused. Blocks until the model announced the end; the robot hears it as
 /// it hears any other, and plays no chunk of the episode after it.
 ///
 /// When `ended_json_out` is not null, stores there how the episode ended, a

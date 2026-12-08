@@ -606,9 +606,13 @@ class Operator:
         )
 
     def end_episode(
-        self, result: EpisodeResult | None = None, detail: str | None = None
+        self,
+        outcome: Outcome | None = None,
+        reason: str | None = None,
+        *,
+        episode_id: int | None = None,
     ) -> EpisodeEnded | None:
-        """End the episode running, whichever it is, with how it turned out.
+        """End the episode running, or only episode `episode_id`, with how it turned out.
 
         The robot sees the end as it sees any other: its `run_episode` returns
         with this result, and it plays no chunk of the episode after it.
@@ -618,12 +622,15 @@ class Operator:
         Args:
             result: ``"success"``, ``"failure"`` or ``"aborted"``; None, the
                 default, declares nothing, and the model records ``aborted``.
-            detail: Free text about the result, for a person to read; left
-                out when None.
+            reason: Why, for a person to read; left out when None.
+            episode_id: The episode to end: the model ends it only while it
+                is the one running, never another that started since. None,
+                the default, ends whichever runs.
 
         Returns:
             How the episode ended, as the model announced it; None when no
-            episode ran, and nothing ended.
+            episode ran, or `episode_id` was not the one running, and nothing
+            ended.
 
         Raises:
             InvalidArgumentError: A result other than the three above, or a
@@ -636,10 +643,12 @@ class Operator:
         """
         self._require_episodes("end_episode()")
         fields: dict[str, Any] = {}
-        if result is not None:
-            fields["result"] = result
-        if detail is not None:
-            fields["detail"] = detail
+        if outcome is not None:
+            fields["outcome"] = outcome
+        if reason is not None:
+            fields["reason"] = reason
+        if episode_id is not None:
+            fields["episode_id"] = episode_id
         lib = self._lib
         ended = ctypes.c_void_p()
         error = ctypes.c_void_p()

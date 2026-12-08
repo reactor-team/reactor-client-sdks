@@ -515,6 +515,13 @@ class TestEpisodes:
         assert operator.end_episode() is None
         assert lib.episode_commands[-1] == ("end_episode", {})
 
+    def test_an_end_by_id_sends_the_episode_it_names(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        operator.start_episode()
+        operator.end_episode("failure", episode_id=1)
+        assert lib.episode_commands[-1] == ("end_episode", {"outcome": "failure", "episode_id": 1})
+
     def test_a_refusal_is_raised_with_the_models_message(
         self, lib: FakeOperatorLib, operator: Operator
     ) -> None:
