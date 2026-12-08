@@ -1187,7 +1187,8 @@ class Robot:
         Returns a future of the capture's actions, the first whose
         ``capture_time_us`` is its stamp, to await or to block on with
         ``result(timeout)``; they reach `on_actions` all the same, and a robot
-        that takes them from there may drop the future, which stops its wait.
+        that takes them from there may drop the future: nothing keeps it
+        alive, and its outcome is let go when it comes.
         The future fails with `CaptureSkippedError` once a newer capture is
         answered first, as a model stepping on the newest observation does,
         with `CaptureFailedError` when the policy failed on its step, with
