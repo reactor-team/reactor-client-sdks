@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import API_KEY, API_URL, LOCAL, pace_session_create, wait_until
+from conftest import API_KEY, LOCAL, ROBOT_EPISODES_API_URL, pace_session_create, wait_until
 
 from reactor_robot import Actions, EpisodeStep, Robot
 
@@ -140,12 +140,12 @@ async def _steps_of(robot: Robot, episode_id: int, count: int) -> list[EpisodeSt
 
 async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> None:
     cli = _cli()
-    await pace_session_create()
+    await pace_session_create(ROBOT_EPISODES_API_URL)
     robot = await asyncio.to_thread(
         Robot.connect,
         MODEL_NAME,
         API_KEY,
-        api_url=API_URL,
+        api_url=ROBOT_EPISODES_API_URL,
         local=LOCAL,
         cameras=[CAMERA],
     )
