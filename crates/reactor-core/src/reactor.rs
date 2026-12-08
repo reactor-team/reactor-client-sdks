@@ -193,6 +193,12 @@ pub struct ConnectOptions {
     /// Override the SDP-answer poll attempt limit for this connection (and the
     /// reconnects that follow it).
     pub max_sdp_attempts: Option<u32>,
+    /// With [`ConnectOptions::session_id`], take the session's generation
+    /// mode as the runtime reports it instead of requiring
+    /// [`ReactorOptions::generation`]: for a client that only observes a
+    /// session another started, whichever way it runs. Sticky for the
+    /// reconnects that follow, like the mode itself.
+    pub adopt_session_generation: bool,
 }
 
 #[derive(Default)]
@@ -305,6 +311,24 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The generation mode `session` reports, for a connection that adopts it:
+/// no echo is a runtime from before the mode existed, so streamed.
+///
+/// # Errors
+///
+/// [`CoreError::GenerationModeMismatch`] for a mode this client does not know.
+fn session_generation(session: &SessionResponse) -> Result<GenerationMode, CoreError> {
+    match session.generation() {
+        None => Ok(GenerationMode::Streamed),
+        Some(mode) if mode == GenerationMode::Streamed.as_str() => Ok(GenerationMode::Streamed),
+        Some(mode) if mode == GenerationMode::Stepped.as_str() => Ok(GenerationMode::Stepped),
+        Some(other) => Err(CoreError::GenerationModeMismatch {
+            requested: GenerationMode::Streamed,
+            echoed: Some(other.to_string()),
+        }),
+    }
+}
+
 /// A step [`Reactor::begin_step`] checked, gave its input frames and wrote
 /// to the data channel (or failed to), for [`Reactor::send_step`] to await.
 /// Always hand it to `send_step`: that is what forgets the request once its
@@ -319,6 +343,10 @@ pub struct Reactor {
     platform: SharedPlatform,
     peer: SharedPeer,
     options: ReactorOptions,
+    /// The generation mode of the current connection: [`ReactorOptions::
+    /// generation`] unless the last `connect()` adopted the session's own.
+    /// A lock of its own, so it is read under the state's.
+    generation: Mutex<GenerationMode>,
     dispatcher: Dispatcher,
     control: ControlCorrelator,
     data: DataCorrelator,
@@ -443,6 +471,7 @@ impl Reactor {
             #[cfg(feature = "webrtc-codecs")]
             input_encoders,
             message_times: MessageTimes::new(),
+            generation: Mutex::new(options.generation),
             state: Mutex::new(State {
                 auto_resume_tracks: options.auto_resume_tracks,
                 sdp_max_attempts: options.sdp_poll.max_attempts,
@@ -550,6 +579,7 @@ impl Reactor {
                 state.sdp_max_attempts = attempts;
             }
         }
+        *self.generation.lock().unwrap() = self.options.generation;
         // Frames timed before this connection belong to no batch of it. Cleared
         // here, at the boundary, not when the reporter task first runs: the host
         // can push frames before that.
@@ -590,7 +620,11 @@ impl Reactor {
             .dispatch(ReactorEvent::SessionIdChanged(Some(session_id.clone())));
         self.set_status(ReactorStatus::Waiting);
 
-        let preset_tracks = self.options.preset_tracks.clone();
+        // The offer depends on the generation mode, so a connection that
+        // adopts the session's mode learns it before building one.
+        let adopts =
+            connect_options.adopt_session_generation && connect_options.session_id.is_some();
+        let preset_tracks = self.options.preset_tracks.clone().filter(|_| !adopts);
         if let Some(preset) = preset_tracks {
             // Parallel path: the caller already knows the model's tracks, so
             // build the SDP offer while the session-ready poll is still in
@@ -636,7 +670,11 @@ impl Reactor {
                 .await?;
         } else {
             let session = self.coordinator.poll_session_ready(&session_id).await?;
-            check_generation(self.options.generation, &session)?;
+            if adopts {
+                *self.generation.lock().unwrap() = session_generation(&session)?;
+            } else {
+                check_generation(self.options.generation, &session)?;
+            }
             let capabilities = session
                 .capabilities
                 .clone()
@@ -793,7 +831,7 @@ impl Reactor {
         preferences: &CodecPreferences,
         local: &LocalStepCodecs,
     ) -> Vec<TrackCapability> {
-        if self.options.generation == GenerationMode::Streamed {
+        if !self.is_stepped() {
             return tracks.to_vec();
         }
         let encoded_inputs = may_encode_step_frames(tracks, preferences, local);
@@ -1608,7 +1646,7 @@ impl Reactor {
         state: Value,
         commands: Vec<StepCommand>,
     ) -> Result<RequestStep, CoreError> {
-        if self.options.generation != GenerationMode::Stepped {
+        if !self.is_stepped() {
             return Err(CoreError::InvalidState(
                 "step() needs a session connected with generation: stepped".into(),
             ));
@@ -2058,8 +2096,11 @@ impl Reactor {
             .push_audio_frame(track_name, data, sample_rate, num_channels);
     }
 
+    /// Whether the current connection runs in [`GenerationMode::Stepped`]:
+    /// as [`ReactorOptions::generation`] asked, or as the adopted session
+    /// reported.
     fn is_stepped(&self) -> bool {
-        self.options.generation == GenerationMode::Stepped
+        *self.generation.lock().unwrap() == GenerationMode::Stepped
     }
 
     /// Whether a pushed input frame goes to the runtime now, in a

@@ -1460,6 +1460,7 @@ pub unsafe extern "C" fn reactor_connect(
                 // defaults stand.
                 auto_resume_tracks: None,
                 max_sdp_attempts: None,
+                adopt_session_generation: false,
             })
             .await?;
             let r2 = r.clone();

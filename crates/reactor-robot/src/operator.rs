@@ -271,6 +271,10 @@ impl Operator {
     /// Nothing is watched yet: every output stays paused, so no media reaches
     /// the operator until [`Operator::watch`].
     ///
+    /// The operator takes the session's generation mode, streamed or stepped,
+    /// as the runtime reports it: it only observes, so how the policy runs is
+    /// the robot's to choose.
+    ///
     /// # Errors
     ///
     /// [`OperatorError::Core`] when the session is not found or not running,
@@ -289,6 +293,7 @@ impl Operator {
             .connect(ConnectOptions {
                 session_id: Some(self.config.session_id.clone()),
                 auto_resume_tracks: Some(false),
+                adopt_session_generation: true,
                 ..Default::default()
             })
             .await?;

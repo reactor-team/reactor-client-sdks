@@ -202,6 +202,7 @@ impl From<JsConnectOptions> for ConnectOptions {
             connection_id: options.connection_id,
             auto_resume_tracks: options.auto_resume_tracks,
             max_sdp_attempts: options.max_attempts,
+            adopt_session_generation: false,
         }
     }
 }
