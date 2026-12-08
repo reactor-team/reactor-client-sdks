@@ -321,6 +321,37 @@ class TestConnect:
             _ = robot.session_id
         robot.close()
 
+    def test_a_library_without_episode_runs_keeps_its_older_accessors(
+        self, lib: FakeRobotLib, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in _ffi.ROBOT_EPISODE_RUN_FUNCTIONS:
+            monkeypatch.delattr(FakeRobotLib, name)
+        assert _ffi.has_robot_accessors(lib)
+        assert not _ffi.has_robot_episode_runs(lib)
+
+        robot = Robot.connect("robot-echo", local=True)
+        assert robot.session_id == "sess_1"
+        episode = robot.start_episode()
+        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+            robot.run_episode(episode)
+        assert robot.end_episode(episode) is True
+        robot.close()
+
+    def test_binding_a_library_without_episode_runs_binds_its_older_accessors(self) -> None:
+        class Symbol:
+            restype: Any = None
+            argtypes: Any = None
+
+        names = _ffi.ROBOT_FUNCTIONS + _ffi.ROBOT_ACCESSORS + _ffi.ROBOT_EPISODES
+        old = type("OldLib", (), {name: Symbol() for name in names})()
+        _ffi._bind_robot(old)  # type: ignore[arg-type]
+
+        # Left unbound, its pointer would come back as a truncated int.
+        assert old.reactor_robot_session_id.restype is ctypes.c_void_p
+        assert old.reactor_robot_media_received.restype is ctypes.c_int
+        assert old.reactor_robot_start_episode.restype is ctypes.c_int
+        assert not _ffi.has_robot_episode_runs(old)
+
 
 # ── capture and send ───────────────────────────────────────────────────────
 

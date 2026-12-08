@@ -357,6 +357,12 @@ ROBOT_ACCESSORS = (
 ROBOT_EPISODES = (
     "reactor_robot_start_episode",
     "reactor_robot_end_episode",
+)
+
+#: The robot's episode runs, added after `ROBOT_EPISODES`: a library may have
+#: those functions and lack these, so they are bound on their own and
+#: `has_robot_episode_runs()` says whether they are there.
+ROBOT_EPISODE_RUN_FUNCTIONS = (
     "reactor_robot_episode_run",
     "reactor_episode_run_wait",
     "reactor_episode_run_free",
@@ -387,6 +393,11 @@ def has_robot_accessors(lib: object) -> bool:
 def has_robot_episodes(lib: object) -> bool:
     """Whether `lib` exports the robot's episode functions."""
     return all(hasattr(lib, name) for name in ROBOT_EPISODES)
+
+
+def has_robot_episode_runs(lib: object) -> bool:
+    """Whether `lib` exports the robot's episode run functions."""
+    return all(hasattr(lib, name) for name in ROBOT_EPISODE_RUN_FUNCTIONS)
 
 
 def _bind_robot(lib: ctypes.CDLL) -> None:
@@ -437,6 +448,7 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     lib.reactor_robot_destroy.argtypes = [ctypes.c_void_p]
     _bind_robot_accessors(lib)
     _bind_robot_episodes(lib)
+    _bind_robot_episode_runs(lib)
 
 
 def _bind_robot_accessors(lib: ctypes.CDLL) -> None:
@@ -472,6 +484,12 @@ def _bind_robot_episodes(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_int),  # ended_out
         error_out,
     ]
+
+
+def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
+    if not has_robot_episode_runs(lib):
+        return
+    error_out = ctypes.POINTER(ctypes.c_void_p)
     # A run handle to free with reactor_episode_run_free, or NULL.
     lib.reactor_robot_episode_run.restype = ctypes.c_void_p
     lib.reactor_robot_episode_run.argtypes = [

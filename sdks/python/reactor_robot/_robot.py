@@ -830,9 +830,15 @@ class Robot:
                 ended, or `max_steps` is negative.
             NotConnectedError: The robot is not connected, or lost its session
                 before the episode ended.
-            RobotError: Ending it at `max_steps` failed.
+            RobotError: Ending it at `max_steps` failed, or the library
+                predates episode runs.
             RuntimeError: The robot is closed.
         """
+        if not _ffi.has_robot_episode_runs(self._lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                "run_episode() needs a newer libreactor_ffi than the one loaded",
+            )
         if max_steps is not None and max_steps < 0:
             raise InvalidArgumentError(
                 _ffi.ROBOT_INVALID_ARGUMENT, f"max_steps must be 0 or more, got {max_steps}"
