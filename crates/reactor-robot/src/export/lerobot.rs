@@ -101,7 +101,8 @@ fn episode_path(template: &str, episode: usize, video_key: &str) -> String {
 /// [`ExportError::Exists`] when `out` holds anything, and nothing is
 /// written. [`ExportError::Empty`] without a recording, or for one with no
 /// step. [`ExportError::Mismatch`] when the recordings' cameras differ, in
-/// their names or their pictures. The errors of
+/// their names or their pictures, or when a step has two state or action
+/// values that flatten to one name. The errors of
 /// [`camera_frames`](super::camera_frames), and [`ExportError::Io`] or
 /// [`ExportError::Format`] when writing fails, which may leave part of the
 /// dataset written.
@@ -152,8 +153,8 @@ pub fn write(
         named_states.extend(states(recording)?);
         named_actions.extend(first_actions(&recording.steps));
     }
-    let state = Columns::from_named(&named_states);
-    let action = Columns::from_named(&named_actions);
+    let state = Columns::from_named(&named_states)?;
+    let action = Columns::from_named(&named_actions)?;
 
     let mut tasks: Vec<String> = Vec::new();
     let mut episodes_meta = Vec::new();

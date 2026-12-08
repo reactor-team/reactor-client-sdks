@@ -18,6 +18,7 @@ pub mod lerobot;
 pub mod mcap;
 pub mod mp4;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -224,7 +225,21 @@ pub struct Columns {
 
 impl Columns {
     /// Columns from each step's named values.
-    pub fn from_named(steps: &[Vec<(String, f64)>]) -> Columns {
+    ///
+    /// # Errors
+    ///
+    /// [`ExportError::Mismatch`] when one step names two values alike, as
+    /// `{"a": {"b": 1}, "a.b": 2}` or `{"a": [1], "a.0": 2}` flatten to: one
+    /// of them would be lost. A name repeated across steps is a column.
+    pub fn from_named(steps: &[Vec<(String, f64)>]) -> Result<Columns, ExportError> {
+        for step in steps {
+            let mut seen = HashSet::new();
+            if let Some((name, _)) = step.iter().find(|(name, _)| !seen.insert(name)) {
+                return Err(ExportError::Mismatch(format!(
+                    "a step has two values named {name:?}, so one would be lost"
+                )));
+            }
+        }
         let mut names: Vec<String> = Vec::new();
         for step in steps {
             for (name, _) in step {
@@ -246,7 +261,7 @@ impl Columns {
                     .collect()
             })
             .collect();
-        Columns { names, rows }
+        Ok(Columns { names, rows })
     }
 }
 
@@ -364,11 +379,30 @@ mod tests {
             vec![("a".into(), 1.0)],
             vec![],
             vec![("b".into(), 2.0), ("a".into(), 3.0)],
-        ]);
+        ])
+        .unwrap();
         assert_eq!(columns.names, ["a", "b"]);
         assert_eq!(columns.rows[0][0], 1.0);
         assert!(columns.rows[0][1].is_nan() && columns.rows[1][0].is_nan());
         assert_eq!(columns.rows[2], [3.0, 2.0]);
+    }
+
+    #[test]
+    fn a_step_with_two_values_flattened_alike_is_refused() {
+        for state in [
+            json!({"a": {"b": 1}, "a.b": 2}),
+            json!({"a": [1], "a.0": 2}),
+            json!({"a": {"0": 1}, "a.0": 2}),
+        ] {
+            let named = [vec![("x".into(), 0.0)], flatten_numbers(&state)];
+            match Columns::from_named(&named) {
+                Err(ExportError::Mismatch(why)) => assert!(why.contains("a."), "{why}"),
+                other => panic!("{state}: expected Mismatch, got {other:?}"),
+            }
+        }
+        // Chunk columns named alike are as ambiguous.
+        let actions = [vec![("j0".into(), 1.0), ("j0".into(), 2.0)]];
+        assert!(Columns::from_named(&actions).is_err());
     }
 
     #[test]
