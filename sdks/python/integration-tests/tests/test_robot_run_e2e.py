@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from conftest import API_KEY, API_URL, LOCAL, pace_session_create
+from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create
 
 from reactor_robot import Actions, Robot, RunStats, UnknownCameraError
 
@@ -39,7 +39,7 @@ def _frame(seq: int) -> Any:
 
 
 async def test_a_robot_built_in_one_call_runs_and_pairs_each_frame_with_its_state() -> None:
-    await pace_session_create()
+    await pace_session_create(ROBOT_API_URL)
     seq = {"frame": 0, "state": 0}
     received: list[Actions] = []
     robot: Robot
@@ -60,7 +60,7 @@ async def test_a_robot_built_in_one_call_runs_and_pairs_each_frame_with_its_stat
     robot = Robot(
         MODEL_NAME,
         API_KEY,
-        api_url=API_URL,
+        api_url=ROBOT_API_URL,
         local=LOCAL,
         hz=HZ,
         cameras={CAMERA: read_scene},
@@ -88,8 +88,8 @@ async def test_a_robot_built_in_one_call_runs_and_pairs_each_frame_with_its_stat
 
 
 async def test_a_reader_for_a_camera_the_model_lacks_fails_the_connect() -> None:
-    await pace_session_create()
-    robot = Robot(MODEL_NAME, API_KEY, api_url=API_URL, local=LOCAL)
+    await pace_session_create(ROBOT_API_URL)
+    robot = Robot(MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=LOCAL)
     robot.camera("elbow", lambda: _frame(0))
     with pytest.raises(UnknownCameraError, match='no camera "elbow"'):
         await robot.connect()
