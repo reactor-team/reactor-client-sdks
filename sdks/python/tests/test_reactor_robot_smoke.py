@@ -627,7 +627,7 @@ class TestContextManager:
         assert _ffi.has_robot_accessors(lib)
         assert not _ffi.has_robot_episode_runs(lib)
 
-        robot = Robot.connect("robot-echo", local=True)
+        robot = Robot("robot-echo", local=True).connect().result(5)
         assert robot.session_id == "sess_1"
         episode = robot.start_episode()
         with pytest.raises(RobotError, match="newer libreactor_ffi"):
@@ -1076,7 +1076,7 @@ class TestEpisodes:
         assert _ffi.has_robot_accessors(lib)
         assert not _ffi.has_robot_episodes(lib)
 
-        robot = Robot.connect("robot-echo", local=True)
+        robot = Robot("robot-echo", local=True).connect().result(5)
         assert robot.session_id == "sess_1"
         assert robot.media_received.video_frames == 0
         with pytest.raises(RobotError, match="newer libreactor_ffi"):
