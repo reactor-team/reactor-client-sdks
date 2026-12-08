@@ -42,6 +42,10 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       swift: ${{ steps.effective.outputs.swift }}
       swift_package: ${{ steps.effective.outputs.swift_package }}
+      # Which coordinator the integration suites below talk to. See the
+      # api-target step.
+      api_target: ${{ steps.api-target.outputs.target }}
+      api_url: ${{ steps.api-target.outputs.url }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -180,6 +184,88 @@ jobs:
             echo "swift=${{ steps.filter.outputs.swift }}" >> "$GITHUB_OUTPUT"
             echo "swift_package=${{ steps.filter.outputs.swift_package }}" >> "$GITHUB_OUTPUT"
           fi
+
+      # The integration suites run against DEV, except on a pull request that
+      # changes an SDK's version (a release PR), which runs them against
+      # production. Production is the environment a release ships to, so the
+      # last check before publishing has to run there. Ordinary PRs and pushes
+      # to main stay off production: a stack of PRs pushed at once opens
+      # hundreds of sessions within minutes, and production on-call is paged
+      # for the errors that load produces.
+      #
+      # Pushes to main run against DEV too. A push that bumps a version is
+      # tested against production by that SDK's release-*.yml before it
+      # publishes anything, so nothing ships without a production run.
+      #
+      # The versions are read the way each release-*.yml reads them, and
+      # compared against the merge base rather than main's tip, so a bump that
+      # landed on main after this branch was cut does not count as this PR's.
+      - name: Which coordinator the integration suites use
+        id: api-target
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          DEV_API_URL: ${{ vars.INTEGRATION_TESTS_DEV_API_URL }}
+          HAS_DEV_KEY: ${{ secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+
+          version_at() {   # <sdk> <rev>
+            case "$1" in
+              js) git show "$2:sdks/js/package.json" 2>/dev/null \
+                    | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version' 2>/dev/null || true ;;
+              python) git show "$2:sdks/python/pyproject.toml" 2>/dev/null \
+                    | awk '/^\[project\]/{f=1;next} /^\[/{f=0} f' \
+                    | grep -m1 '^version' \
+                    | sed -E 's/version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/' || true ;;
+              cpp) git show "$2:sdks/cpp/CMakeLists.txt" 2>/dev/null \
+                    | grep -A4 '^project(' \
+                    | grep -m1 'VERSION' \
+                    | sed -E 's/.*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/' || true ;;
+              java|android) git show "$2:sdks/$1/gradle.properties" 2>/dev/null \
+                    | grep -m1 '^version=' \
+                    | sed -E 's/^version=([0-9]+\.[0-9]+\.[0-9]+.*)$/\1/' || true ;;
+              swift) git show "$2:sdks/swift/Sources/Reactor/ReactorSDK.swift" 2>/dev/null \
+                    | sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' \
+                    | head -1 || true ;;
+            esac
+          }
+
+          TARGET=dev
+          if [ "$EVENT" = "pull_request" ]; then
+            MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+            for sdk in js python cpp java android swift; do
+              OLD=$(version_at "$sdk" "$MERGE_BASE")
+              NEW=$(version_at "$sdk" "$HEAD_SHA")
+              if [ "$OLD" != "$NEW" ]; then
+                echo "::notice::Release PR: the $sdk SDK version changes (${OLD:-<none>} -> ${NEW:-<none>}), so the integration suites run against production."
+                TARGET=prod
+              fi
+            done
+          fi
+
+          if [ "$TARGET" = prod ]; then
+            URL=https://api.reactor.inc
+          else
+            URL="$DEV_API_URL"
+            # Forks get no secrets or variables and skip every integration
+            # suite anyway, so there is nothing to check for them.
+            if [ "$IS_FORK" != "true" ]; then
+              if [ -z "$URL" ]; then
+                echo "::error::Repository variable INTEGRATION_TESTS_DEV_API_URL is not set. The integration suites need it to run against DEV."
+                exit 1
+              fi
+              if [ "$HAS_DEV_KEY" != "true" ]; then
+                echo "::error::Repository secret INTEGRATION_TESTS_DEV_REACTOR_API_KEY is not set. The integration suites need it to run against DEV."
+                exit 1
+              fi
+            fi
+            echo "::notice::The integration suites run against DEV ($URL)."
+          fi
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
 
   # Repo-wide checks: fast, text-only, and about the repository rather than about
   # any one binding — so they always run and need no compiler.
@@ -388,7 +474,9 @@ jobs:
         env:
           # A dedicated secret, not the general REACTOR_API_KEY examples use —
           # this key exists only to run this suite (shared with js-integration-tests).
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # DEV or production, per the changes job's api-target step.
+          REACTOR_API_URL: ${{ needs.changes.outputs.api_url }}
+          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ needs.changes.outputs.api_target == 'prod' && secrets.INTEGRATION_TESTS_REACTOR_API_KEY || secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY }}
         run: mise run test:python:integration-tests
 
   js:
@@ -515,7 +603,9 @@ jobs:
         env:
           # A dedicated secret, not the general REACTOR_API_KEY examples use —
           # this key exists only to run this suite.
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # DEV or production, per the changes job's api-target step.
+          REACTOR_API_URL: ${{ needs.changes.outputs.api_url }}
+          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ needs.changes.outputs.api_target == 'prod' && secrets.INTEGRATION_TESTS_REACTOR_API_KEY || secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY }}
         run: mise run test:js:integration-tests
 
   cpp:
@@ -618,7 +708,9 @@ jobs:
       # task, and a wrapper each caller had to remember is the drift that rule exists to prevent.
       - run: mise run test:java:integration-tests
         env:
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # DEV or production, per the changes job's api-target step.
+          REACTOR_API_URL: ${{ needs.changes.outputs.api_url }}
+          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ needs.changes.outputs.api_target == 'prod' && secrets.INTEGRATION_TESTS_REACTOR_API_KEY || secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY }}
 
   java:
     name: Java SDK (JDK ${{ matrix.jdk }})
@@ -841,7 +933,9 @@ jobs:
       - name: Run the live suite on an x86_64 emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # DEV or production, per the changes job's api-target step.
+          REACTOR_API_URL: ${{ needs.changes.outputs.api_url }}
+          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ needs.changes.outputs.api_target == 'prod' && secrets.INTEGRATION_TESTS_REACTOR_API_KEY || secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY }}
           # The artifact above is this commit's cross-build. Without this the mise task's
           # `depends` would rebuild it here. The script still verifies what it was handed — see
           # its own comment for why this is opt-in rather than "skip if the files are there".
@@ -1005,7 +1099,9 @@ jobs:
           # A dedicated secret, not the general REACTOR_API_KEY examples use —
           # this key exists only to run this suite (shared with
           # js-integration-tests/python-integration-tests).
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # DEV or production, per the changes job's api-target step.
+          REACTOR_API_URL: ${{ needs.changes.outputs.api_url }}
+          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ needs.changes.outputs.api_target == 'prod' && secrets.INTEGRATION_TESTS_REACTOR_API_KEY || secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY }}
         run: mise run test:cpp:integration-tests
 
   swift-integration-tests:
@@ -1042,7 +1138,9 @@ jobs:
       - name: Swift SDK integration tests (real FFI, real model)
         env:
           # Same dedicated secret js/python/cpp-integration-tests use.
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # DEV or production, per the changes job's api-target step.
+          REACTOR_API_URL: ${{ needs.changes.outputs.api_url }}
+          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ needs.changes.outputs.api_target == 'prod' && secrets.INTEGRATION_TESTS_REACTOR_API_KEY || secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY }}
         run: mise run test:swift:integration-tests
 
   swift-integration-tests-ios-simulator:
@@ -1088,7 +1186,9 @@ jobs:
       # reasoning as swift-package's own single-line job.
       - name: Swift SDK integration tests, iOS Simulator (real FFI, real model)
         env:
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # DEV or production, per the changes job's api-target step.
+          REACTOR_API_URL: ${{ needs.changes.outputs.api_url }}
+          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ needs.changes.outputs.api_target == 'prod' && secrets.INTEGRATION_TESTS_REACTOR_API_KEY || secrets.INTEGRATION_TESTS_DEV_REACTOR_API_KEY }}
           # Package.swift's binaryTarget resolves to this archive rather than
           # the dev (REACTOR_SWIFT_DEV) or released shape — the whole point:
           # xcodebuild picks the right slice per destination on its own.

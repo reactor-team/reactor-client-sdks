@@ -152,9 +152,14 @@ jobs:
   integration-tests:
     name: Integration tests (real FFI, real model)
     needs: detect-version
-    # Skipped on pull_request only: ci.yml runs the same suite on the same commit, and reactor/echo
+    # Skipped on pull_request: ci.yml runs the same suite on the same commit, and reactor/echo
     # does not have the session quota for both workflows racing it.
-    if: github.event_name != 'pull_request'
+    #
+    # Also skipped on a push that does not bump the version: this suite runs
+    # against production, and production only needs to see a commit that is
+    # about to be published. ci.yml already ran it against DEV for every
+    # other push. A workflow_dispatch always runs it, dry run included.
+    if: github.event_name == 'workflow_dispatch' || needs.detect-version.outputs.bumped == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

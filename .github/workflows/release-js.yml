@@ -191,7 +191,12 @@ jobs:
     # pull_request event (see `release`'s `bumped` gate below, true only for
     # push/workflow_dispatch), so this only needs to run before an actual
     # release.
-    if: github.event_name != 'pull_request'
+    #
+    # Also skipped on a push that does not bump the version: this suite runs
+    # against production, and production only needs to see a commit that is
+    # about to be published. ci.yml already ran it against DEV for every
+    # other push. A workflow_dispatch always runs it, dry run included.
+    if: github.event_name == 'workflow_dispatch' || needs.detect-version.outputs.bumped == 'true'
     # No cross-workflow lock against reactor/echo's shared quota — see
     # ci.yml's js-integration-tests job for the numbers (worst case, this
     # job racing ci.yml's own js-integration-tests plus the other two
