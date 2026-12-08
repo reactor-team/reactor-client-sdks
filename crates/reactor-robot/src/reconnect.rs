@@ -38,6 +38,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use futures::lock::{Mutex as AsyncMutex, OwnedMutexGuard};
+
 use crate::future::CancelToken;
 
 /// How a robot spaces its reconnect attempts, and how many it makes.
@@ -233,11 +235,28 @@ impl ConnectionDelivery {
 /// The robot wants it from the moment [`Robot::connect`](crate::Robot::connect)
 /// succeeds until [`Robot::disconnect`](crate::Robot::disconnect), or until
 /// it gives up reconnecting: only a connection it wants is reconnected.
+///
+/// A reconnect holds the link's turn from [`Link::begin`] until it drops
+/// what that returned, so [`Link::release_and_wait`] returns only once the
+/// reconnect it stopped has ended, and nothing it started outlives the
+/// disconnect. Dropping the link stops the reconnect running, so a robot
+/// dropped while it waits to try again ends its reconnect too.
 #[derive(Debug, Default)]
 pub struct Link {
     wanted: AtomicBool,
     /// Cancels the reconnect running, if one is.
     reconnect: Mutex<Option<CancelToken>>,
+    /// Held by the reconnect running, from its start to its end.
+    turn: Arc<AsyncMutex<()>>,
+}
+
+/// A reconnect [`Link::begin`] started: what cancels it, and the link's turn,
+/// held until this is dropped.
+#[derive(Debug)]
+pub struct Reconnect {
+    /// Cancelled by [`Link::release`], or when the link is dropped.
+    pub cancel: CancelToken,
+    _turn: OwnedMutexGuard<()>,
 }
 
 impl Link {
@@ -252,7 +271,7 @@ impl Link {
     }
 
     /// The robot no longer wants its connection: stops the reconnect
-    /// running, if one is.
+    /// running, if one is, without waiting for it to end.
     pub fn release(&self) {
         self.wanted.store(false, Ordering::SeqCst);
         if let Some(cancel) = self.reconnect.lock().unwrap().take() {
@@ -260,9 +279,18 @@ impl Link {
         }
     }
 
-    /// Starts a reconnect, and returns what cancels it; `None` when the robot
-    /// does not want its connection, or a reconnect already runs.
-    pub fn begin(&self) -> Option<CancelToken> {
+    /// [`Link::release`], then waits until the reconnect it stopped, if one
+    /// ran, has ended: dropped what [`Link::begin`] returned.
+    pub async fn release_and_wait(&self) {
+        self.release();
+        drop(self.turn.lock().await);
+    }
+
+    /// Starts a reconnect, once the one before has ended, and returns it;
+    /// `None` when the robot does not want its connection, or a reconnect
+    /// already runs.
+    pub async fn begin(&self) -> Option<Reconnect> {
+        let turn = Arc::clone(&self.turn).lock_owned().await;
         let mut running = self.reconnect.lock().unwrap();
         if !self.wanted() || running.is_some() {
             return None;
@@ -273,7 +301,10 @@ impl Link {
         if !self.wanted() {
             cancel.cancel();
         }
-        Some(cancel)
+        Some(Reconnect {
+            cancel,
+            _turn: turn,
+        })
     }
 
     /// The reconnect started with [`Link::begin`] ended.
@@ -282,9 +313,21 @@ impl Link {
     }
 }
 
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Ok(running) = self.reconnect.get_mut() {
+            if let Some(cancel) = running.take() {
+                cancel.cancel();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::executor::block_on;
+    use futures::FutureExt;
 
     #[test]
     fn the_wait_doubles_from_initial_ms_up_to_max_ms() {
@@ -315,17 +358,48 @@ mod tests {
     #[test]
     fn a_reconnect_runs_only_while_the_connection_is_wanted_and_one_at_a_time() {
         let link = Link::default();
-        assert!(link.begin().is_none(), "not wanted before a connect");
+        assert!(
+            block_on(link.begin()).is_none(),
+            "not wanted before a connect"
+        );
         link.connected();
-        let cancel = link.begin().unwrap();
-        assert!(link.begin().is_none(), "one at a time");
+        let reconnect = block_on(link.begin()).unwrap();
+        // One at a time: a second begin waits for the first to end.
+        assert!(link.begin().now_or_never().is_none());
         link.release();
-        assert!(cancel.is_cancelled(), "release stops it");
+        assert!(reconnect.cancel.is_cancelled(), "release stops it");
         link.end();
-        assert!(link.begin().is_none());
+        drop(reconnect);
+        assert!(block_on(link.begin()).is_none());
         link.connected();
-        let again = link.begin().unwrap();
-        assert!(!again.is_cancelled());
+        let again = block_on(link.begin()).unwrap();
+        assert!(!again.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn release_and_wait_returns_once_the_reconnect_it_stopped_ended() {
+        let link = Link::default();
+        link.connected();
+        let reconnect = block_on(link.begin()).unwrap();
+        let mut waiting = Box::pin(link.release_and_wait());
+        assert!((&mut waiting).now_or_never().is_none(), "still running");
+        assert!(reconnect.cancel.is_cancelled());
+        link.end();
+        drop(reconnect);
+        assert!(waiting.now_or_never().is_some());
+        // With no reconnect running, it returns at once.
+        assert!(link.release_and_wait().now_or_never().is_some());
+    }
+
+    #[test]
+    fn dropping_the_link_stops_the_reconnect_running() {
+        let link = Link::default();
+        link.connected();
+        let reconnect = block_on(link.begin()).unwrap();
+        let cancel = reconnect.cancel.clone();
+        drop(reconnect);
+        drop(link);
+        assert!(cancel.is_cancelled());
     }
 
     #[test]

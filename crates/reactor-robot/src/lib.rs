@@ -140,7 +140,7 @@ pub use operator::{
 };
 pub use pending::{PendingActions, PendingError};
 pub use reconnect::{
-    ConnectionCallback, ConnectionDelivery, ConnectionEvent, ConnectionState, Link,
+    ConnectionCallback, ConnectionDelivery, ConnectionEvent, ConnectionState, Link, Reconnect,
     ReconnectConfig, DEFAULT_RECONNECT,
 };
 pub use registry::{CameraMismatch, Registry, SetError};

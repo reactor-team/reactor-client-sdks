@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
 use prost::Message as _;
 use reactor_core::error::CoreError;
@@ -57,6 +57,22 @@ struct Runtime {
     forgotten_below: AtomicU32,
     /// Every request, as `METHOD path`.
     requests: Mutex<Vec<String>>,
+    /// Holds the next request about a session until this sender's
+    /// receiver is dropped: an attempt caught in flight.
+    stall_next: Mutex<Option<oneshot::Receiver<()>>>,
+    /// A request is stalled, or was.
+    stalled: AtomicBool,
+    /// The stalled request was dropped before it was answered.
+    abandoned: Arc<AtomicBool>,
+}
+
+/// Marks a stalled request abandoned when it is dropped unanswered.
+struct Abandoned(Arc<AtomicBool>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Runtime {
@@ -115,6 +131,13 @@ impl HttpClient for Runtime {
         }
         if self.down.load(Ordering::SeqCst) {
             return Err(CoreError::Http("connection refused".into()));
+        }
+        let stall = self.stall_next.lock().unwrap().take();
+        if let Some(release) = stall {
+            let abandoned = Abandoned(Arc::clone(&self.abandoned));
+            self.stalled.store(true, Ordering::SeqCst);
+            let _ = release.await;
+            std::mem::forget(abandoned);
         }
         match (req.method, route) {
             (Method::Get, "transport/webrtc/ice_servers") => {
@@ -350,6 +373,20 @@ fn kept_robot(
     config: RobotConfig,
     runtime: Arc<Runtime>,
 ) -> (Arc<Robot>, Arc<Connection>, Arc<Heard>) {
+    let (robot, connection, heard, _driver) = driven_robot(config, runtime);
+    (robot, connection, heard)
+}
+
+/// [`kept_robot`], with the task that keeps it connected.
+fn driven_robot(
+    config: RobotConfig,
+    runtime: Arc<Runtime>,
+) -> (
+    Arc<Robot>,
+    Arc<Connection>,
+    Arc<Heard>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tx, mut rx) = mpsc::unbounded();
     let connection = Arc::new(Connection {
         events: tx,
@@ -370,7 +407,7 @@ fn kept_robot(
             client.handle_peer_event(event).await;
         }
     });
-    tokio::spawn(robot.keep_connected());
+    let driver = tokio::spawn(robot.keep_connected());
 
     let heard = Arc::new(Heard::default());
     let to = Arc::clone(&heard);
@@ -381,7 +418,7 @@ fn kept_robot(
     robot.execute(move |row: ActionRow| to.rows.lock().unwrap().push((row.step(), row.index)));
     robot.camera("scene", || Some(CameraFrame::rgb8(2, 2, vec![7; 12])));
     drop(robot.set([("task", json!("pick"))]));
-    (robot, connection, heard)
+    (robot, connection, heard, driver)
 }
 
 /// Reconnects within a few milliseconds, so the tests run fast.
@@ -645,4 +682,106 @@ async fn disconnect_stops_a_reconnect_and_without_reconnect_the_robot_stays_down
     robot.disconnect().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(heard.states(), [ConnectionState::Connected]);
+}
+
+/// Waits a minute before each attempt: once it said it reconnects, the
+/// robot is waiting.
+fn slow() -> ReconnectConfig {
+    ReconnectConfig {
+        initial_ms: 60_000,
+        max_ms: 60_000,
+        max_attempts: None,
+    }
+}
+
+/// The robot is connected, joined, and plays a chunk.
+async fn assert_usable(robot: &Robot, connection: &Connection, heard: &Heard) {
+    // Long enough for a cleanup left from the reconnect stopped to land.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(robot.joined().is_some(), "joined");
+    assert!(robot.session_id().is_some(), "connected");
+    let rows = heard.rows().len();
+    // Its first row owns a second, so it plays however busy the machine is.
+    let mut chunk = actions(robot, 0);
+    chunk["data"]["dt_ms"] = json!(1000.0);
+    connection.broadcast(chunk);
+    wait_for("the chunk to play", || heard.rows().len() > rows).await;
+    assert!(robot.joined().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_right_after_disconnect_stopped_a_waiting_reconnect_stays_joined() {
+    let runtime = Arc::new(Runtime::default());
+    let (robot, connection, heard) = kept_robot(config(Some(slow())), Arc::clone(&runtime));
+    connect(&robot).await;
+    runtime.down.store(true, Ordering::SeqCst);
+    connection.drop_link();
+    wait_for("the wait before the first attempt", || {
+        heard.states().contains(&ConnectionState::Reconnecting)
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(1), robot.disconnect())
+        .await
+        .expect("a waiting reconnect stops at once");
+    runtime.down.store(false, Ordering::SeqCst);
+    connect(&robot).await;
+    assert_usable(&robot, &connection, &heard).await;
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_right_after_disconnect_stopped_an_attempt_in_flight_stays_joined() {
+    let runtime = Arc::new(Runtime::default());
+    let (robot, connection, heard) = kept_robot(config(Some(quick())), Arc::clone(&runtime));
+    connect(&robot).await;
+    let (_release, stalled) = oneshot::channel();
+    *runtime.stall_next.lock().unwrap() = Some(stalled);
+    connection.drop_link();
+    wait_for("an attempt in flight", || {
+        runtime.stalled.load(Ordering::SeqCst)
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), robot.disconnect())
+        .await
+        .expect("disconnect must not hang");
+    assert!(
+        runtime.abandoned.load(Ordering::SeqCst),
+        "disconnect returns once the attempt it stopped has ended"
+    );
+    assert!(robot.session_id().is_none());
+
+    connect(&robot).await;
+    assert_usable(&robot, &connection, &heard).await;
+    assert!(
+        !heard.states().contains(&ConnectionState::Reconnected),
+        "the attempt stopped never tells it reconnected"
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_robot_dropped_while_its_reconnect_waits_is_dropped_and_the_driver_ends() {
+    let runtime = Arc::new(Runtime::default());
+    let (robot, connection, heard, driver) =
+        driven_robot(config(Some(slow())), Arc::clone(&runtime));
+    connect(&robot).await;
+    runtime.down.store(true, Ordering::SeqCst);
+    connection.drop_link();
+    wait_for("the wait before the first attempt", || {
+        heard.states().contains(&ConnectionState::Reconnecting)
+    })
+    .await;
+
+    let weak = Arc::downgrade(&robot);
+    drop(robot);
+    assert!(
+        weak.upgrade().is_none(),
+        "the reconnect keeps no robot alive"
+    );
+    tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("the driver ends with the robot")
+        .unwrap();
 }

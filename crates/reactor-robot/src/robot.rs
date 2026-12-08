@@ -878,8 +878,11 @@ impl Robot {
     /// stops a reconnect running.
     ///
     /// The future follows the robot from the moment it is called, so call it
-    /// before [`Robot::connect`]. It ends once the robot is dropped; it holds
-    /// the robot weakly, so it never keeps it alive.
+    /// before [`Robot::connect`]. It holds the robot weakly, so it never keeps
+    /// it alive: it reaches the robot only for each step of a reconnect, an
+    /// attempt or an event to tell, and never while it waits to try again. It
+    /// ends once the robot is dropped, at once when that happens during such
+    /// a wait.
     pub fn keep_connected(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
         let mut events = self.reactor.subscribe();
         let robot = Arc::downgrade(self);
@@ -889,109 +892,12 @@ impl Robot {
                 {
                     continue;
                 }
-                let Some(robot) = robot.upgrade() else {
-                    return;
-                };
-                robot.recover(&mut events).await;
-            }
-        }
-    }
-
-    /// Reconnects while the robot wants its connection and its session is
-    /// not ready; returns once it is back, gave up, or was disconnected.
-    async fn recover(&self, events: &mut UnboundedReceiver<ReactorEvent>) {
-        while self.reactor.status() != ReactorStatus::Ready {
-            let Some(cancel) = self.link.begin() else {
-                return;
-            };
-            self.reconnect_until_ready(&cancel).await;
-            self.link.end();
-            // The reconnect's own status changes are spent; a loss after it
-            // shows in the status, read again above.
-            while events.try_recv().is_ok() {}
-        }
-    }
-
-    /// Drops what the lost connection held, then reconnects with a backoff
-    /// until the robot is back, gives up, or `cancel`.
-    async fn reconnect_until_ready(&self, cancel: &CancelToken) {
-        let Some(config) = self.config.reconnect else {
-            self.connection.emit(
-                ConnectionEvent::new(ConnectionState::Disconnected, 0)
-                    .session(self.session_id())
-                    .detail("the session stopped being ready; reconnecting is off"),
-            );
-            self.give_up().await;
-            return;
-        };
-        self.connection.emit(
-            ConnectionEvent::new(ConnectionState::Disconnected, 0)
-                .session(self.session_id())
-                .detail("the session stopped being ready"),
-        );
-        self.drop_connection();
-        let mut attempt = 0_u32;
-        let mut last_error = None;
-        loop {
-            attempt = attempt.saturating_add(1);
-            if !config.allows(attempt) {
-                let detail = match last_error {
-                    Some(error) => format!("gave up after {} attempts: {error}", attempt - 1),
-                    None => format!("gave up after {} attempts", attempt - 1),
-                };
-                self.fail(attempt - 1, detail).await;
-                return;
-            }
-            let delay = last_error
-                .as_ref()
-                .and_then(RobotError::retry_after)
-                .unwrap_or_else(|| config.delay(attempt));
-            let mut event = ConnectionEvent::new(ConnectionState::Reconnecting, attempt)
-                .session(self.session_id())
-                .detail(format!("in {} ms", delay.as_millis()));
-            if let Some(error) = &last_error {
-                event = event.detail(format!(
-                    "in {} ms; the attempt before failed: {error}",
-                    delay.as_millis()
-                ));
-            }
-            self.connection.emit(event);
-            let wait = self.platform.sleep(delay);
-            if let Either::Right(_) = select(wait, cancel.cancelled()).await {
-                return;
-            }
-            let attempt_future = Box::pin(self.reconnect_once());
-            match select(attempt_future, cancel.cancelled()).await {
-                Either::Left((Ok(()), _)) => {
-                    log::info!("the robot reconnected after {attempt} attempts");
-                    self.connection.emit(
-                        ConnectionEvent::new(ConnectionState::Reconnected, attempt)
-                            .session(self.session_id()),
-                    );
-                    // A new connection, so a new offset; as with the first,
-                    // only once the robot is back.
-                    self.run_clock_offset().await;
-                    return;
-                }
-                Either::Left((Err(error), _)) if !error.recoverable() => {
-                    self.fail(attempt, format!("gave up: {error}")).await;
-                    return;
-                }
-                Either::Left((Err(error), _)) => {
-                    log::warn!("could not reconnect the robot ({error}); trying again");
-                    last_error = Some(error);
-                }
-                Either::Right(((), attempt_future)) => {
-                    // Disconnected meanwhile: nothing the attempt started stays.
-                    drop(attempt_future);
-                    self.drop_connection();
-                    let _ = self.reactor.disconnect(false).await;
+                if recover(&robot, &mut events).await.is_break() {
                     return;
                 }
             }
         }
     }
-
     /// One reconnect attempt: resumes the session when the runtime still
     /// keeps it, or starts a new one, then joins, sets the fields and
     /// publishes the cameras. A failed attempt leaves the transport down.
@@ -1525,9 +1431,12 @@ impl Robot {
     ///
     /// Every capture still waiting for its actions ends with
     /// [`PendingError::Disconnected`](crate::pending::PendingError::Disconnected).
-    /// A reconnect running stops, and the robot is not reconnected.
+    /// A reconnect running stops, and the robot is not reconnected: this
+    /// returns once that reconnect has ended.
     pub async fn disconnect(&self) {
-        self.link.release();
+        // Waits for the reconnect it stops to end, so nothing that reconnect
+        // started outlives this call, and a connect after it is left alone.
+        self.link.release_and_wait().await;
         {
             // One critical section, in the order `start` takes the two locks,
             // so a run cannot be installed between the stop and the queues
@@ -1667,6 +1576,156 @@ fn register_while_ready(
         return Err(SendError::NotConnected);
     }
     Ok(pending)
+}
+
+/// Reconnects `robot` while it wants its connection and its session is not
+/// ready; continues once it is back, gave up, or was disconnected, and
+/// breaks once the robot is gone.
+///
+/// Holds the robot only for each step, never across a wait.
+async fn recover(
+    robot: &Weak<Robot>,
+    events: &mut UnboundedReceiver<ReactorEvent>,
+) -> ControlFlow<()> {
+    loop {
+        let reconnect = {
+            let Some(strong) = robot.upgrade() else {
+                return ControlFlow::Break(());
+            };
+            if strong.reactor.status() == ReactorStatus::Ready {
+                return ControlFlow::Continue(());
+            }
+            let Some(reconnect) = strong.link.begin().await else {
+                return ControlFlow::Continue(());
+            };
+            reconnect
+        };
+        let flow = reconnect_until_ready(robot, &reconnect.cancel).await;
+        if let Some(strong) = robot.upgrade() {
+            strong.link.end();
+        }
+        // The link's turn is given back only now, so a disconnect that
+        // cancelled this reconnect returns once it ended.
+        drop(reconnect);
+        if flow.is_break() || robot.strong_count() == 0 {
+            return ControlFlow::Break(());
+        }
+        // The reconnect's own status changes are spent; a loss after it
+        // shows in the status, read again above.
+        while events.try_recv().is_ok() {}
+    }
+}
+
+/// Drops what the lost connection held, then reconnects with a backoff until
+/// the robot is back, gives up, or `cancel`; breaks once the robot is gone.
+///
+/// The robot is held for each attempt and each event told, and released
+/// before each wait: a robot dropped while its reconnect waits is dropped,
+/// and its link cancels the wait.
+async fn reconnect_until_ready(robot: &Weak<Robot>, cancel: &CancelToken) -> ControlFlow<()> {
+    let (config, platform) = {
+        let Some(strong) = robot.upgrade() else {
+            return ControlFlow::Break(());
+        };
+        let Some(config) = strong.config.reconnect else {
+            strong.connection.emit(
+                ConnectionEvent::new(ConnectionState::Disconnected, 0)
+                    .session(strong.session_id())
+                    .detail("the session stopped being ready; reconnecting is off"),
+            );
+            strong.give_up().await;
+            return ControlFlow::Continue(());
+        };
+        strong.connection.emit(
+            ConnectionEvent::new(ConnectionState::Disconnected, 0)
+                .session(strong.session_id())
+                .detail("the session stopped being ready"),
+        );
+        strong.drop_connection();
+        (config, Arc::clone(&strong.platform))
+    };
+    let mut attempt = 0_u32;
+    let mut last_error: Option<RobotError> = None;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let delay = {
+            let Some(strong) = robot.upgrade() else {
+                return ControlFlow::Break(());
+            };
+            if !config.allows(attempt) {
+                let detail = match last_error {
+                    Some(error) => format!("gave up after {} attempts: {error}", attempt - 1),
+                    None => format!("gave up after {} attempts", attempt - 1),
+                };
+                strong.fail(attempt - 1, detail).await;
+                return ControlFlow::Continue(());
+            }
+            let delay = last_error
+                .as_ref()
+                .and_then(RobotError::retry_after)
+                .unwrap_or_else(|| config.delay(attempt));
+            let mut event = ConnectionEvent::new(ConnectionState::Reconnecting, attempt)
+                .session(strong.session_id())
+                .detail(format!("in {} ms", delay.as_millis()));
+            if let Some(error) = &last_error {
+                event = event.detail(format!(
+                    "in {} ms; the attempt before failed: {error}",
+                    delay.as_millis()
+                ));
+            }
+            strong.connection.emit(event);
+            delay
+        };
+        // No strong reference here: the robot may be dropped while it waits.
+        if let Either::Left(_) = select(cancel.cancelled(), platform.sleep(delay)).await {
+            return gone_or_continue(robot);
+        }
+        let Some(strong) = robot.upgrade() else {
+            return ControlFlow::Break(());
+        };
+        // The cancel first: once the reconnect is cancelled, the attempt is
+        // not polled again.
+        let outcome = match select(cancel.cancelled(), Box::pin(strong.reconnect_once())).await {
+            Either::Left(_) => return ControlFlow::Continue(()),
+            Either::Right((outcome, _)) => outcome,
+        };
+        // Cancelled as it finished: the disconnect waiting for this one does
+        // what is left.
+        if cancel.is_cancelled() {
+            return ControlFlow::Continue(());
+        }
+        match outcome {
+            Ok(()) => {
+                log::info!("the robot reconnected after {attempt} attempts");
+                strong.connection.emit(
+                    ConnectionEvent::new(ConnectionState::Reconnected, attempt)
+                        .session(strong.session_id()),
+                );
+                // A new connection, so a new offset; as with the first, only
+                // once the robot is back, and never past a disconnect.
+                let _ = select(cancel.cancelled(), Box::pin(strong.run_clock_offset())).await;
+                return ControlFlow::Continue(());
+            }
+            Err(error) if !error.recoverable() => {
+                strong.fail(attempt, format!("gave up: {error}")).await;
+                return ControlFlow::Continue(());
+            }
+            Err(error) => {
+                log::warn!("could not reconnect the robot ({error}); trying again");
+                last_error = Some(error);
+            }
+        }
+    }
+}
+
+/// Breaks when the robot is gone, which is also why a wait is cancelled
+/// when it was not disconnected.
+fn gone_or_continue(robot: &Weak<Robot>) -> ControlFlow<()> {
+    if robot.strong_count() == 0 {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
 }
 
 #[cfg(test)]
