@@ -710,11 +710,53 @@ async fn a_step_sends_one_request_with_state_commands_and_buffered_inputs() {
     )
     .await;
     let output = stepping.await.unwrap().unwrap();
+    assert_eq!(
+        reactor.step_results_received(),
+        1,
+        "a result handed to its step is counted"
+    );
     assert_eq!(output.step, 1);
     assert_eq!(output.elapsed, 1.5);
     assert_eq!(output.tracks[0].track, "out");
     assert_eq!(output.tracks[0].frames[0].data, [9, 9, 9]);
     assert_eq!(output.tracks[0].frames[0].shape, [1, 1, 3]);
+}
+
+/// Every result handed to its awaiting step advances
+/// [`Reactor::step_results_received`]; one no step awaits does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_result_handed_to_its_step_is_counted() {
+    let peer = Arc::new(DataPeer::new(crate::protocol::DEFAULT_MAX_MESSAGE_BYTES));
+    let reactor = make_ready_reactor(peer.clone(), GenerationMode::Stepped);
+    let result = |step| {
+        data_server_message::Payload::StepResult(StepResult {
+            step,
+            tracks: vec![],
+            elapsed_seconds: 0.1,
+            files: vec![],
+            error: None,
+            failure_code: StepFailureCode::Unspecified as i32,
+            code: None,
+            entry: None,
+            data: None,
+        })
+    };
+    assert_eq!(reactor.step_results_received(), 0);
+    for step in 1..=2 {
+        let (stepping, sent) = start_step(&reactor, &peer, Value::Null, vec![]).await;
+        feed(
+            &reactor,
+            &sent.request_id,
+            MessageKind::Response,
+            result(step),
+        )
+        .await;
+        assert_eq!(stepping.await.unwrap().unwrap().step, step);
+        assert_eq!(reactor.step_results_received(), step);
+    }
+    // A result whose step no longer waits reaches nobody.
+    feed(&reactor, "gone", MessageKind::Response, result(3)).await;
+    assert_eq!(reactor.step_results_received(), 2);
 }
 
 /// The result is the step's one answer: it resolves the step with its

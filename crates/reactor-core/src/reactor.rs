@@ -337,9 +337,6 @@ pub struct Reactor {
     stage_times: Arc<StageTimes>,
     /// Stepped mode: input frames pushed and not sent yet, per track.
     step_inputs: StepInputs,
-    /// Stepped mode: the step results received for an awaiting `step()`, in
-    /// the order the data channel delivered them among the model's messages.
-    step_results: std::sync::atomic::AtomicU64,
     /// Stepped mode: held across one push's buffering or sending, so a drain
     /// of the buffered frames and a push from another thread cannot interleave
     /// and reorder a track's frames.
@@ -438,7 +435,6 @@ impl Reactor {
             stats: StatsSampler::new(),
             stage_times: Arc::new(StageTimes::new()),
             step_inputs: StepInputs::new(),
-            step_results: std::sync::atomic::AtomicU64::new(0),
             push_lock: Mutex::new(()),
             frame_decoders,
             track_control: Mutex::new(()),
@@ -509,8 +505,12 @@ impl Reactor {
     /// [`Reactor::subscribe_tapped`] tap, it tells how many results came
     /// before the event, as the data channel interleaved them with the
     /// model's messages.
+    ///
+    /// Each result is counted before its step can read it: a step that
+    /// reads this once its result came reads a count that includes it, its
+    /// place among the results while no other step runs at once.
     pub fn step_results_received(&self) -> u64 {
-        self.step_results.load(std::sync::atomic::Ordering::SeqCst)
+        self.data.step_results_received()
     }
 
     /// [`Reactor::subscribe`], with `tap` called with each event on the
@@ -1134,15 +1134,6 @@ impl Reactor {
         let Some(handled) = handled else {
             return;
         };
-        if handled.correlated
-            && matches!(
-                handled.payload,
-                Some(data_server_message::Payload::StepResult(_))
-            )
-        {
-            self.step_results
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
         match handled.payload {
             None => {
                 // A bodyless command acknowledgement — already delivered to

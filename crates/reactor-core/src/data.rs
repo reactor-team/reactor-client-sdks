@@ -74,6 +74,9 @@ pub struct DataCorrelator {
     /// arrived, by `request_id`, for the awaiting step to take with
     /// [`DataCorrelator::take_step_tracks`].
     step_tracks: Mutex<HashMap<String, DecodedTracks>>,
+    /// The step results handed to an awaiting step, counted before each is
+    /// handed over ([`DataCorrelator::step_results_received`]).
+    step_results: AtomicU64,
 }
 
 /// A step result's tracks, decoded, or the first failure decoding them.
@@ -213,7 +216,12 @@ impl DataCorrelator {
                             .unwrap()
                             .insert(request_id.clone(), decoded);
                     }
+                    // Counted before it is handed over, so the step that
+                    // takes it reads a count that includes it.
+                    self.step_results.fetch_add(1, Ordering::SeqCst);
                     if tx.send(Ok(payload)).is_err() {
+                        // Its step gave up: nobody took it.
+                        self.step_results.fetch_sub(1, Ordering::SeqCst);
                         self.step_tracks.lock().unwrap().remove(&request_id);
                     }
                     return Some(HandledMessage {
@@ -248,6 +256,14 @@ impl DataCorrelator {
             payload,
             correlated,
         })
+    }
+
+    /// How many step results were handed to the step that awaited each.
+    /// Counted as each is handed over, before its step can read it, so the
+    /// step reads a count that includes its own result: the result's place
+    /// among them, when no other step ran at once.
+    pub fn step_results_received(&self) -> u64 {
+        self.step_results.load(Ordering::SeqCst)
     }
 
     /// Forget a request (after a timeout) so a late response is not
