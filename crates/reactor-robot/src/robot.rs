@@ -119,7 +119,8 @@ impl Robot {
     /// the session is no longer ready, and [`SendError::UnknownCamera`] for a
     /// frame of a camera the robot did not publish; either way nothing of the
     /// capture was sent. [`SendError::Core`] when the data channel refused the
-    /// state; the frames were queued all the same.
+    /// state, or it is larger than a message may be; the state is sent before
+    /// the frames are queued, so none of them was either.
     pub fn send(&self, capture: Capture) -> Result<(), SendError> {
         let guard = self.queues.lock().unwrap();
         let queues = match guard.as_ref() {
@@ -134,13 +135,15 @@ impl Robot {
         }
         let capture_time_us = capture.capture_time_us();
         let (frames, state) = capture.into_parts();
+        // The state goes first: its send is the one step left that can fail,
+        // and a failure then leaves none of the capture's frames queued.
+        if let Some(state) = state {
+            send_observe(&self.peer, capture_time_us, &state)?;
+        }
         for frame in frames {
             queues.enqueue(frame);
         }
         drop(guard);
-        if let Some(state) = state {
-            send_observe(&self.peer, capture_time_us, &state)?;
-        }
         Ok(())
     }
 
@@ -174,7 +177,8 @@ impl Robot {
     ///
     /// [`RobotError::Core`] when the session, the transport or a publish
     /// fails, including when the runtime started the session in another mode
-    /// than [`RobotConfig::mode`]. [`RobotError::UnknownCamera`] when a camera
+    /// than [`RobotConfig::mode`], and when the operating system cannot start
+    /// a camera's send thread. [`RobotError::UnknownCamera`] when a camera
     /// asked for is not a video input of the model. Either way the robot is
     /// disconnected again.
     pub async fn connect(&self) -> Result<(), RobotError> {
@@ -187,8 +191,18 @@ impl Robot {
         match self.publish_cameras().await {
             Ok(cameras) => {
                 let sink = Arc::clone(&self.reactor) as Arc<dyn FrameSink>;
-                *self.queues.lock().unwrap() = Some(FrameQueues::start(&cameras, sink));
-                Ok(())
+                match FrameQueues::try_start(&cameras, sink) {
+                    Ok(queues) => {
+                        *self.queues.lock().unwrap() = Some(queues);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let _ = self.reactor.disconnect(false).await;
+                        Err(RobotError::Core(CoreError::InvalidState(format!(
+                            "could not start a camera's send thread: {error}"
+                        ))))
+                    }
+                }
             }
             Err(error) => {
                 let _ = self.reactor.disconnect(false).await;

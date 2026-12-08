@@ -49,8 +49,8 @@ pub enum SendError {
         /// The cameras the robot published.
         published: Vec<String>,
     },
-    /// The data channel refused the `observe` message. The capture's frames
-    /// were queued all the same.
+    /// The data channel refused the `observe` message, or it was too large.
+    /// None of the capture's frames was queued.
     #[error(transparent)]
     Core(#[from] CoreError),
 }
@@ -137,9 +137,19 @@ impl FrameQueues {
     ///
     /// # Panics
     ///
-    /// When the operating system cannot start a thread, as
-    /// [`std::thread::spawn`] does.
+    /// When the operating system cannot start a thread; see
+    /// [`FrameQueues::try_start`] for a caller that recovers.
     pub fn start(cameras: &[String], sink: Arc<dyn FrameSink>) -> FrameQueues {
+        Self::try_start(cameras, sink).expect("failed to start a camera's send thread")
+    }
+
+    /// Starts one queue and one thread per camera, pushing into `sink`.
+    ///
+    /// # Errors
+    ///
+    /// The error of the first thread the operating system could not start.
+    /// The threads already started end as the queues are dropped.
+    pub fn try_start(cameras: &[String], sink: Arc<dyn FrameSink>) -> std::io::Result<FrameQueues> {
         let mut queues = FrameQueues {
             cameras: Vec::with_capacity(cameras.len()),
         };
@@ -150,14 +160,13 @@ impl FrameQueues {
             let track = camera.clone();
             thread::Builder::new()
                 .name(format!("reactor-robot-{camera}"))
-                .spawn(move || drain(&track, &worker, sink.as_ref()))
-                .expect("failed to start a camera's send thread");
+                .spawn(move || drain(&track, &worker, sink.as_ref()))?;
             queues.cameras.push(CameraQueue {
                 camera: camera.clone(),
                 shared,
             });
         }
-        queues
+        Ok(queues)
     }
 
     /// The cameras, in the order they were started.

@@ -112,6 +112,10 @@ struct LoggingTransport {
     /// While set, every camera encoder stalls on the frame it takes.
     stalled: Mutex<bool>,
     unstalled: Condvar,
+    /// While set, the data channel refuses every message.
+    refuse_data: std::sync::atomic::AtomicBool,
+    /// The largest data-channel message, when set lower than the default.
+    max_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl LoggingTransport {
@@ -122,6 +126,8 @@ impl LoggingTransport {
             commands: Mutex::default(),
             stalled: Mutex::new(false),
             unstalled: Condvar::new(),
+            refuse_data: std::sync::atomic::AtomicBool::new(false),
+            max_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -172,8 +178,23 @@ impl PeerTransport for LoggingTransport {
         Ok(())
     }
 
+    fn max_message_bytes(&self) -> usize {
+        match self.max_bytes.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => reactor_core::protocol::DEFAULT_MAX_MESSAGE_BYTES,
+            max => max,
+        }
+    }
+
     fn send_data(&self, payload: &[u8], binary: bool) -> Result<(), CoreError> {
         assert!(binary, "data-channel messages are protobuf");
+        if self.refuse_data.load(std::sync::atomic::Ordering::SeqCst)
+            && DataClientMessage::decode(payload)
+                .ok()
+                .and_then(|m| m.payload)
+                .is_some_and(|p| matches!(p, data_client_message::Payload::Command(ref c) if c.r#type == "observe"))
+        {
+            return Err(CoreError::Peer("data channel closed".into()));
+        }
         let message = DataClientMessage::decode(payload).expect("a data message");
         if let Some(data_client_message::Payload::Command(command)) = message.payload {
             self.commands.lock().unwrap().push(ReceivedCommand {
@@ -480,4 +501,32 @@ async fn a_capture_is_refused_whole_before_connect_or_with_an_unpublished_camera
     cap.state(json!({"joints": []})).unwrap();
     assert!(matches!(robot.send(cap), Err(SendError::NotConnected)));
     assert!(robot.send_stats().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_the_data_channel_refuses_leaves_none_of_its_frames_queued() {
+    let (robot, transport) = connected().await;
+    for refuse in [
+        |t: &LoggingTransport| t.max_bytes.store(64, std::sync::atomic::Ordering::SeqCst),
+        |t: &LoggingTransport| {
+            t.max_bytes.store(0, std::sync::atomic::Ordering::SeqCst);
+            t.refuse_data
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+    ] {
+        refuse(&transport);
+        let mut cap = robot.capture();
+        cap.frame("scene", Image::rgb8(W, H, &pixels(1))).unwrap();
+        cap.state(json!({"joints": vec![0.0; 64]})).unwrap();
+        assert!(matches!(robot.send(cap), Err(SendError::Core(_))));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        transport.frames().is_empty(),
+        "no frame of a refused state's capture"
+    );
+    assert!(robot
+        .send_stats()
+        .iter()
+        .all(|s| s.sent == 0 && s.dropped == 0));
 }
