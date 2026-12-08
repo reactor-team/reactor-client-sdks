@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
 use prost::Message as _;
 use reactor_core::error::CoreError;
@@ -50,6 +50,7 @@ struct LocalRuntime {
     /// How many `start_session` it refuses before it takes one, and how.
     refuse: Mutex<(usize, Refusal)>,
     starts: AtomicUsize,
+    stops: AtomicUsize,
 }
 
 impl LocalRuntime {
@@ -57,11 +58,16 @@ impl LocalRuntime {
         Arc::new(Self {
             refuse: Mutex::new((refusals, how)),
             starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
         })
     }
 
     fn starts(&self) -> usize {
         self.starts.load(Ordering::SeqCst)
+    }
+
+    fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
     }
 }
 
@@ -103,7 +109,10 @@ impl HttpClient for LocalRuntime {
                     ]},
                 }))
             }
-            (Method::Post, "/stop_session") => ok(json!({})),
+            (Method::Post, "/stop_session") => {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                ok(json!({}))
+            }
             (Method::Get, p) if p == format!("{transport}/ice_servers") => {
                 ok(json!({"ice_servers": []}))
             }
@@ -130,6 +139,10 @@ impl HttpClient for LocalRuntime {
 /// The peer connection to the runtime, answering as a robot policy does.
 struct Transport {
     events: mpsc::UnboundedSender<PeerEvent>,
+    /// When set, `set_remote_description` says so on it once reached, and
+    /// then never returns: an attempt suspended in the middle.
+    stall: Mutex<Option<oneshot::Sender<()>>>,
+    closes: AtomicUsize,
 }
 
 #[reactor_core::async_trait]
@@ -146,6 +159,11 @@ impl PeerTransport for Transport {
     }
 
     async fn set_remote_description(&self, _: &str) -> Result<(), CoreError> {
+        let stall = self.stall.lock().unwrap().take();
+        if let Some(reached) = stall {
+            let _ = reached.send(());
+            futures::future::pending::<()>().await;
+        }
         for event in [
             PeerEvent::ConnectionStateChanged(PeerConnectionState::Connected),
             PeerEvent::DataChannelOpen,
@@ -183,6 +201,7 @@ impl PeerTransport for Transport {
     }
 
     async fn close(&self) -> Result<(), CoreError> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -205,12 +224,26 @@ impl Platform for TokioPlatform {
 /// A robot on `runtime`, with its transport's events fed to it on the
 /// current tokio runtime.
 fn robot(runtime: &Arc<LocalRuntime>) -> Arc<Robot> {
+    robot_on(runtime, None).0
+}
+
+/// A robot on `runtime` and its transport, whose first attempt stalls in
+/// `set_remote_description` after saying so on `stall`, when given.
+fn robot_on(
+    runtime: &Arc<LocalRuntime>,
+    stall: Option<oneshot::Sender<()>>,
+) -> (Arc<Robot>, Arc<Transport>) {
     let (tx, mut rx) = mpsc::unbounded();
+    let transport = Arc::new(Transport {
+        events: tx,
+        stall: Mutex::new(stall),
+        closes: AtomicUsize::new(0),
+    });
     let deps = ReactorDeps {
         http: runtime.clone() as SharedHttp,
         auth: Arc::new(StaticAuth(None)) as SharedAuth,
         platform: Arc::new(TokioPlatform) as SharedPlatform,
-        peer: Arc::new(Transport { events: tx }) as SharedPeer,
+        peer: transport.clone() as SharedPeer,
     };
     let robot = Arc::new(Robot::new(
         deps,
@@ -222,7 +255,7 @@ fn robot(runtime: &Arc<LocalRuntime>) -> Arc<Robot> {
             client.handle_peer_event(event).await;
         }
     });
-    robot
+    (robot, transport)
 }
 
 /// Blocks on `future` from a thread of its own, as a host outside any async
@@ -391,4 +424,45 @@ async fn a_cancelled_robot_connects_again() {
         .unwrap();
     assert_eq!(robot.reactor().status(), ReactorStatus::Ready);
     robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_inside_an_attempt_stops_it_there_and_disconnects_what_it_started() {
+    let runtime = LocalRuntime::new(0, Refusal::Busy);
+    let (reached_tx, reached) = oneshot::channel();
+    let (robot, transport) = robot_on(&runtime, Some(reached_tx));
+    let future = robot.connect();
+    let cancel = future.cancel_token();
+    let connecting = tokio::spawn(future);
+
+    // The attempt started the session and is suspended inside the transport.
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("the attempt reaches set_remote_description")
+        .unwrap();
+    assert_eq!(runtime.starts(), 1);
+    assert_eq!(
+        (runtime.stops(), transport.closes.load(Ordering::SeqCst)),
+        (0, 0)
+    );
+
+    cancel.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), connecting)
+        .await
+        .expect("a cancel ends a suspended attempt")
+        .unwrap();
+    assert!(
+        matches!(cancelled, Err(RobotError::Future(FutureError::Cancelled))),
+        "{cancelled:?}"
+    );
+    assert_eq!(robot.reactor().status(), ReactorStatus::Disconnected);
+    assert_eq!(runtime.stops(), 1, "the session it started is stopped");
+    assert!(
+        transport.closes.load(Ordering::SeqCst) >= 1,
+        "the transport it opened is closed"
+    );
+
+    // Nothing tries again once it is cancelled.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(runtime.starts(), 1);
 }
