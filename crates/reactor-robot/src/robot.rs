@@ -374,14 +374,17 @@ impl Robot {
     ///
     /// [`RunError::NotConnected`] before [`Robot::connect`] succeeds;
     /// [`RunError::AlreadyRunning`] while a run started before has not
-    /// ended; [`RunError::NoRate`] with no `hz` for a model that states no
+    /// ended, including one asked to stop that is still finishing its tick
+    /// in flight; [`RunError::NoRate`] with no `hz` for a model that states no
     /// rate, and [`RunError::InvalidRate`] for a rate not above zero;
     /// [`RunError::NoReaders`] with nothing to read;
     /// [`RunError::UnknownCamera`] for a camera reader of a camera the robot
     /// did not publish.
     pub fn start(self: &Arc<Self>, hz: Option<f64>) -> Result<RunHandle, RunError> {
         let mut running = self.run.lock().unwrap();
-        if running.as_ref().is_some_and(|run| !run.stopped()) {
+        // Until the run before has left its last tick, which may still be
+        // sending after it was asked to stop.
+        if running.as_ref().is_some_and(|run| !run.finished()) {
             return Err(RunError::AlreadyRunning);
         }
         let Some(published) = self
@@ -902,8 +905,17 @@ impl Robot {
     /// Every capture still waiting for its actions ends with
     /// [`PendingError::Disconnected`](crate::pending::PendingError::Disconnected).
     pub async fn disconnect(&self) {
-        self.stop();
-        self.queues.lock().unwrap().take();
+        {
+            // One critical section, in the order `start` takes the two locks,
+            // so a run cannot be installed between the stop and the queues
+            // going away: a `start` either finds no queues, or its run is
+            // the one stopped here.
+            let running = self.run.lock().unwrap();
+            if let Some(run) = running.as_ref() {
+                run.stop();
+            }
+            self.queues.lock().unwrap().take();
+        }
         self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().next_connection();

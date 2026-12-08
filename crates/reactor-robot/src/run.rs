@@ -292,6 +292,9 @@ impl StopSignal {
 #[derive(Clone)]
 pub struct RunHandle {
     stop: Arc<StopSignal>,
+    /// Set once the loop left its last tick: nothing of the run is sent
+    /// after it.
+    finished: Arc<AtomicBool>,
     stats: Arc<Mutex<RunStats>>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -304,21 +307,34 @@ impl RunHandle {
         self.stop.stop();
     }
 
-    /// Whether the run was stopped, or ended on its own.
+    /// Whether the run was asked to stop, or ended on its own. A run asked
+    /// to stop may still be finishing its tick in flight: see
+    /// [`RunHandle::finished`].
     pub fn stopped(&self) -> bool {
         self.stop.stopped()
+    }
+
+    /// Whether the run's loop has left its last tick: it sends nothing more,
+    /// and its statistics are final.
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
     }
 
     /// Waits until the run ends, and returns what it did.
     ///
     /// Returns once the loop's own thread ends, within a tick of
     /// [`RunHandle::stop`]: never later because of a reader stuck in a read,
-    /// whose thread ends once that read returns.
+    /// whose thread ends once that read returns. Every handle on the run
+    /// waits so, however many wait at once, and gets the same final
+    /// statistics.
     pub fn wait(&self) -> RunStats {
-        let thread = self.thread.lock().unwrap().take();
-        if let Some(thread) = thread {
+        // Held across the join, so a second waiter waits behind the first
+        // rather than finding the thread taken and returning early.
+        let mut thread = self.thread.lock().unwrap();
+        if let Some(thread) = thread.take() {
             let _ = thread.join();
         }
+        drop(thread);
         self.stats()
     }
 
@@ -377,6 +393,7 @@ pub fn start(
             .collect(),
     }));
     let stop = Arc::new(StopSignal::default());
+    let finished = Arc::new(AtomicBool::new(false));
     let ticker = Ticker {
         period,
         clock,
@@ -384,6 +401,7 @@ pub fn start(
         results,
         stats: Arc::clone(&stats),
         stop: Arc::clone(&stop),
+        finished: Arc::clone(&finished),
     };
     let thread = thread::Builder::new()
         .name("reactor-robot-tick".into())
@@ -391,6 +409,7 @@ pub fn start(
         .expect("spawn the robot's tick thread");
     Ok(RunHandle {
         stop,
+        finished,
         stats,
         thread: Arc::new(Mutex::new(Some(thread))),
     })
@@ -465,10 +484,21 @@ struct Ticker {
     results: Receiver<Answer>,
     stats: Arc<Mutex<RunStats>>,
     stop: Arc<StopSignal>,
+    finished: Arc<AtomicBool>,
+}
+
+/// Marks a run finished as its loop exits, however it exits.
+struct Finished(Arc<AtomicBool>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Ticker {
     fn run(self, mut send: impl FnMut(Capture) -> ControlFlow<(), bool>) {
+        let _finished = Finished(Arc::clone(&self.finished));
         let start = Instant::now();
         let mut tick: u64 = 0;
         loop {

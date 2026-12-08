@@ -212,6 +212,67 @@ fn stop_ends_the_run_within_a_tick_even_with_a_reader_stuck() {
     assert_eq!(handle.stats().ticks, ticks, "no tick after stop");
 }
 
+/// A sink that holds its first send until released: returns the sink, what
+/// tells that the send began, and what releases it.
+fn held_sink() -> (
+    impl FnMut(Capture) -> ControlFlow<(), bool> + Send + 'static,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let sink = move |_| {
+        let _ = entered_tx.send(());
+        let _ = released.recv();
+        ControlFlow::Continue(true)
+    };
+    (sink, entered, release)
+}
+
+#[test]
+fn a_run_asked_to_stop_is_finished_only_once_its_last_tick_ends() {
+    let mut readers = Readers::new();
+    readers.state(|| Some(json!({})));
+    let (sink, entered, release) = held_sink();
+    let handle = run::start(&readers, 100.0, Clock::new(), sink).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    handle.stop();
+    assert!(handle.stopped());
+    assert!(!handle.finished(), "the last tick is still sending");
+
+    release.send(()).unwrap();
+    let stats = handle.wait();
+    assert!(handle.finished());
+    assert_eq!(stats.sent, 1);
+}
+
+#[test]
+fn every_handle_waiting_on_a_run_blocks_until_it_ends_and_gets_the_final_stats() {
+    let mut readers = Readers::new();
+    readers.state(|| Some(json!({})));
+    let (sink, entered, release) = held_sink();
+    let handle = run::start(&readers, 100.0, Clock::new(), sink).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.stop();
+
+    let (done, waited) = std::sync::mpsc::channel();
+    for waiter in [handle.clone(), handle.clone()] {
+        let done = done.clone();
+        thread::spawn(move || done.send(waiter.wait()).unwrap());
+    }
+    assert!(
+        waited.recv_timeout(Duration::from_millis(150)).is_err(),
+        "no waiter returns while the last tick is held"
+    );
+
+    release.send(()).unwrap();
+    let first = waited.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = waited.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.sent, 1, "the held tick is counted: {first:?}");
+}
+
 #[test]
 fn a_tick_that_overruns_skips_the_ticks_it_missed_and_returns_to_the_grid() {
     let mut readers = Readers::new();
@@ -460,8 +521,8 @@ impl Platform for TokioPlatform {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_robot_runs_at_the_model_rate_and_sends_one_stamp_per_tick() {
+/// A robot of the in-process runtime, not connected yet, and its transport.
+fn robot() -> (Arc<Robot>, Arc<LoggingTransport>) {
     let (tx, mut rx) = mpsc::unbounded();
     let transport = Arc::new(LoggingTransport {
         events: tx,
@@ -484,6 +545,22 @@ async fn a_robot_runs_at_the_model_rate_and_sends_one_stamp_per_tick() {
             client.handle_peer_event(event).await;
         }
     });
+    (robot, transport)
+}
+
+/// A robot of the in-process runtime, connected.
+async fn connected() -> Arc<Robot> {
+    let (robot, _) = robot();
+    tokio::time::timeout(Duration::from_secs(5), robot.connect())
+        .await
+        .expect("connect() must not hang")
+        .unwrap();
+    robot
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_robot_runs_at_the_model_rate_and_sends_one_stamp_per_tick() {
+    let (robot, transport) = robot();
 
     let mut readers = Readers::new();
     readers
@@ -547,4 +624,80 @@ async fn a_robot_runs_at_the_model_rate_and_sends_one_stamp_per_tick() {
     robot.disconnect().await;
     let stopped = tokio::task::spawn_blocking(move || handle.wait()).await;
     assert!(stopped.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_robot_refuses_to_start_again_until_its_stopped_run_has_ended() {
+    let robot = connected().await;
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let mut readers = Readers::new();
+    // At 0.2 Hz a tick waits 2.5 s for its readers: the first one is held
+    // in its read until released, and the tick with it.
+    readers.state(move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv();
+        Some(json!({"q": [0.0]}))
+    });
+    robot.set_readers(readers);
+    let handle = robot.start(Some(0.2)).unwrap();
+    tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    robot.stop();
+    assert!(handle.stopped());
+    assert_eq!(
+        robot.start(Some(0.2)).err(),
+        Some(RunError::AlreadyRunning),
+        "the stopped run is still in its tick"
+    );
+
+    release.send(()).unwrap();
+    let waiting = handle.clone();
+    let stats = tokio::task::spawn_blocking(move || waiting.wait())
+        .await
+        .unwrap();
+    assert!(handle.finished());
+    assert_eq!(stats.sent, 1, "the held tick sent: {stats:?}");
+    let again = robot.start(Some(0.2)).unwrap();
+    robot.disconnect().await;
+    assert!(again.stopped());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_started_as_the_robot_disconnects_is_refused_or_stopped() {
+    for _ in 0..30 {
+        let robot = connected().await;
+        let mut readers = Readers::new();
+        readers.state(|| Some(json!({"q": [0.0]})));
+        robot.set_readers(readers);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let starting = {
+            let (robot, barrier) = (Arc::clone(&robot), Arc::clone(&barrier));
+            thread::spawn(move || {
+                barrier.wait();
+                robot.start(Some(50.0))
+            })
+        };
+        tokio::task::spawn_blocking(move || barrier.wait())
+            .await
+            .unwrap();
+        robot.disconnect().await;
+
+        match starting.join().unwrap() {
+            Err(error) => assert_eq!(error, RunError::NotConnected),
+            Ok(handle) => {
+                assert!(handle.stopped(), "a run left running after disconnect");
+                let ended = tokio::task::spawn_blocking(move || handle.wait());
+                tokio::time::timeout(Duration::from_secs(5), ended)
+                    .await
+                    .expect("the run ends once stopped")
+                    .unwrap();
+            }
+        }
+        assert_eq!(robot.start(Some(50.0)).err(), Some(RunError::NotConnected));
+    }
 }
