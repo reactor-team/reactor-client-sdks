@@ -65,6 +65,9 @@ const API_URL: &str = "http://localhost:8080";
 #[derive(Default)]
 struct LocalRuntime {
     results_id: Mutex<Option<String>>,
+    /// How many sessions were started, and how many stopped.
+    starts: AtomicUsize,
+    stops: AtomicUsize,
 }
 
 /// What the routes below call the id the robot started its session under.
@@ -90,7 +93,11 @@ impl HttpClient for LocalRuntime {
             ),
             None => path.to_owned(),
         };
+        if req.method == Method::Post && path == "/stop_session" {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
         if req.method == Method::Post && path == "/start_session" {
+            self.starts.fetch_add(1, Ordering::SeqCst);
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
             *self.results_id.lock().unwrap() = body["session_id"].as_str().map(str::to_owned);
         }
@@ -1277,6 +1284,46 @@ fn freeing_a_connect_still_running_cancels_it() {
     let tries = http.0.load(Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(1_000));
     assert_eq!(http.0.load(Ordering::SeqCst), tries, "nothing tries again");
+}
+
+/// `reactor_robot_connect_free` disconnects what the connect started exactly
+/// once, wherever the connect stands. Freed long after it connected, the
+/// robot nobody took is closed by free; freed at delays across the connect,
+/// before the session starts, inside an attempt or as it completes, the
+/// session it started is stopped once and never twice.
+#[test]
+fn freeing_a_connect_stops_the_session_it_started_exactly_once_wherever_it_stands() {
+    let config = || RobotConfig::new(API_URL, "robot-echo").with_local(true);
+    let mut delays: Vec<Option<Duration>> = vec![None];
+    delays.extend((0..40).map(|i| Some(Duration::from_micros(i * 250))));
+    for delay in delays {
+        let runtime = Arc::new(LocalRuntime::default());
+        let (connect, _transport) = start_connect(config(), Some(runtime.clone() as SharedHttp));
+        match delay {
+            // Long connected: its robot waits, unclaimed, for free to close.
+            None => {
+                wait_for("the session to start", || {
+                    runtime.starts.load(Ordering::SeqCst) == 1
+                });
+                thread::sleep(Duration::from_millis(300));
+            }
+            Some(delay) => thread::sleep(delay),
+        }
+        unsafe { reactor_robot_connect_free(connect) };
+        let started = || runtime.starts.load(Ordering::SeqCst);
+        let stopped = || runtime.stops.load(Ordering::SeqCst);
+        wait_for("every session started to stop", || stopped() >= started());
+        thread::sleep(Duration::from_millis(50));
+        assert!(started() <= 1, "{delay:?}: one session at most");
+        assert_eq!(
+            (started(), stopped()),
+            (started(), started()),
+            "{delay:?}: a session started is stopped exactly once"
+        );
+        if delay.is_none() {
+            assert_eq!(stopped(), 1, "the unclaimed robot is disconnected");
+        }
+    }
 }
 
 #[test]
