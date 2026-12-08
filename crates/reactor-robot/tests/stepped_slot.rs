@@ -11,11 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::oneshot;
-use futures::future::BoxFuture;
 use reactor_core::error::CoreError;
 use reactor_core::step::StepOutput;
 use reactor_robot::{
-    Capture, CapturedFrame, Image, Slotted, StepDone, StepSink, StepStats, Stepper,
+    Capture, CapturedFrame, Image, Slotted, StepAttempt, StepDone, StepSink, StepStats, Stepper,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -63,11 +62,7 @@ impl HeldSteps {
 }
 
 impl StepSink for HeldSteps {
-    fn step(
-        &self,
-        capture: Capture,
-        earlier: Vec<CapturedFrame>,
-    ) -> BoxFuture<'static, Result<StepOutput, CoreError>> {
+    fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt {
         // No history is set: a replaced capture leaves no frame behind.
         assert!(earlier.is_empty());
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -85,11 +80,11 @@ impl StepSink for HeldSteps {
         };
         self.sent.send(request).unwrap();
         let in_flight = Arc::clone(&self.in_flight);
-        Box::pin(async move {
+        StepAttempt::Sent(Box::pin(async move {
             let outcome = released.await.unwrap_or(Err(CoreError::Aborted));
             in_flight.fetch_sub(1, Ordering::SeqCst);
             outcome
-        })
+        }))
     }
 }
 

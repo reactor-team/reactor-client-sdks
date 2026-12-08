@@ -162,6 +162,6 @@ pub use run::{CameraFrame, ReaderId, ReaderStats, Readers, RunError, RunHandle, 
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};
 pub use stepped::{
-    deliver_step_actions, observe_command, Slotted, StepDone, StepDriver, StepSink, StepStats,
-    Stepper, MAX_EARLIER_FRAMES,
+    deliver_step_actions, observe_command, request_frames, Slotted, StepAttempt, StepDone,
+    StepDriver, StepSink, StepStats, Stepper, MAX_EARLIER_FRAMES,
 };

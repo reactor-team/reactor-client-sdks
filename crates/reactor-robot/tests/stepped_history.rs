@@ -5,16 +5,20 @@
 //! those nearest the instants of the window since the last request.
 //!
 //! The steps go to a [`StepSink`] the test holds, as in `stepped_slot`: each
-//! step stays in flight until the test lets it end.
+//! step stays in flight until the test lets it end, or is refused before it
+//! sends anything when the test says so.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::oneshot;
-use futures::future::BoxFuture;
 use reactor_core::error::CoreError;
 use reactor_core::step::StepOutput;
-use reactor_robot::{Capture, CapturedFrame, Image, Slotted, StepDone, StepSink, Stepper};
+use reactor_robot::{
+    request_frames, Capture, CapturedFrame, Image, Slotted, StepAttempt, StepDone, StepSink,
+    Stepper,
+};
 use tokio::sync::mpsc;
 
 /// The frames one step request carried, in the order they went out, by
@@ -28,6 +32,8 @@ struct Request {
 struct HeldSteps {
     sent: mpsc::UnboundedSender<Request>,
     release: Mutex<Vec<oneshot::Sender<Result<StepOutput, CoreError>>>>,
+    /// How many of the next steps to refuse before they send anything.
+    refuse: AtomicUsize,
 }
 
 impl HeldSteps {
@@ -36,6 +42,7 @@ impl HeldSteps {
         let sink = Arc::new(Self {
             sent,
             release: Mutex::default(),
+            refuse: AtomicUsize::new(0),
         });
         (sink, requests)
     }
@@ -52,16 +59,18 @@ impl HeldSteps {
 }
 
 impl StepSink for HeldSteps {
-    fn step(
-        &self,
-        capture: Capture,
-        earlier: Vec<CapturedFrame>,
-    ) -> BoxFuture<'static, Result<StepOutput, CoreError>> {
+    fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt {
+        let refuse = self
+            .refuse
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if refuse {
+            return StepAttempt::Refused(CoreError::InvalidState("not ready".into()));
+        }
         let (release, released) = oneshot::channel();
         self.release.lock().unwrap().push(release);
-        let frames = earlier
-            .iter()
-            .chain(capture.frames())
+        let frames = request_frames(&capture, earlier)
+            .into_iter()
             .map(|f| (f.track.clone(), f.capture_time_us))
             .collect();
         self.sent
@@ -70,7 +79,9 @@ impl StepSink for HeldSteps {
                 frames,
             })
             .unwrap();
-        Box::pin(async move { released.await.unwrap_or(Err(CoreError::Aborted)) })
+        StepAttempt::Sent(Box::pin(async move {
+            released.await.unwrap_or(Err(CoreError::Aborted))
+        }))
     }
 }
 
@@ -255,4 +266,103 @@ async fn clearing_drops_the_frames_kept() {
     sink.end();
     assert_eq!(next(&mut done).await, first.capture_time_us);
     assert_eq!(next(&mut requests).await.frames, scene(&[300]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_missing_from_the_capture_still_sends_its_frames_since_the_last_request() {
+    let stepper = Stepper::new();
+    stepper.set_history(3, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+
+    stepper.submit(capture(0, &["scene", "wrist"]));
+    let first = next(&mut requests).await;
+    // The wrist misses the capture of 300, the one the request is for: the
+    // instants at 200 and 100 still take its frames, from the capture's stamp.
+    stepper.submit(capture(100, &["scene", "wrist"]));
+    stepper.submit(capture(200, &["scene", "wrist"]));
+    stepper.submit(capture(300, &["scene"]));
+    sink.end();
+    assert_eq!(next(&mut done).await, first.capture_time_us);
+    assert_eq!(
+        next(&mut requests).await,
+        Request {
+            capture_time_us: 300,
+            frames: vec![
+                ("scene".into(), 100),
+                ("wrist".into(), 100),
+                ("scene".into(), 200),
+                ("wrist".into(), 200),
+                ("scene".into(), 300),
+            ],
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_stamped_out_of_order_go_out_in_stamp_order() {
+    let stepper = Stepper::new();
+    stepper.set_history(3, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+
+    stepper.submit(capture(0, &["scene"]));
+    let first = next(&mut requests).await;
+    // Each camera stamps its own frames, and the wrist's is added first.
+    let stamped = |stamp: i64, wrist: i64, scene: i64| {
+        let mut capture = Capture::at(stamp).unwrap();
+        let image = Image::rgb8(1, 1, &[1, 2, 3]);
+        capture.frame_at("wrist", image, wrist).unwrap();
+        capture.frame_at("scene", image, scene).unwrap();
+        capture
+    };
+    stepper.submit(stamped(200, 210, 190));
+    stepper.submit(stamped(400, 410, 390));
+    sink.end();
+    assert_eq!(next(&mut done).await, first.capture_time_us);
+    // Kept frames and the capture's own, together in stamp order.
+    assert_eq!(
+        next(&mut requests).await,
+        Request {
+            capture_time_us: 400,
+            frames: vec![
+                ("scene".into(), 190),
+                ("wrist".into(), 210),
+                ("scene".into(), 390),
+                ("wrist".into(), 410),
+            ],
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_refused_before_sending_keeps_the_frames_for_the_next_request() {
+    let stepper = Stepper::new();
+    stepper.set_history(4, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+
+    stepper.submit(capture(0, &["scene"]));
+    let first = next(&mut requests).await;
+    for stamp in (0..=10).map(|i| 100 + 30 * i) {
+        stepper.submit(capture(stamp, &["scene"]));
+    }
+    // The step of 400 is refused before it sends anything.
+    sink.refuse.store(1, Ordering::SeqCst);
+    sink.end();
+    assert_eq!(next(&mut done).await, first.capture_time_us);
+    assert_eq!(next(&mut done).await, 400);
+    assert_eq!(stepper.stats().earlier_frames, 0);
+
+    // The next request picks from every frame kept before the refusal, and
+    // against the last frame actually sent, 0, not the refused 400.
+    stepper.submit(capture(500, &["scene"]));
+    assert_eq!(
+        next(&mut requests).await,
+        Request {
+            capture_time_us: 500,
+            frames: scene(&[190, 310, 370, 500]),
+        }
+    );
+    assert_eq!(stepper.stats().earlier_frames, 3);
 }
