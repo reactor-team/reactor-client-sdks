@@ -9,6 +9,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Track.push_frame` refuses a numpy array of the wrong dtype with a
+  `TypeError` instead of sending it. A video array has to be `uint8` and an
+  audio array native-order `int16`. Before, float32 PCM went out as twice the
+  samples of noise, and a float RGB image in [0, 1] became a black frame.
+
 ## [1.15.0] - 2026-11-19
 
 ### Added
