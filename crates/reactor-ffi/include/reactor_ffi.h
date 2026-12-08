@@ -1337,6 +1337,33 @@ typedef struct ReactorRobotActions {
 
 typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, void *user_data);
 
+/* What became of a capture sent with reactor_robot_send_pending(). */
+#define REACTOR_PENDING_ACTIONS       0  /* its actions came */
+#define REACTOR_PENDING_SKIPPED       1  /* a newer capture was answered first */
+#define REACTOR_PENDING_FAILED        2  /* the policy failed on its step */
+#define REACTOR_PENDING_OTHER_EPISODE 3  /* its chunk was of another episode */
+#define REACTOR_PENDING_DISCONNECTED  4  /* the robot disconnected first */
+
+/*
+ * The outcome of one capture.  Borrowed for the duration of the callback:
+ * copy what you keep.
+ */
+typedef struct ReactorPendingOutcome {
+    int64_t                    capture_time_us;
+    int                        outcome;        /* REACTOR_PENDING_* */
+    const ReactorRobotActions *actions;        /* with ACTIONS; NULL otherwise */
+    int64_t                    answered_capture_time_us; /* with SKIPPED, the newer
+                                                  stamp answered; else capture_time_us */
+    uint64_t                   step;           /* with FAILED, the step; else 0 */
+    uint64_t                   episode_id;     /* with OTHER_EPISODE, the chunk's
+                                                  episode (0: none); else 0 */
+    const char                *message;        /* why there are no actions (with
+                                                  FAILED, the policy's error); ""
+                                                  with ACTIONS; never NULL */
+} ReactorPendingOutcome;
+
+typedef void (*reactor_robot_on_pending_fn)(const ReactorPendingOutcome *outcome, void *user_data);
+
 /*
  * Start connecting a robot, without waiting, and store the pending connect in
  * *connect_out.
@@ -1457,6 +1484,19 @@ void reactor_capture_free(ReactorCapture *capture);
  * REACTOR_ROBOT_CORE_ERROR: the state was refused; the frames were queued.
  */
 int reactor_robot_send(ReactorRobot *robot, ReactorCapture *capture, char **error_out);
+
+/*
+ * Send a capture as reactor_robot_send() does, and hand what becomes of it to
+ * on_done, once: its actions (the first whose stamp is the capture's), or why
+ * it gets none.  The actions reach the actions callback all the same.  NULL
+ * on_done sends as reactor_robot_send() does.
+ * on_done runs on a thread of the SDK, never yours, and may call back into the
+ * library.  It is not called when the send fails, nor once
+ * reactor_robot_destroy() began: end the waits still open yourself then.
+ * Every on_done, and its user_data, stays callable until
+ * reactor_robot_destroy() returns 0.  Statuses as reactor_robot_send().
+ */
+int reactor_robot_send_pending(ReactorRobot *robot, ReactorCapture *capture, reactor_robot_on_pending_fn on_done, void *user_data, char **error_out);
 
 /*
  * Set the callback that receives the actions, replacing the one before; NULL

@@ -3,7 +3,10 @@ against a faked `libreactor_ffi`.
 
 The fake implements the part of the robot's C ABI a connect, a capture and a
 send go through, and delivers actions from a thread of its own through the
-real ctypes callback, as the library does.
+real ctypes callbacks, as the library does: each to `on_actions`, and each
+capture's outcome to the `on_done` it was sent with, settled as the native
+`PendingActions` settles it. The real library is exercised by the streamed
+e2e.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import ctypes
 import gc
 import json
 import threading
+import weakref
 from typing import Any
 
 import numpy as np
@@ -21,6 +25,8 @@ import pytest
 
 from reactor_robot import (
     Actions,
+    CaptureFailedError,
+    CaptureOtherEpisodeError,
     CaptureSkippedError,
     InvalidArgumentError,
     NotConnectedError,
@@ -42,6 +48,9 @@ class FakeRobotLib:
         self.freed_captures: list[int] = []
         self.published = {"scene", "wrist"}
         self.callback: Any = None
+        # The captures sent with an on_done still to call: stamp, on_done,
+        # user_data.
+        self.waiting: list[tuple[int, Any, int]] = []
         self._next = 100
         self._strings: list[Any] = []
 
@@ -118,9 +127,40 @@ class FakeRobotLib:
         self.sent.append(cap)
         return _ffi.ROBOT_OK
 
+    def reactor_robot_send_pending(self, robot, capture, on_done, user_data, error_out) -> int:
+        stamp = self.captures[_value(capture)]["stamp"]
+        status = self.reactor_robot_send(robot, capture, error_out)
+        if status == _ffi.ROBOT_OK and on_done:
+            self.waiting.append((stamp, on_done, _value(user_data)))
+        return status
+
+    def _settle(self, stamp: int, outcome: _ffi.ReactorPendingOutcome) -> None:
+        """Hand `outcome` to every capture stamped `stamp`, and tell each
+        older one it was skipped, as the native wait does."""
+        settled = [w for w in self.waiting if w[0] <= stamp]
+        self.waiting = [w for w in self.waiting if w[0] > stamp]
+        for at, on_done, user_data in settled:
+            if at == stamp:
+                raw = outcome
+            else:
+                raw = _ffi.ReactorPendingOutcome(
+                    capture_time_us=at,
+                    outcome=_ffi.PENDING_SKIPPED,
+                    answered_capture_time_us=stamp,
+                    message=b"skipped",
+                )
+            raw.capture_time_us = at
+            on_done(ctypes.pointer(raw), user_data)
+
+    @staticmethod
+    def _on_sdk_thread(run: Any) -> None:
+        thread = threading.Thread(target=run, name="fake-sdk-thread")
+        thread.start()
+        thread.join()
+
     def deliver(self, step: int, stamp: int) -> None:
         """Hand the actions of step `step`, answering capture `stamp`, to the
-        callback from another thread, and wait for it to return."""
+        callbacks from another thread, and wait for them to return."""
 
         def run() -> None:
             values = (ctypes.c_double * 2)(float(step), 0.5)
@@ -137,11 +177,48 @@ class FakeRobotLib:
                 observation_age_ms=7.25,
                 episode_id=0,
             )
+            self._settle(
+                stamp,
+                _ffi.ReactorPendingOutcome(
+                    outcome=_ffi.PENDING_ACTIONS,
+                    actions=ctypes.pointer(raw),
+                    answered_capture_time_us=stamp,
+                    message=b"",
+                ),
+            )
             self.callback(ctypes.pointer(raw), None)
 
-        thread = threading.Thread(target=run, name="fake-sdk-thread")
-        thread.start()
-        thread.join()
+        self._on_sdk_thread(run)
+
+    def fail(self, step: int, stamp: int, reason: str) -> None:
+        """Answer capture `stamp` with `actions_failed`, as the library hands
+        it on."""
+        outcome = _ffi.ReactorPendingOutcome(
+            outcome=_ffi.PENDING_FAILED, step=step, message=reason.encode()
+        )
+        self._on_sdk_thread(lambda: self._settle(stamp, outcome))
+
+    def other_episode(self, stamp: int, episode_id: int) -> None:
+        """Answer capture `stamp` with a chunk of another episode."""
+        outcome = _ffi.ReactorPendingOutcome(
+            outcome=_ffi.PENDING_OTHER_EPISODE, episode_id=episode_id, message=b"dropped"
+        )
+        self._on_sdk_thread(lambda: self._settle(stamp, outcome))
+
+    def disconnect(self) -> None:
+        """End every capture still waiting, as a lost session does."""
+
+        def run() -> None:
+            waiting, self.waiting = self.waiting, []
+            for at, on_done, user_data in waiting:
+                raw = _ffi.ReactorPendingOutcome(
+                    capture_time_us=at,
+                    outcome=_ffi.PENDING_DISCONNECTED,
+                    message=b"the robot disconnected before the capture got actions",
+                )
+                on_done(ctypes.pointer(raw), user_data)
+
+        self._on_sdk_thread(run)
 
 
 @pytest.fixture
@@ -252,18 +329,49 @@ class TestSendObservation:
         with pytest.raises(NotConnectedError):
             pending.result(timeout=0)
 
-    def test_a_cancelled_or_dropped_future_stops_its_wait(
+    def test_a_cancelled_or_dropped_future_is_not_kept_for_its_outcome(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
         pending = robot.send_observation(state={"q": [0.0]})
         assert pending.cancel()
-        robot.send_observation(state={"q": [1.0]})  # dropped at once
+        dropped = weakref.ref(robot.send_observation(state={"q": [1.0]}))
         gc.collect()
+        assert dropped() is None
         kept = robot.send_observation(state={"q": [2.0]})
-        assert len(robot._waiting) == 1
         lib.deliver(0, lib.sent[2]["stamp"])
         assert kept.result(timeout=0).step == 0
         assert pending.cancelled()
+        assert robot._waiting == {}
+
+    def test_a_failed_step_fails_the_future_with_why(self, lib: FakeRobotLib, robot: Robot) -> None:
+        pending = robot.send_observation(state={"q": [0.0]})
+        stamp = lib.sent[0]["stamp"]
+        lib.fail(5, stamp, "boom")
+        with pytest.raises(CaptureFailedError) as failed:
+            pending.result(timeout=0)
+        assert (failed.value.step, failed.value.capture_time_us, failed.value.reason) == (
+            5,
+            stamp,
+            "boom",
+        )
+
+    def test_a_chunk_of_another_episode_fails_the_future(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        pending = robot.send_observation(state={"q": [0.0]})
+        stamp = lib.sent[0]["stamp"]
+        lib.other_episode(stamp, 7)
+        with pytest.raises(CaptureOtherEpisodeError) as other:
+            pending.result(timeout=0)
+        assert (other.value.capture_time_us, other.value.episode_id) == (stamp, 7)
+
+    def test_a_lost_session_fails_the_future_without_a_later_answer(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        pending = robot.send_observation(state={"q": [0.0]})
+        lib.disconnect()
+        with pytest.raises(NotConnectedError):
+            pending.result(timeout=0)
 
     def test_a_refused_frame_or_state_sends_nothing_and_releases_the_capture(
         self, lib: FakeRobotLib, robot: Robot
@@ -275,14 +383,14 @@ class TestSendObservation:
         assert lib.sent == []
         assert len(lib.freed_captures) == 2
         assert lib.captures == {}
-        assert robot._waiting == []
+        assert robot._waiting == {}
 
     def test_a_refused_send_raises_and_leaves_nothing_waiting(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
         with pytest.raises(UnknownCameraError):
             robot.send_observation({"top": _image(0)})
-        assert robot._waiting == []
+        assert robot._waiting == {}
 
     def test_send_returns_the_same_kind_of_future(self, lib: FakeRobotLib, robot: Robot) -> None:
         with robot.capture() as cap:

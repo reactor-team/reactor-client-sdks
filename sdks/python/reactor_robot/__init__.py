@@ -82,6 +82,8 @@ from ._operator import Operator, OperatorActions, OperatorEpisode, ViewFrame
 from ._robot import (
     Actions,
     Capture,
+    CaptureFailedError,
+    CaptureOtherEpisodeError,
     CaptureSkippedError,
     Episode,
     EpisodeEnded,
@@ -121,6 +123,8 @@ __all__ = [
     "now_us",
     "RobotError",
     "CaptureSkippedError",
+    "CaptureFailedError",
+    "CaptureOtherEpisodeError",
     "InvalidArgumentError",
     "NotConnectedError",
     "UnknownCameraError",

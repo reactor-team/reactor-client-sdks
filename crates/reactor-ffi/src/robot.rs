@@ -35,7 +35,8 @@ use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
     Actions, CancelToken, Capture, CaptureError, Clock, EpisodeError, EpisodeStart, EpisodeStep,
-    FutureError, Image, Mode, ResultsError, Robot, RobotConfig, RobotError, SendError,
+    FutureError, Image, Mode, PendingError, ResultsError, Robot, RobotConfig, RobotError,
+    SendError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -64,6 +65,19 @@ pub const REACTOR_ROBOT_UNKNOWN_TRACK: c_int = 5;
 pub const REACTOR_ROBOT_PENDING: c_int = 6;
 /// The work was cancelled before it finished.
 pub const REACTOR_ROBOT_CANCELLED: c_int = 7;
+
+/// A capture sent with [`reactor_robot_send_pending`] got its actions.
+pub const REACTOR_PENDING_ACTIONS: c_int = 0;
+/// The model answered a newer capture first, so this one gets no actions.
+pub const REACTOR_PENDING_SKIPPED: c_int = 1;
+/// The policy failed on the step that observed the capture.
+pub const REACTOR_PENDING_FAILED: c_int = 2;
+/// The capture was answered in an episode other than the one running, and
+/// its chunk was dropped.
+pub const REACTOR_PENDING_OTHER_EPISODE: c_int = 3;
+/// The robot disconnected, or lost its session, before the capture got an
+/// answer.
+pub const REACTOR_PENDING_DISCONNECTED: c_int = 4;
 
 /// The pixel layout of a frame: three bytes per pixel, red, green, blue, rows
 /// top to bottom with no padding.
@@ -152,6 +166,37 @@ pub struct ReactorRobotActions {
 
 /// The callback actions are handed to.
 pub type ReactorRobotOnActionsFn = unsafe extern "C" fn(*const ReactorRobotActions, *mut c_void);
+
+/// What became of one capture sent with [`reactor_robot_send_pending`], as
+/// its callback is handed it.
+///
+/// Borrowed for the duration of the callback: every pointer in it is invalid
+/// once the callback returns, so copy what you keep.
+#[repr(C)]
+pub struct ReactorPendingOutcome {
+    /// The stamp of the capture.
+    pub capture_time_us: i64,
+    /// One of `REACTOR_PENDING_*`.
+    pub outcome: c_int,
+    /// The capture's actions with `REACTOR_PENDING_ACTIONS`; null otherwise.
+    pub actions: *const ReactorRobotActions,
+    /// With `REACTOR_PENDING_SKIPPED`, the stamp of the newer capture the
+    /// model answered; `capture_time_us` otherwise.
+    pub answered_capture_time_us: i64,
+    /// With `REACTOR_PENDING_FAILED`, the step whose policy failed; 0
+    /// otherwise.
+    pub step: u64,
+    /// With `REACTOR_PENDING_OTHER_EPISODE`, the episode the chunk was
+    /// computed in, 0 when it named none; 0 otherwise.
+    pub episode_id: u64,
+    /// Why there are no actions, for a person to read: with
+    /// `REACTOR_PENDING_FAILED`, the error the policy raised; empty with
+    /// `REACTOR_PENDING_ACTIONS`. Never null.
+    pub message: *const c_char,
+}
+
+/// The callback a capture's outcome is handed to.
+pub type ReactorRobotOnPendingFn = unsafe extern "C" fn(*const ReactorPendingOutcome, *mut c_void);
 
 /// What [`reactor_robot_connect`] reads from its JSON.
 #[derive(Debug, serde::Deserialize)]
@@ -922,11 +967,137 @@ pub unsafe extern "C" fn reactor_robot_send(
     let Some(capture) = capture else {
         return fail(error_out, invalid("capture is null"));
     };
-    // The C ABI takes actions through its callback; the capture's pending
-    // actions are let go, which stops their wait.
+    // The capture's pending actions are let go, which stops their wait:
+    // reactor_robot_send_pending is the send that keeps it.
     match robot.robot.send(capture.capture) {
         Ok(_) => REACTOR_ROBOT_OK,
         Err(error) => fail(error_out, send_failure(error)),
+    }
+}
+
+/// Send `capture` to the model as [`reactor_robot_send`] does, and hand what
+/// becomes of it to `on_done`, once. Consumes `capture`, whether the send
+/// succeeds or not.
+///
+/// `on_done` gets the capture's actions, the first whose stamp is the
+/// capture's, or why it gets none: a newer capture was answered first, the
+/// policy failed on its step, its chunk belonged to another episode, or the
+/// robot disconnected. These are the outcomes of the Rust SDK's
+/// `PendingActions`, for the same reasons. The actions reach the callback
+/// set with [`reactor_robot_on_actions`] all the same. A null `on_done` sends
+/// as [`reactor_robot_send`] does.
+///
+/// `on_done` runs on a thread of the SDK, never the caller's, and may call
+/// back into this library. It is not called when the send fails, nor once
+/// [`reactor_robot_destroy`] began: a host that keeps a wait for each
+/// capture ends those still open itself after destroying the robot. Every
+/// `on_done` passed, and its `user_data`, stays callable until
+/// [`reactor_robot_destroy`] returns 0.
+///
+/// # Errors
+///
+/// As [`reactor_robot_send`].
+///
+/// # Safety
+///
+/// As [`reactor_robot_send`]. `user_data` must be safe to use from the SDK's
+/// threads.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_send_pending(
+    robot: *mut ReactorRobot,
+    capture: *mut ReactorCapture,
+    on_done: Option<ReactorRobotOnPendingFn>,
+    user_data: *mut c_void,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let capture = (!capture.is_null()).then(|| Box::from_raw(capture));
+    let Some(robot) = robot.as_ref() else {
+        return fail(error_out, invalid("robot is null"));
+    };
+    let Some(capture) = capture else {
+        return fail(error_out, invalid("capture is null"));
+    };
+    let pending = match robot.robot.send(capture.capture) {
+        Ok(pending) => pending,
+        Err(error) => return fail(error_out, send_failure(error)),
+    };
+    let Some(on_done) = on_done else {
+        return REACTOR_ROBOT_OK;
+    };
+    let gate = Arc::clone(&robot.gate);
+    // As an integer, so the task is Send; the caller vouched for the thread.
+    let user_data = user_data as usize;
+    runtime().spawn(async move {
+        let capture_time_us = pending.capture_time_us();
+        let outcome = pending.await;
+        // On a blocking thread: the callback may call back into this library,
+        // which blocks on the runtime.
+        runtime().spawn_blocking(move || {
+            let Some(_admitted) = gate.enter() else {
+                return;
+            };
+            call_pending(on_done, user_data, capture_time_us, outcome);
+        });
+    });
+    REACTOR_ROBOT_OK
+}
+
+/// Hands `outcome`, the outcome of the capture stamped `capture_time_us`, to
+/// `on_done`.
+unsafe fn call_pending(
+    on_done: ReactorRobotOnPendingFn,
+    user_data: usize,
+    capture_time_us: i64,
+    outcome: Result<Actions, PendingError>,
+) {
+    let mut raw = ReactorPendingOutcome {
+        capture_time_us,
+        outcome: REACTOR_PENDING_ACTIONS,
+        actions: std::ptr::null(),
+        answered_capture_time_us: capture_time_us,
+        step: 0,
+        episode_id: 0,
+        message: std::ptr::null(),
+    };
+    let message = match &outcome {
+        Ok(_) => String::new(),
+        Err(PendingError::Failed(failed)) => failed.reason.clone(),
+        Err(error) => error.to_string(),
+    };
+    let message = CString::new(message).unwrap_or_default();
+    raw.message = message.as_ptr();
+    match outcome {
+        Ok(actions) => {
+            let view = ActionsView::new(&actions);
+            let actions_raw = view.raw(&actions);
+            raw.actions = &actions_raw;
+            on_done(&raw, user_data as *mut c_void);
+        }
+        Err(error) => {
+            match error {
+                PendingError::Skipped {
+                    answered_capture_time_us,
+                    ..
+                } => {
+                    raw.outcome = REACTOR_PENDING_SKIPPED;
+                    raw.answered_capture_time_us = answered_capture_time_us;
+                }
+                PendingError::Failed(failed) => {
+                    raw.outcome = REACTOR_PENDING_FAILED;
+                    raw.step = failed.step;
+                }
+                PendingError::OtherEpisode { episode_id, .. } => {
+                    raw.outcome = REACTOR_PENDING_OTHER_EPISODE;
+                    raw.episode_id = episode_id.unwrap_or(0);
+                }
+                // Nothing cancels or times out this wait: the robot is
+                // gone, the one other way it can end.
+                PendingError::Disconnected | PendingError::Future(_) => {
+                    raw.outcome = REACTOR_PENDING_DISCONNECTED;
+                }
+            }
+            on_done(&raw, user_data as *mut c_void);
+        }
     }
 }
 
