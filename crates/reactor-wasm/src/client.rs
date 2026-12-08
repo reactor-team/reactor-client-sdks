@@ -197,13 +197,12 @@ struct JsConnectOptions {
 
 impl From<JsConnectOptions> for ConnectOptions {
     fn from(options: JsConnectOptions) -> Self {
-        ConnectOptions {
-            session_id: options.session_id,
-            connection_id: options.connection_id,
-            auto_resume_tracks: options.auto_resume_tracks,
-            max_sdp_attempts: options.max_attempts,
-            adopt_session_generation: false,
-        }
+        let mut connect = ConnectOptions::default();
+        connect.session_id = options.session_id;
+        connect.connection_id = options.connection_id;
+        connect.auto_resume_tracks = options.auto_resume_tracks;
+        connect.max_sdp_attempts = options.max_attempts;
+        connect
     }
 }
 

@@ -1455,12 +1455,9 @@ impl Robot {
         self.actions.episodes().reset();
         self.actions.forget_steps();
         self.holds.connected();
-        self.reactor
-            .connect(ConnectOptions {
-                auto_resume_tracks: Some(false),
-                ..Default::default()
-            })
-            .await?;
+        let mut options = ConnectOptions::default();
+        options.auto_resume_tracks = Some(false);
+        self.reactor.connect(options).await?;
         // A new connection: the role and the offset of the one before are not
         // its own. Not before, so a robot already connected keeps them.
         self.joined.lock().unwrap().take();

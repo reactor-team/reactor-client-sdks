@@ -178,7 +178,11 @@ impl ReactorOptions {
 }
 
 /// Per-connect options.
+///
+/// Non-exhaustive, so a field added later breaks no caller: outside this
+/// crate, start from [`ConnectOptions::default`] and set the fields wanted.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ConnectOptions {
     /// Adopt an existing (backend-created) session instead of creating one.
     /// Adopters never terminate the session on disconnect.
