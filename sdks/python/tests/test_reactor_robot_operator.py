@@ -586,6 +586,34 @@ class TestEpisodes:
 
         assert asyncio.run(run()) == [(2, [1, 2], "success"), (3, [3], None), (4, [4], None)]
 
+    def test_a_close_ends_every_episode_not_yet_taken_and_keeps_the_end_announced(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        async def run() -> list[tuple[int, list[int], str | None]]:
+            stream = operator.episodes()
+            # A whole episode, start to end, before anything takes it.
+            await asyncio.to_thread(lib.boundary, lib.started_json(1))
+            for step in (0, 1):
+                await asyncio.to_thread(lib.deliver, step, {}, [], 1)
+            await asyncio.to_thread(lib.boundary, lib.ended_json(1, "success"))
+            # And one still running when the operator closes.
+            await asyncio.to_thread(lib.boundary, lib.started_json(2))
+            await asyncio.to_thread(lib.deliver, 2, {}, [], 2)
+            await asyncio.sleep(0)
+            operator.close()
+            await asyncio.sleep(0)
+
+            async def drain() -> list[tuple[int, list[int], str | None]]:
+                got = []
+                async for ep in stream:
+                    steps = [a.step async for a in ep]
+                    got.append((ep.episode.id, steps, ep.ended.outcome if ep.ended else None))
+                return got
+
+            return await asyncio.wait_for(drain(), timeout=5)
+
+        assert asyncio.run(run()) == [(1, [0, 1], "success"), (2, [2], None)]
+
     def test_episodes_needs_a_running_loop_and_aclose_stops_it(
         self, lib: FakeOperatorLib, operator: Operator
     ) -> None:
