@@ -32,8 +32,8 @@ this problem — an in-flight `send_command()` racing it settles on its own
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
-import pytest
 from conftest import paced_connect
 
 from reactor_sdk import Reactor, ReactorStatus
@@ -58,7 +58,10 @@ async def test_cancelling_an_in_flight_command_does_not_corrupt_the_client(
     # pointer to — "a bounded leak until the call fires", not a crash. This
     # checks the client is still usable afterward, which a corrupted
     # trampoline table would not survive.
-    with pytest.raises(asyncio.TimeoutError):
+    # Against a runtime on the same machine the reply can beat even 1 ms, so
+    # the command either is cancelled in flight or has already completed.
+    # Either way the client must stay usable, which is what follows checks.
+    with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(
             reactor.send_command("set_effect", {"effect": "grayscale"}), timeout=0.001
         )

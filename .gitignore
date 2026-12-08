@@ -86,3 +86,6 @@ replay_pid*.log
 # Scratch git worktrees an agent session creates. Nested repositories, never part of this one —
 # `git add -A` after a build will otherwise stage one as a gitlink.
 /.claude/worktrees/
+
+# scripts/local-platform.sh: the local platform's venv, pid file and logs.
+/integration-tests/.platform/

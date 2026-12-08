@@ -1,0 +1,5 @@
+# Installed next to the runtime by integration-tests/platform. Keep the
+# reactor-runtime pin equal to reactor.yaml's build.runtime_version.
+reactor-runtime==3.12.1
+# >=4.10: the runtime ships numpy 2.x, and only 4.10+ is built against it.
+opencv-python-headless>=4.10
