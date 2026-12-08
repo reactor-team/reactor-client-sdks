@@ -436,8 +436,18 @@ impl Robot {
     /// it with something this SDK cannot read, as a model that is no robot
     /// policy does. [`RobotError::UnknownCamera`] when
     /// a camera asked for is not a video input of the model. Either way the
-    /// robot is disconnected again.
+    /// robot is disconnected again. [`RobotError::Core`] too, and nothing
+    /// changes, when the robot is not disconnected: the session it holds, and
+    /// the episode running in it, stay as they were.
     pub async fn connect(&self) -> Result<(), RobotError> {
+        // Refused as the core refuses it, before anything of the session the
+        // robot may still hold changes: its running episode above all.
+        let status = self.reactor.status();
+        if status != ReactorStatus::Disconnected {
+            return Err(RobotError::Core(CoreError::InvalidState(format!(
+                "connect() while status is {status}"
+            ))));
+        }
         // Episodes are numbered per session: a new one starts unheard of.
         self.actions.episodes().reset();
         self.reactor

@@ -11,7 +11,7 @@
 //! {"type": "start_episode",   "data": {"task": "pick the cube", "seed": 7}}
 //! {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
 //!                                      "seed": 7, "metadata": {}}}
-//! {"type": "end_episode",     "data": {"aborted": true}}
+//! {"type": "end_episode",     "data": {"episode_id": 2, "aborted": true}}
 //! {"type": "episode_ended",   "data": {"episode_id": 2, "outcome": "aborted",
 //!                                      "steps": 41, "duration_ms": 2050.4}}
 //! ```
@@ -393,7 +393,7 @@ pub(crate) async fn start(
     // model sends before its reply, is already waiting once the reply is in.
     let mut events = reactor.subscribe();
     send_allowed(reactor, joined, START_EPISODE, start.data()).await?;
-    match announced(&mut events, EPISODE_STARTED).await {
+    match announced(&mut events, EPISODE_STARTED, None).await {
         Some(Ok(EpisodeMessage::Started(episode))) => {
             tracker.observe(&EpisodeMessage::Started(episode.clone()));
             Ok(episode)
@@ -412,8 +412,10 @@ pub(crate) async fn start(
 ///
 /// `Ok(None)` when it no longer runs, as far as `tracker` or the model know:
 /// it already ended, by the policy's step limit, another client, or a reset.
-/// Nothing is sent then, so another episode a client started since is never
-/// ended in its place.
+/// Nothing is sent then, and `end_episode` names episode `id`, so another
+/// episode a client started since is never ended in its place. The ending
+/// returned is the one announced for episode `id`, never another episode's
+/// that other clients caused meanwhile.
 pub(crate) async fn end(
     reactor: &Reactor,
     joined: Option<Joined>,
@@ -426,9 +428,9 @@ pub(crate) async fn end(
     }
     let mut events = reactor.subscribe();
     let data = if aborted {
-        serde_json::json!({ "aborted": true })
+        serde_json::json!({ "episode_id": id, "aborted": true })
     } else {
-        serde_json::json!({})
+        serde_json::json!({ "episode_id": id })
     };
     match send_allowed(reactor, joined, END_EPISODE, data).await {
         Ok(_) => {}
@@ -437,7 +439,7 @@ pub(crate) async fn end(
         })) if code == NO_EPISODE => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    match announced(&mut events, EPISODE_ENDED).await {
+    match announced(&mut events, EPISODE_ENDED, Some(id)).await {
         Some(Ok(EpisodeMessage::Ended(ended))) => {
             tracker.observe(&EpisodeMessage::Ended(ended.clone()));
             Ok(Some(ended))
@@ -451,18 +453,23 @@ pub(crate) async fn end(
     }
 }
 
-/// The newest `kind` boundary on `events`: those already waiting, or else
-/// the first to arrive within [`EPISODE_ANNOUNCE_TIMEOUT`]. `None` when none
-/// did.
+/// The newest `kind` boundary on `events`, of episode `id` when it is given:
+/// those already waiting, or else the first to arrive within
+/// [`EPISODE_ANNOUNCE_TIMEOUT`]. `None` when none did. A malformed boundary
+/// is returned as its error whatever episode it names.
 async fn announced(
     events: &mut UnboundedReceiver<ReactorEvent>,
     kind: &'static str,
+    id: Option<u64>,
 ) -> Option<Result<EpisodeMessage, EpisodeError>> {
     let of_kind = |event: ReactorEvent| match event {
         ReactorEvent::Message(message)
             if message.get("type").and_then(Value::as_str) == Some(kind) =>
         {
-            EpisodeMessage::parse(&message)
+            EpisodeMessage::parse(&message).filter(|boundary| match (boundary, id) {
+                (Ok(boundary), Some(id)) => boundary.id() == id,
+                _ => true,
+            })
         }
         _ => None,
     };

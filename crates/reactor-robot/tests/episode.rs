@@ -13,6 +13,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,9 @@ use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
-use reactor_robot::{Actions, CommandError, EpisodeError, EpisodeStart, Robot, RobotConfig};
+use reactor_robot::{
+    Actions, CommandError, EpisodeError, EpisodeStart, Robot, RobotConfig, RobotError,
+};
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -104,6 +107,9 @@ struct PolicyTransport {
     episodes: Mutex<Episodes>,
     /// Every episode command the robot sent, with its data.
     commands: Mutex<Vec<(String, Value)>>,
+    /// Whether another client starts an episode and ends it right after
+    /// each `end_episode`, its boundaries on their way before the reply.
+    others_between: AtomicBool,
 }
 
 impl PolicyTransport {
@@ -247,7 +253,9 @@ impl PeerTransport for PolicyTransport {
                     .unwrap()
                     .push(("end_episode".into(), data.clone()));
                 let mut episodes = self.episodes.lock().unwrap();
-                if !episodes.running {
+                // With episode_id, only that episode is ended.
+                let named = data.get("episode_id").and_then(Value::as_f64);
+                if !episodes.running || named.is_some_and(|n| n != episodes.started as f64) {
                     self.refuse(&id, "no_episode");
                     return Ok(());
                 }
@@ -255,6 +263,14 @@ impl PeerTransport for PolicyTransport {
                 let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
                 let outcome = if aborted { "aborted" } else { "end_episode" };
                 self.broadcast(ended(episodes.started, outcome));
+                if self.others_between.load(Ordering::SeqCst) {
+                    episodes.started += 1;
+                    self.broadcast(json!({"type": "episode_started", "data": {
+                        "episode_id": episodes.started, "task": null, "seed": null,
+                        "metadata": {},
+                    }}));
+                    self.broadcast(ended(episodes.started, "reset"));
+                }
                 self.acknowledge(&id);
             }
             _ => self.acknowledge(&id),
@@ -314,6 +330,7 @@ async fn connected() -> (Robot, Arc<PolicyTransport>, Arc<Mutex<Vec<Actions>>>) 
         events: tx,
         episodes: Mutex::default(),
         commands: Mutex::default(),
+        others_between: AtomicBool::new(false),
     });
     let deps = reactor_core::reactor::ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -437,8 +454,43 @@ async fn end_episode_with_aborted_ends_it_as_aborted() {
     assert_eq!(ended.outcome, "aborted");
     assert_eq!(
         transport.commands().last().unwrap(),
-        &("end_episode".to_string(), json!({"aborted": true}))
+        &(
+            "end_episode".to_string(),
+            json!({"episode_id": episode.id as f64, "aborted": true})
+        )
     );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_episode_returns_the_end_of_its_own_episode_when_others_interleave() {
+    let (robot, transport, _) = connected().await;
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    // Another client's episode starts and ends before the robot reads the
+    // announcements: its end is the newest one waiting.
+    transport.others_between.store(true, Ordering::SeqCst);
+    let ended = robot.end_episode(episode.id, true).await.unwrap().unwrap();
+    assert_eq!((ended.id, ended.outcome.as_str()), (episode.id, "aborted"));
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connecting_again_while_connected_is_refused_and_leaves_the_running_episode() {
+    let (robot, transport, seen) = connected().await;
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    match robot.connect().await {
+        Err(RobotError::Core(CoreError::InvalidState(message))) => {
+            assert!(message.contains("connect()"), "{message}")
+        }
+        other => panic!("expected InvalidState, got {other:?}"),
+    }
+    assert_eq!(robot.running_episode(), Some(episode.id));
+    // A chunk of another episode is still dropped, as before the call.
+    transport.broadcast(actions(0, episode.id + 1));
+    settle(&transport, &seen, 1, episode.id).await;
+    assert_eq!(steps(&seen), [(1, Some(episode.id))]);
+    let ended = robot.end_episode(episode.id, false).await.unwrap().unwrap();
+    assert_eq!(ended.id, episode.id);
     robot.disconnect().await;
 }
 
