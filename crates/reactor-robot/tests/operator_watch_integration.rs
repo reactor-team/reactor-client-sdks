@@ -148,6 +148,9 @@ struct Connection {
     paused: Mutex<Vec<String>>,
     /// The transceivers the client turned on and not off again.
     active: Mutex<Vec<String>>,
+    /// Outputs whose resume, or pause, the control channel refuses.
+    fail_resume: Mutex<Vec<String>>,
+    fail_pause: Mutex<Vec<String>>,
 }
 
 impl Connection {
@@ -159,6 +162,8 @@ impl Connection {
             sending: Mutex::default(),
             paused: Mutex::default(),
             active: Mutex::default(),
+            fail_resume: Mutex::default(),
+            fail_pause: Mutex::default(),
         }
     }
 
@@ -218,6 +223,19 @@ impl PeerTransport for Connection {
                         name: publish.name,
                     }),
                 );
+            }
+            Some(control_client_message::Payload::ResumeTrack(resume))
+                if self.fail_resume.lock().unwrap().contains(&resume.name) =>
+            {
+                return Err(CoreError::Peer(format!(
+                    "refused to resume {}",
+                    resume.name
+                )));
+            }
+            Some(control_client_message::Payload::PauseTrack(pause))
+                if self.fail_pause.lock().unwrap().contains(&pause.name) =>
+            {
+                return Err(CoreError::Peer(format!("refused to pause {}", pause.name)));
             }
             Some(control_client_message::Payload::ResumeTrack(resume)) => {
                 let mut sending = self.sending.lock().unwrap();
@@ -518,4 +536,53 @@ async fn joining_a_session_the_runtime_does_not_serve_fails() {
     }
     assert_eq!(operator.reactor().status(), ReactorStatus::Disconnected);
     assert!(host.connection.offered.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_pause_that_fails_leaves_watched_what_the_runtime_still_sends() {
+    let runtime = Arc::new(Runtime::default());
+    let (robot, _robot_host) = robot(&runtime).await;
+    let (operator, host) = operator(
+        &runtime,
+        OperatorConfig::new(API_URL, SESSION).with_local(true),
+        None,
+    );
+    connect(&operator).await.unwrap();
+    operator.watch(["main_video"]).await.unwrap();
+    host.connection
+        .fail_pause
+        .lock()
+        .unwrap()
+        .push("main_video".into());
+
+    assert!(operator.watch(["scene"]).await.is_err());
+
+    assert_eq!(operator.watched().await, ["main_video"]);
+    assert_eq!(host.connection.sending(), ["main_video"]);
+    operator.disconnect().await;
+    robot.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_resume_that_fails_keeps_the_resumes_before_it() {
+    let runtime = Arc::new(Runtime::default());
+    let (robot, _robot_host) = robot(&runtime).await;
+    let (operator, host) = operator(
+        &runtime,
+        OperatorConfig::new(API_URL, SESSION).with_local(true),
+        None,
+    );
+    connect(&operator).await.unwrap();
+    host.connection
+        .fail_resume
+        .lock()
+        .unwrap()
+        .push("wrist_view".into());
+
+    assert!(operator.watch(["scene", "wrist"]).await.is_err());
+
+    assert_eq!(operator.watched().await, ["scene_view"]);
+    assert_eq!(host.connection.sending(), ["scene_view"]);
+    operator.disconnect().await;
+    robot.disconnect().await;
 }
