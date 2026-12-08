@@ -42,6 +42,12 @@ pub const ROBOT_STATUS: &str = "robot_status";
 /// more arrives, the oldest waiting is dropped.
 pub const MAX_HELD_FRAMES: usize = 64;
 
+/// The most bytes of frames a view's [`ViewMatcher`] holds for an
+/// [`Operator`](crate::Operator) while they wait for a message: past it, the
+/// oldest is dropped, as past [`MAX_HELD_FRAMES`]. About fifteen 1080p BGRA
+/// frames.
+pub const MAX_HELD_BYTES: usize = 128 * 1024 * 1024;
+
 /// How many of the newest stamps of one view are kept, by frame number. A
 /// frame whose number is older than all of them is handed out without a
 /// stamp.
@@ -186,8 +192,13 @@ pub struct ViewMatcher<F> {
     /// The stamps known, by the view's frame number.
     known: BTreeMap<u64, Option<i64>>,
     /// The frames no message covers yet, oldest first, each with its own
-    /// number in arrival order.
-    held: VecDeque<(u64, F)>,
+    /// number in arrival order and its size in bytes.
+    held: VecDeque<(u64, F, usize)>,
+    /// The bytes `held` holds.
+    held_bytes: usize,
+    /// The most bytes `held` may hold, and how a frame's are counted.
+    max_bytes: usize,
+    bytes_of: fn(&F) -> usize,
     /// Frames dropped from a full `held`.
     dropped: u64,
 }
@@ -201,6 +212,9 @@ impl<F> Default for ViewMatcher<F> {
             emitted: 0,
             known: BTreeMap::new(),
             held: VecDeque::new(),
+            held_bytes: 0,
+            max_bytes: usize::MAX,
+            bytes_of: |_| 0,
             dropped: 0,
         }
     }
@@ -212,18 +226,35 @@ impl<F> ViewMatcher<F> {
         Self::default()
     }
 
+    /// A matcher that also holds at most `max_bytes` of frames while they
+    /// wait, each counted by `bytes_of`: past it, the oldest is dropped, but
+    /// the newest frame is always held.
+    pub fn with_byte_budget(max_bytes: usize, bytes_of: fn(&F) -> usize) -> Self {
+        Self {
+            max_bytes,
+            bytes_of,
+            ..Self::default()
+        }
+    }
+
     /// Frames dropped while waiting for a message that covers them, because
-    /// [`MAX_HELD_FRAMES`] were already waiting or the session started over.
+    /// [`MAX_HELD_FRAMES`], or the byte budget, were already waiting or the
+    /// session started over.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
     /// Notes a frame of the view, and returns the frames now matched.
     pub fn frame(&mut self, frame: F) -> Vec<(F, Option<i64>)> {
-        self.held.push_back((self.received, frame));
+        let bytes = (self.bytes_of)(&frame);
+        self.held.push_back((self.received, frame, bytes));
+        self.held_bytes += bytes;
         self.received += 1;
-        if self.held.len() > MAX_HELD_FRAMES {
-            self.held.pop_front();
+        while self.held.len() > MAX_HELD_FRAMES
+            || (self.held_bytes > self.max_bytes && self.held.len() > 1)
+        {
+            let (_, _, dropped) = self.held.pop_front().expect("more than one frame held");
+            self.held_bytes -= dropped;
             self.dropped += 1;
         }
         self.release()
@@ -245,6 +276,8 @@ impl<F> ViewMatcher<F> {
             self.dropped += self.held.len() as u64;
             *self = Self {
                 dropped: self.dropped,
+                max_bytes: self.max_bytes,
+                bytes_of: self.bytes_of,
                 ..Self::default()
             };
         }
@@ -275,12 +308,13 @@ impl<F> ViewMatcher<F> {
             return Vec::new();
         };
         let mut matched = Vec::new();
-        while let Some((index, _)) = self.held.front() {
+        while let Some((index, _, _)) = self.held.front() {
             let number = index + offset;
             if number >= self.emitted {
                 break;
             }
-            let (_, frame) = self.held.pop_front().expect("a frame was in front");
+            let (_, frame, bytes) = self.held.pop_front().expect("a frame was in front");
+            self.held_bytes -= bytes;
             matched.push((frame, self.known.get(&number).copied().flatten()));
         }
         matched
@@ -305,6 +339,20 @@ mod tests {
 
     fn stamps_of(matched: Vec<(u32, Option<i64>)>) -> Vec<Option<i64>> {
         matched.into_iter().map(|(_, s)| s).collect()
+    }
+
+    #[test]
+    fn frames_past_the_byte_budget_drop_the_oldest_and_keep_the_newest() {
+        let mut m: ViewMatcher<u32> = ViewMatcher::with_byte_budget(10, |_| 4);
+        for f in 0..4 {
+            assert!(m.frame(f).is_empty());
+        }
+        // 16 bytes held, 10 allowed: frames 0 and 1 went, 2 and 3 wait.
+        assert_eq!(m.dropped(), 2);
+        let mut big: ViewMatcher<u32> = ViewMatcher::with_byte_budget(10, |_| 64);
+        big.frame(0);
+        big.frame(1);
+        assert_eq!(big.dropped(), 1, "the newest is held even past the budget");
     }
 
     #[test]

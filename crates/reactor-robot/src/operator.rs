@@ -29,11 +29,15 @@ use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps, ReactorOptions};
 use reactor_core::state::ReactorStatus;
 
-use crate::view_stamps::{ViewMatcher, ViewStampsMessage, MAX_HELD_FRAMES};
+use crate::view_stamps::{ViewMatcher, ViewStampsMessage, MAX_HELD_BYTES, MAX_HELD_FRAMES};
 
 /// How many matched frames wait for the operator's callback. When one more is
 /// matched, the oldest waiting is dropped.
 pub const FRAME_DELIVERY_QUEUE: usize = MAX_HELD_FRAMES;
+
+/// The most bytes of frames that wait for [`Operator::on_frame`]'s callback;
+/// past it, the oldest is dropped, as past [`FRAME_DELIVERY_QUEUE`].
+pub const FRAME_DELIVERY_BYTES: usize = MAX_HELD_BYTES;
 
 /// The suffix of the output on which a model shows one of its cameras.
 pub const VIEW_SUFFIX: &str = "_view";
@@ -281,15 +285,16 @@ impl Operator {
     /// `actions` and `robot_status` messages, by the order the frames arrive
     /// in ([`view_stamps`](crate::view_stamps)); each frame waits for the next
     /// such message, and the stamps of one track keep increasing. Up to
-    /// [`MAX_HELD_FRAMES`] frames of a view wait; beyond that, the oldest is
-    /// dropped.
+    /// [`MAX_HELD_FRAMES`] frames of a view, and [`MAX_HELD_BYTES`] of them,
+    /// wait; beyond either, the oldest is dropped.
     ///
     /// The callback runs on one thread of the SDK, never the caller's, in the
     /// order the frames were matched, one call at a time. Up to
-    /// [`FRAME_DELIVERY_QUEUE`] frames wait for it, and a frame matched
-    /// while that many wait drops the oldest of them, so a slow callback sees
-    /// fewer frames, not older ones. Frames matched while no callback is set
-    /// are dropped.
+    /// [`FRAME_DELIVERY_QUEUE`] frames, and [`FRAME_DELIVERY_BYTES`] of them,
+    /// wait for it, and a frame matched past either drops the oldest, so a
+    /// slow callback sees fewer frames, not older ones. Frames matched while
+    /// no callback is set are dropped. A callback that panics is logged, and
+    /// the next frame still reaches it.
     ///
     /// The callback may be set before [`Operator::connect`], and stays set
     /// across connections.
@@ -380,7 +385,7 @@ impl Frames {
                 Some(camera) => {
                     let view = views
                         .remove(output)
-                        .unwrap_or_else(|| (camera, ViewMatcher::new()));
+                        .unwrap_or_else(|| (camera, view_matcher()));
                     watching.views.insert(output.clone(), view);
                 }
                 None => outputs.push(output.clone()),
@@ -447,6 +452,11 @@ fn camera_of_view(tracks: &[TrackCapability], output: &str) -> Option<String> {
         .then(|| camera.to_string())
 }
 
+/// A matcher for one view, holding at most [`MAX_HELD_BYTES`] of its frames.
+fn view_matcher() -> ViewMatcher<ViewFrame> {
+    ViewMatcher::with_byte_budget(MAX_HELD_BYTES, |frame| frame.data.len())
+}
+
 /// Hands matched frames to the operator's callback, on one thread.
 struct FrameDelivery {
     queue: SyncMutex<DeliveryQueue>,
@@ -457,6 +467,8 @@ struct FrameDelivery {
 #[derive(Default)]
 struct DeliveryQueue {
     frames: VecDeque<(String, ViewFrame)>,
+    /// The bytes of the frames queued.
+    bytes: usize,
     closed: bool,
 }
 
@@ -483,14 +495,25 @@ impl FrameDelivery {
     }
 
     fn push(&self, track: String, frame: ViewFrame) {
+        // Matched while no callback is set: dropped, not kept for one set later.
+        if self.callback.lock().unwrap().is_none() {
+            return;
+        }
         let mut queue = self.queue.lock().unwrap();
         if queue.closed {
             return;
         }
-        if queue.frames.len() == FRAME_DELIVERY_QUEUE {
-            queue.frames.pop_front();
-        }
+        queue.bytes += frame.data.len();
         queue.frames.push_back((track, frame));
+        while queue.frames.len() > FRAME_DELIVERY_QUEUE
+            || (queue.bytes > FRAME_DELIVERY_BYTES && queue.frames.len() > 1)
+        {
+            let (_, dropped) = queue
+                .frames
+                .pop_front()
+                .expect("more than one frame queued");
+            queue.bytes -= dropped.data.len();
+        }
         self.ready.notify_one();
     }
 
@@ -501,12 +524,14 @@ impl FrameDelivery {
         queue
             .frames
             .retain(|(track, _)| tracks.contains(&track.as_str()));
+        queue.bytes = queue.frames.iter().map(|(_, f)| f.data.len()).sum();
     }
 
     fn close(&self) {
         let mut queue = self.queue.lock().unwrap();
         queue.closed = true;
         queue.frames.clear();
+        queue.bytes = 0;
         self.ready.notify_one();
     }
 
@@ -520,6 +545,7 @@ impl FrameDelivery {
                         return;
                     }
                     if let Some(next) = queue.frames.pop_front() {
+                        queue.bytes -= next.1.data.len();
                         break next;
                     }
                     queue = self.ready.wait(queue).unwrap();
@@ -528,7 +554,11 @@ impl FrameDelivery {
             // Taken out of the lock, so the callback may set another.
             let current = self.callback.lock().unwrap().clone();
             if let Some(current) = current {
-                current(&track, frame);
+                // A panic is logged, and the thread goes on with the next frame.
+                let call = std::panic::AssertUnwindSafe(|| current(&track, frame));
+                if std::panic::catch_unwind(call).is_err() {
+                    log::error!("the operator's frame callback panicked; delivery goes on");
+                }
             }
         }
     }
@@ -605,7 +635,7 @@ mod tests {
         let delivery = FrameDelivery {
             queue: SyncMutex::default(),
             ready: Condvar::new(),
-            callback: SyncMutex::new(None),
+            callback: SyncMutex::new(Some(Arc::new(|_: &str, _: ViewFrame| {}))),
         };
         delivery.push("scene".into(), frame());
         delivery.push("main_video".into(), frame());
@@ -616,6 +646,44 @@ mod tests {
         let queue = delivery.queue.lock().unwrap();
         let tracks: Vec<&str> = queue.frames.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(tracks, ["main_video"]);
+    }
+
+    #[test]
+    fn frames_matched_while_no_callback_is_set_never_reach_one_set_later() {
+        let delivery = FrameDelivery {
+            queue: SyncMutex::default(),
+            ready: Condvar::new(),
+            callback: SyncMutex::new(None),
+        };
+        delivery.push("scene".into(), frame());
+        *delivery.callback.lock().unwrap() = Some(Arc::new(|_: &str, _: ViewFrame| {}));
+
+        assert!(delivery.queue.lock().unwrap().frames.is_empty());
+    }
+
+    #[test]
+    fn a_frame_callback_that_panics_never_stops_delivery() {
+        let delivery = FrameDelivery::start();
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let seen_tx = std::sync::Mutex::new(seen_tx);
+        *delivery.callback.lock().unwrap() = Some(Arc::new(move |_: &str, f: ViewFrame| {
+            if f.width == 1 {
+                panic!("the first frame's callback panics");
+            }
+            seen_tx.lock().unwrap().send(f.width).unwrap();
+        }));
+        delivery.push("scene".into(), frame());
+        delivery.push(
+            "scene".into(),
+            ViewFrame {
+                width: 2,
+                ..frame()
+            },
+        );
+
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(seen.recv_timeout(wait).unwrap(), 2);
+        delivery.close();
     }
 
     /// Two cameras, of which only `scene` has a view, and two other outputs.

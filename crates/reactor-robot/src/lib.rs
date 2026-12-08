@@ -35,7 +35,7 @@ pub use clock::Clock;
 pub use config::{Mode, RobotConfig};
 pub use operator::{
     view_of, FrameCallback, Operator, OperatorConfig, OperatorError, ViewFrame,
-    FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
+    FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
 };
 pub use robot::{Robot, RobotError};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
