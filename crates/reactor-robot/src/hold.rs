@@ -153,7 +153,14 @@ impl Holds {
     /// `actions` were handed on at `now_us`: ends the hold the robot was in,
     /// and returns it; the wait for the next chunk starts over from the
     /// later of now and the end of the chunk's last row.
+    ///
+    /// A chunk whose step is not after the newest one of the connection
+    /// brings no fresh rows to play: it changes nothing, so the hold and the
+    /// wait go on as they were, and returns `None`.
     pub fn chunk(&mut self, actions: &Actions, now_us: i64) -> Option<Hold> {
+        if matches!(self.last_step, Some(newest) if actions.step <= newest) {
+            return None;
+        }
         self.last_step = Some(actions.step);
         let end_us = due_us(actions, actions.chunk.rows()).max(now_us);
         self.deadline_us = self.timeout_us.map(|t| end_us.saturating_add(t));

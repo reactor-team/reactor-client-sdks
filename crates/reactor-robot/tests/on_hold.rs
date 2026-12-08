@@ -62,7 +62,8 @@ fn each_reason_starts_one_hold_that_the_next_chunk_ends() {
     let mut holds = Holds::new(None);
     let mut now_us = 0;
     for (step, reason) in reasons.into_iter().enumerate() {
-        let step = step as u64;
+        // Each round's two chunks are newer than the round before's.
+        let step = 20 * step as u64;
         assert_eq!(holds.chunk(&chunk(step, now_us, 2), now_us), None);
         now_us += 5_000;
         let hold = holds.hold(reason, Some("why".into()), now_us).unwrap();
@@ -134,6 +135,26 @@ fn no_actions_holds_once_action_timeout_ms_passed_after_the_chunk_ran_out() {
     holds.sent(900_000);
     let hold = holds.poll(1_000_000).unwrap();
     assert_eq!(hold.last_step, None);
+}
+
+#[test]
+fn a_repeated_or_older_step_keeps_the_hold_and_the_wait_as_they_were() {
+    let mut holds = Holds::new(Some(100));
+    assert_eq!(holds.chunk(&chunk(5, 0, 1), 0), None);
+    let hold = holds.hold(HoldReason::ActionsFailed, None, 10_000).unwrap();
+    // The same step again, or an older one, brings no fresh rows.
+    for step in [5, 4] {
+        assert_eq!(holds.chunk(&chunk(step, 20_000, 1), 20_000), None);
+        assert_eq!(holds.held(), Some(&hold), "step {step}");
+        assert_eq!(holds.deadline_us(), None, "step {step}");
+    }
+    assert_eq!(holds.chunk(&chunk(6, 30_000, 1), 30_000), Some(hold));
+    assert_eq!(holds.deadline_us(), Some(140_000));
+
+    // Nor does a repeat move the wait for the next chunk.
+    assert_eq!(holds.chunk(&chunk(6, 30_000, 1), 90_000), None);
+    assert_eq!(holds.deadline_us(), Some(140_000));
+    assert_eq!(holds.poll(140_000).unwrap().last_step, Some(6));
 }
 
 #[test]
