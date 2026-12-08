@@ -122,8 +122,11 @@ pub struct ViewFrame {
     /// Height in pixels.
     pub height: u32,
     /// The pixels, as the host's decoder gave them to
-    /// [`Operator::receive_frame`].
-    pub data: Vec<u8>,
+    /// [`Operator::receive_frame`]. Shared: the frame handed to
+    /// [`Operator::on_frame`], the one a view keeps to join actions with and
+    /// the one in [`JoinedActions`] hold one allocation, so cloning a frame
+    /// never copies its pixels.
+    pub data: Arc<[u8]>,
     /// For a camera's view, the stamp of the capture the frame shows,
     /// microseconds on the robot's clock, as the frame's metadata carries it.
     /// `None` for any other output, and for a frame whose metadata carries no
@@ -157,6 +160,12 @@ pub struct OperatorConfig {
     /// How far back, in microseconds of capture time, the frames of each
     /// watched view are kept to join actions to. Defaults to
     /// [`DEFAULT_FRAME_WINDOW_US`].
+    ///
+    /// It sets the memory the operator keeps: per watched view, about the
+    /// window times the view's frame rate frames of its size, a 1080p BGRA
+    /// view at 30 fps about 475 MiB for the default two seconds. A frame's
+    /// pixels are held once, however many of the ring, the frame callback's
+    /// queue and the joined actions hold the frame.
     pub frame_window_us: i64,
 }
 
@@ -559,7 +568,7 @@ impl Operator {
             ViewFrame {
                 width,
                 height,
-                data,
+                data: data.into(),
                 capture_time_us: None,
             },
             metadata,
@@ -1073,13 +1082,35 @@ mod tests {
         ViewFrame {
             width: 1,
             height: 1,
-            data: vec![0; 4],
+            data: vec![0; 4].into(),
             capture_time_us: None,
         }
     }
 
     fn frame_delivery() -> Delivery<(String, ViewFrame)> {
         Delivery::new(8, usize::MAX, |(_, frame)| frame.data.len(), |_| false)
+    }
+
+    #[test]
+    fn an_arrived_frame_shares_its_pixels_between_the_ring_and_the_delivery() {
+        let delivery = frame_delivery();
+        delivery.set(Arc::new(|_| {}));
+        let mut view = View {
+            camera: "scene".into(),
+            ring: FrameRing::new(DEFAULT_FRAME_WINDOW_US),
+        };
+        view.arrived(
+            ViewFrame {
+                capture_time_us: Some(1_000),
+                ..frame()
+            },
+            &delivery,
+        );
+
+        let kept = view.ring.get(1_000).expect("the stamped frame is kept");
+        let queue = delivery.queue.lock().unwrap();
+        let (_, delivered) = queue.items.front().expect("and delivered");
+        assert!(Arc::ptr_eq(&kept.data, &delivered.data));
     }
 
     #[test]
@@ -1121,7 +1152,7 @@ mod tests {
         }
         let big = ViewFrame {
             width: 4,
-            data: vec![0; 16],
+            data: vec![0; 16].into(),
             ..frame()
         };
         delivery.push(("scene".into(), big));

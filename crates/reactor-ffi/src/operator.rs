@@ -812,7 +812,7 @@ mod tests {
                     let frame = reactor_robot::ViewFrame {
                         width: 1,
                         height: 2,
-                        data: vec![*pixel; 8],
+                        data: vec![*pixel; 8].into(),
                         capture_time_us: Some(1_000),
                     };
                     (camera.to_string(), frame)

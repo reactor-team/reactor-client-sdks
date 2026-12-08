@@ -250,7 +250,7 @@ async fn joined() -> (Operator, Arc<Connection>, Received) {
     let received: Received = Arc::default();
     let sink = received.clone();
     operator.on_frame(move |track, frame| {
-        assert_eq!(frame.data, [7; 12], "the pixels pass through untouched");
+        assert_eq!(*frame.data, [7; 12], "the pixels pass through untouched");
         sink.lock()
             .unwrap()
             .push((track.to_string(), frame.capture_time_us));
@@ -588,7 +588,7 @@ async fn actions_are_joined_to_the_frames_of_their_capture_and_name_the_cameras_
         }
         for frame in actions.frames.values() {
             assert_eq!(frame.capture_time_us, Some(observed[step]), "step {step}");
-            assert_eq!(frame.data, [7; 12]);
+            assert_eq!(*frame.data, [7; 12]);
         }
     }
     assert!(got[8].frames.is_empty());
