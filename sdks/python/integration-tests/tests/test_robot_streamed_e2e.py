@@ -27,6 +27,11 @@ So, per action:
 Frames dropped along the way are expected (the robot's encoder queue, the
 model skipping captures it was too slow for), so the test asks for a number of
 actions, not one per capture.
+
+The future `send` returns is checked on the same path: the future of each
+capture the model answered resolves with those actions, as the library hands
+them back, and a capture still waiting when the robot closes fails with
+`NotConnectedError`.
 """
 
 from __future__ import annotations
@@ -35,9 +40,10 @@ import asyncio
 import os
 from typing import Any
 
+import pytest
 from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
 
-from reactor_robot import Actions, Robot
+from reactor_robot import Actions, NotConnectedError, Robot, RobotFuture
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_MODEL_NAME", "reactor/robot-echo")
 CAMERA = "scene"
@@ -70,6 +76,7 @@ async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> Non
         MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=LOCAL, cameras=[CAMERA]
     ).connect()
     sent: dict[int, dict[str, Any]] = {}
+    pending: dict[int, RobotFuture[Actions]] = {}
     received: list[Actions] = []
     # Set with this loop running, so every callback runs on it, in order.
     robot.on_actions(received.append)
@@ -83,7 +90,7 @@ async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> Non
                     cap.frame(CAMERA, _frame(seq), width=WIDTH, height=HEIGHT)
                     cap.state(state)
                     sent[cap.capture_time_us] = state
-                    robot.send(cap)
+                    pending[cap.capture_time_us] = robot.send(cap)
                 seq += 1
                 await asyncio.sleep(1 / HZ)
 
@@ -97,6 +104,27 @@ async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> Non
         finally:
             streamer.cancel()
             await asyncio.gather(streamer, return_exceptions=True)
+
+        # The future of each capture answered resolves with its actions.
+        for actions in list(received):
+            stamp = actions.capture_time_us
+            assert stamp in pending, f"step {actions.step}: no capture sent at {stamp}"
+            answered = await asyncio.wait_for(pending[stamp], TIMEOUT_S)
+            assert answered.capture_time_us == stamp
+            assert answered.step == actions.step
+
+        def send_last_and_close() -> RobotFuture[Actions]:
+            # Closed right after the send, before the model could answer.
+            with robot.capture() as cap:
+                cap.frame(CAMERA, _frame(0), width=WIDTH, height=HEIGHT)
+                cap.state({"seq": -1, "joints": [0.0, 0.0]})
+            last = robot.send(cap)
+            robot.close()
+            return last
+
+        last = await asyncio.to_thread(send_last_and_close)
+        with pytest.raises(NotConnectedError):
+            await asyncio.wait_for(last, TIMEOUT_S)
     finally:
         robot.on_actions(None)
         await asyncio.to_thread(robot.close)
