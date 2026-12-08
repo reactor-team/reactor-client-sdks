@@ -1,0 +1,21 @@
+$schema: reactor/v2
+
+# The robot policy the robot SDK's integration suite runs against, served by
+# local reactor-runtimes (see ../README.md); ROBOT_ECHO_VARIANT picks which.
+# Bump build.runtime_version together with requirements.txt.
+model:
+  name: test-robot-echo
+  version: v0.1.0
+  description: |
+    Answers each observation with the skew of each camera's frame from the
+    observation's stamp and the state it paired with them. Test fixture for
+    the robot SDK's integration suite.
+
+runtime:
+  import: robot_echo:RobotEcho
+  step_results:
+    enabled: true
+
+build:
+  runtime_version: "3.12.1"
+  python_requirements: requirements.txt

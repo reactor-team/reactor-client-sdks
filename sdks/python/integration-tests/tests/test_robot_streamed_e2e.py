@@ -31,7 +31,7 @@ import asyncio
 import os
 from typing import Any
 
-from conftest import API_KEY, API_URL, LOCAL, pace_session_create, wait_until
+from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
 
 from reactor_robot import Actions, Robot
 
@@ -51,12 +51,12 @@ def _frame(seq: int) -> bytes:
 
 
 async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> None:
-    await pace_session_create()
+    await pace_session_create(ROBOT_API_URL)
     robot = await asyncio.to_thread(
         Robot.connect,
         MODEL_NAME,
         API_KEY,
-        api_url=API_URL,
+        api_url=ROBOT_API_URL,
         local=LOCAL,
         cameras=[CAMERA],
     )
