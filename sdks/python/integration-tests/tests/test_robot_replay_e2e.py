@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import API_KEY, API_URL, LOCAL, pace_session_create
+from conftest import API_KEY, LOCAL, ROBOT_CAMERAS_API_URL, pace_session_create
 
 from reactor_sdk._auth import fetch_jwt
 
@@ -129,7 +129,7 @@ async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: 
     env = dict(os.environ)
     if not LOCAL:
         assert API_KEY is not None
-        env["REACTOR_JWT"] = await asyncio.to_thread(fetch_jwt, API_KEY, API_URL)
+        env["REACTOR_JWT"] = await asyncio.to_thread(fetch_jwt, API_KEY, ROBOT_CAMERAS_API_URL)
     args = [
         str(cli),
         "replay",
@@ -137,7 +137,7 @@ async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: 
         "--model",
         MODEL_NAME,
         "--api-url",
-        API_URL,
+        ROBOT_CAMERAS_API_URL,
         "--delay",
         f"wrist_left={DELAY_MS}@{DELAY_SPAN[0]}..{DELAY_SPAN[1]}",
         "--drop",
@@ -150,7 +150,7 @@ async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: 
     if LOCAL:
         args.append("--local")
 
-    await pace_session_create()
+    await pace_session_create(ROBOT_CAMERAS_API_URL)
     run = await asyncio.to_thread(
         subprocess.run, args, env=env, capture_output=True, text=True, timeout=TIMEOUT_S
     )
