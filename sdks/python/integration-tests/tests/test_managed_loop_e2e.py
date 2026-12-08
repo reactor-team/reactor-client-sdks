@@ -33,6 +33,7 @@ import threading
 from typing import Any
 
 import numpy as np
+import pytest
 from conftest import (
     API_KEY,
     API_URL,
@@ -78,6 +79,13 @@ class Seen:
             return [e.state for e in self.connection]
 
 
+@pytest.mark.skipif(
+    LOCAL,
+    reason=(
+        "a local runtime has no way for its model to close one client's connection, "
+        "which drop_robot_connection needs; runs against a platform model"
+    ),
+)
 async def test_run_execute_and_on_hold_survive_a_cut_connection() -> None:
     await pace_session_create()
     seen = Seen()
