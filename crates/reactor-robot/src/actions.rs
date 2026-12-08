@@ -536,22 +536,13 @@ impl StepActions {
 
     /// Tells the actions thread that the step requested with the capture
     /// stamped `capture_time_us` failed with `error`: refused, or lost
-    /// before its result came, so the capture gets no actions.
-    pub fn fail(&self, capture_time_us: i64, error: &CoreError) {
-        // A step the model answered, refused or failed, still had its result
-        // counted where the core received it.
-        let counted = matches!(
-            error,
-            CoreError::StepRefused { .. }
-                | CoreError::StepNotReady { .. }
-                | CoreError::StepResultTooLarge { .. }
-                | CoreError::StepCommandFailed { .. }
-                | CoreError::StepSessionEnded { .. }
-        );
+    /// before its result came, so the capture gets no actions. `answered`
+    /// when the model answered it, so the core counted its result.
+    pub fn fail(&self, capture_time_us: i64, error: &CoreError, answered: bool) {
         self.send(
             capture_time_us,
             StepOutcome::RequestFailed(error.to_string()),
-            counted,
+            answered,
         );
     }
 
@@ -1232,7 +1223,7 @@ mod tests {
         let stamp = 1_712_345_678_901;
         let error = CoreError::InvalidState("not connected".into());
         assert_eq!(
-            step_ends(stamp, |steps| steps.fail(stamp, &error)),
+            step_ends(stamp, |steps| steps.fail(stamp, &error, false)),
             Err(PendingError::RequestFailed {
                 capture_time_us: stamp,
                 reason: error.to_string()

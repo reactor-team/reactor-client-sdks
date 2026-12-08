@@ -957,7 +957,12 @@ impl Robot {
             if !stepped {
                 return;
             }
-            driver.drive(&reactor, deliver_step_actions(actions)).await;
+            driver
+                .drive(
+                    &reactor,
+                    deliver_step_actions(actions, Arc::clone(&reactor)),
+                )
+                .await;
         }
     }
 
