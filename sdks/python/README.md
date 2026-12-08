@@ -560,8 +560,10 @@ async for ep in op.episodes():                     # each episode as it starts
   `failure` or `aborted` (the model's default when none is given), and returns
   the `EpisodeEnded` the model announced, or None when none ran.
 - `on_episode(cb)` gets an `Episode` at each start and an `EpisodeEnded` at each
-  end, on the thread or loop of the actions callback and in order with it: an
-  episode's start before its first actions, its end after its last. An operator
+  end, on the thread or loop of the actions callback. Boundaries and actions are
+  delivered in the order received from the model: an episode's start before its
+  first actions, but actions of an episode may still arrive after its end, so
+  an `EpisodeEnded` is not the last thing heard of that episode. An operator
   that joins while an episode runs hears its end, not its start; `episodes()`
   leaves such an episode out.
 

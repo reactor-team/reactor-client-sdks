@@ -468,9 +468,11 @@ impl Operator {
     /// announces, its start and its end, replacing the one set before.
     ///
     /// The callback runs on the thread [`Operator::on_actions`] runs on, one
-    /// call at a time, in the order the model sent the boundaries and the
-    /// actions: an episode's start before its first chunk, its end after its
-    /// last. A boundary is never dropped to make room for actions, and one
+    /// call at a time. Boundaries and actions are delivered in the order
+    /// received from the model: an episode's start before its first chunk,
+    /// but a chunk of an episode may still arrive after its end, so the end
+    /// is not the last thing heard of that episode. A boundary is never
+    /// dropped to make room for actions, and one
     /// that arrives while no callback is set is dropped; a malformed one is
     /// logged and never reaches the callback.
     ///

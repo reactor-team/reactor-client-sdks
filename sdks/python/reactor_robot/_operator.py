@@ -189,7 +189,8 @@ class OperatorEpisode:
 
     Iterate over it on the event loop of `episodes()` to get the actions of
     this episode, in the order they arrived; the iteration ends once the
-    episode ended, after its last actions::
+    episode ended, with the actions that arrived before its end. Actions of
+    the episode that arrive after its end are left out::
 
         async for ep in op.episodes():
             async for a in ep:
@@ -519,9 +520,11 @@ class Operator:
         while none is set are dropped.
 
         The callback gets an `Episode` when one starts and an `EpisodeEnded`
-        when one ends, in the order the model sent them and the actions: on
-        the same thread or loop as the `on_actions` callback, an episode's
-        start comes before its first actions and its end after its last. An
+        when one ends, on the same thread or loop as the `on_actions`
+        callback. Boundaries and actions are delivered in the order received
+        from the model: an episode's start comes before its first actions,
+        but actions of an episode may still arrive after its end, so an
+        `EpisodeEnded` is not the last thing heard of that episode. An
         operator that joins while an episode runs hears its end, not its
         start.
 

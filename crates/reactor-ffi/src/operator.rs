@@ -518,9 +518,10 @@ pub unsafe extern "C" fn reactor_operator_on_actions(
 /// `metadata`; for an end, `type` `"episode_ended"`, `episode_id`, `outcome`,
 /// `ended_by`, `reason`, `steps` and `duration_ms`. Absent fields are null.
 ///
-/// It runs on the thread of the actions callback, one call at a time, in the
-/// order the model sent the boundaries and the actions: an episode's start
-/// before its first actions, its end after its last. A boundary is never
+/// It runs on the thread of the actions callback, one call at a time.
+/// Boundaries and actions are delivered in the order received from the model:
+/// an episode's start before its first actions, but actions of an episode may
+/// still arrive after its end. A boundary is never
 /// dropped to make room for actions; one that arrives while no callback is
 /// set is dropped.
 ///
