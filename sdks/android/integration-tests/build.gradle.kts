@@ -46,6 +46,10 @@ android {
                 // --console=plain.
                 "reactorApiKey" to runnerArg("reactorApiKey", "INTEGRATION_TESTS_REACTOR_API_KEY"),
                 "reactorApiUrl" to runnerArg("reactorApiUrl", "REACTOR_API_URL"),
+                // A local runtime instead of the platform, and the second one for the tests that
+                // open a client beside the shared session: REACTOR_LOCAL, REACTOR_SECOND_API_URL.
+                "reactorLocal" to runnerArg("reactorLocal", "REACTOR_LOCAL"),
+                "reactorSecondApiUrl" to runnerArg("reactorSecondApiUrl", "REACTOR_SECOND_API_URL"),
                 "reactorModel" to runnerArg("reactorModel", "INTEGRATION_TESTS_REACTOR_MODEL"),
                 // The stepped scenario's model and input track; unset skips those tests, as in
                 // every other binding's suite.

@@ -36,6 +36,15 @@ usage() {
 # `command -v` first so a toolchain on PATH wins (a Linux contributor, or a
 # swift.org toolchain on macOS); xcrun second, which is where Xcode keeps its
 # own copy of swift-format.
+# Whether the integration suites run against a local runtime (REACTOR_LOCAL),
+# spelled the way every other suite accepts it.
+is_local() {
+    case "${REACTOR_LOCAL:-}" in
+        1 | true | TRUE | True) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 find_tool() {
     local name="$1" path
     if path="$(command -v "$name" 2>/dev/null)"; then
@@ -308,8 +317,14 @@ case "${1:-}" in
         # build. Identically for every SDK — see the sdk-from-ffi skill's
         # "Integration-test retries" section before adding a
         # framework-specific retry back.
+        # A local runtime serves one session, and Swift Testing runs tests in
+        # parallel by default: run them one at a time against it.
+        serial_flags=()
+        if is_local; then
+            serial_flags=(--no-parallel)
+        fi
         "$REPO_ROOT/scripts/retry.sh" "$swift_bin" test --package-path "$REPO_ROOT" \
-            --filter IntegrationTests "${link_flags[@]}"
+            --filter IntegrationTests ${serial_flags[@]+"${serial_flags[@]}"} "${link_flags[@]}"
         ;;
     endurance-tests)
         resolve_tool swift
@@ -355,7 +370,7 @@ case "${1:-}" in
         # caught that this whole shell's environment isn't the Simulator
         # process's: the injection loop further down is what actually makes
         # either path reach it.
-        if [ -z "${REACTOR_LOCAL:-}" ] && [ -z "${INTEGRATION_TESTS_REACTOR_API_KEY:-}" ]; then
+        if ! is_local && [ -z "${INTEGRATION_TESTS_REACTOR_API_KEY:-}" ]; then
             echo "swift.sh: set INTEGRATION_TESTS_REACTOR_API_KEY, or REACTOR_LOCAL=1 for a local coordinator." >&2
             exit 1
         fi
@@ -407,10 +422,15 @@ case "${1:-}" in
         # Simulator build. Identically for every SDK — see the sdk-from-ffi
         # skill's "Integration-test retries" section before adding a
         # framework-specific retry back.
+        # One test at a time against a local runtime, as in integration-tests.
+        serial_flags=()
+        if is_local; then
+            serial_flags=(-parallel-testing-enabled NO)
+        fi
         "$REPO_ROOT/scripts/retry.sh" "$xcodebuild_bin" test-without-building \
             -xctestrun "$xctestrun" \
             -destination "$SIMULATOR_DESTINATION" \
-            -only-testing:IntegrationTests
+            -only-testing:IntegrationTests ${serial_flags[@]+"${serial_flags[@]}"}
         ;;
     run)
         # `swift run 01_connect_and_receive` on its own fails with a wall of

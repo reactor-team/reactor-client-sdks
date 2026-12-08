@@ -1,8 +1,10 @@
 package inc.reactor.sdk.integration;
 
+import inc.reactor.sdk.ConflictException;
 import inc.reactor.sdk.Reactor;
 import inc.reactor.sdk.ReactorOptions;
 import java.time.Duration;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
@@ -32,6 +34,18 @@ final class Live {
     static final boolean LOCAL =
             "true".equalsIgnoreCase(System.getenv("REACTOR_LOCAL")) || "1".equals(System.getenv("REACTOR_LOCAL"));
 
+    /**
+     * A second local runtime, for a client a test opens beside its class's shared session: a local
+     * runtime serves one session. Unset, those tests skip in local mode.
+     */
+    static final String SECOND_API_URL = System.getenv("REACTOR_SECOND_API_URL");
+
+    /**
+     * How long a local connect waits for the runtime to free up: well past the orphan timeout
+     * scripts/local-runtime.sh starts it with.
+     */
+    private static final Duration LOCAL_BUSY_TIMEOUT = Duration.ofSeconds(30);
+
     private static String firstSet(String name, String fallback, String otherwise) {
         String value = System.getenv(name);
         if (value == null || value.isBlank()) {
@@ -49,6 +63,51 @@ final class Live {
     static ReactorOptions.Builder options() {
         ReactorOptions.Builder builder = ReactorOptions.builder(API_URL, MODEL);
         return LOCAL ? builder.local(true) : builder.apiKey(apiKey());
+    }
+
+    /**
+     * Options for a client a test opens while its class's shared session is still open. Locally
+     * that needs a runtime of its own, the second one; against a platform, a token as usual.
+     *
+     * @return a builder the caller finishes
+     */
+    static ReactorOptions.Builder ownClientOptions() {
+        if (!LOCAL) {
+            return ReactorOptions.builder(API_URL, MODEL).jwt(jwt());
+        }
+        Assumptions.assumeTrue(
+                SECOND_API_URL != null && !SECOND_API_URL.isBlank(),
+                "a local runtime serves one session; set REACTOR_SECOND_API_URL");
+        return ReactorOptions.builder(SECOND_API_URL, MODEL).local(true);
+    }
+
+    /**
+     * Connects {@code reactor}, and locally waits out a runtime that is still busy.
+     *
+     * <p>A local runtime serves one session and refuses a new one (409) while the previous one is
+     * still closing, or orphaned by a client that went away without stopping it, until its orphan
+     * timeout ends it. Against a platform this is a plain connect.
+     *
+     * @param reactor the client to connect
+     */
+    static void connect(Reactor reactor) {
+        long deadline = System.nanoTime() + LOCAL_BUSY_TIMEOUT.toNanos();
+        while (true) {
+            try {
+                reactor.connect().orTimeout(90, TimeUnit.SECONDS).join();
+                return;
+            } catch (CompletionException failed) {
+                if (!LOCAL || !(failed.getCause() instanceof ConflictException) || System.nanoTime() > deadline) {
+                    throw failed;
+                }
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting for the local runtime", interrupted);
+            }
+        }
     }
 
     /** The tracks echo declares, named here so a test reads as what it is checking. */
@@ -116,12 +175,21 @@ final class Live {
     }
 
     /**
-     * Opens a client and connects it, one session at a time.
+     * Opens a client from {@link #options()}'s mode (a token, or local) and connects it.
      *
-     * @param jwt the token
      * @return a connected client the caller closes
      */
-    static Reactor connected(String jwt) {
+    static Reactor connected() {
+        return connected(LOCAL ? options() : ReactorOptions.builder(API_URL, MODEL).jwt(jwt()));
+    }
+
+    /**
+     * Opens a client and connects it, one session at a time.
+     *
+     * @param options the client's options
+     * @return a connected client the caller closes
+     */
+    static Reactor connected(ReactorOptions.Builder options) {
         try {
             if (!CONNECTING.tryAcquire(2, TimeUnit.MINUTES)) {
                 throw new IllegalStateException("waited two minutes for a turn to create a session");
@@ -131,10 +199,9 @@ final class Live {
             throw new IllegalStateException("interrupted waiting to create a session", interrupted);
         }
         pace();
-        Reactor reactor =
-                Reactor.open(ReactorOptions.builder(API_URL, MODEL).jwt(jwt).build());
+        Reactor reactor = Reactor.open(options.build());
         try {
-            reactor.connect().orTimeout(90, TimeUnit.SECONDS).join();
+            connect(reactor);
             return reactor;
         } catch (RuntimeException failed) {
             reactor.close();

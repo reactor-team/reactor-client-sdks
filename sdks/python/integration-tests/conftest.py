@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import numpy as np
 import pytest
 
-from reactor_sdk import DEFAULT_API_URL, Reactor
+from reactor_sdk import DEFAULT_API_URL, ConflictError, Reactor
 
 # ── configuration ────────────────────────────────────────────────────────────
 #
@@ -47,6 +47,9 @@ API_URL = os.environ.get("REACTOR_API_URL", DEFAULT_API_URL)
 MODEL_NAME = os.environ.get("REACTOR_MODEL_NAME", "reactor/echo")
 LOCAL = os.environ.get("REACTOR_LOCAL", "").lower() in ("1", "true")
 API_KEY = os.environ.get("INTEGRATION_TESTS_REACTOR_API_KEY")
+# A second local runtime, for the tests that hold two sessions at once: a local
+# runtime serves one session. Unset, those tests skip in local mode.
+SECOND_API_URL = os.environ.get("REACTOR_SECOND_API_URL")
 
 if not LOCAL and not API_KEY:
     pytest.exit(
@@ -56,7 +59,9 @@ if not LOCAL and not API_KEY:
     )
 
 
-def new_reactor(*, model_name: str = MODEL_NAME, jwt: str | None = None) -> Reactor:
+def new_reactor(
+    *, model_name: str = MODEL_NAME, jwt: str | None = None, api_url: str = API_URL
+) -> Reactor:
     """A `Reactor` configured from this suite's env, not yet connected.
 
     Unlike the JS harness, nothing mints a token up front here by default:
@@ -68,8 +73,8 @@ def new_reactor(*, model_name: str = MODEL_NAME, jwt: str | None = None) -> Reac
     instead.
     """
     if jwt is not None:
-        return Reactor(model_name=model_name, jwt=jwt, api_url=API_URL, local=LOCAL)
-    return Reactor(model_name=model_name, api_key=API_KEY, api_url=API_URL, local=LOCAL)
+        return Reactor(model_name=model_name, jwt=jwt, api_url=api_url, local=LOCAL)
+    return Reactor(model_name=model_name, api_key=API_KEY, api_url=api_url, local=LOCAL)
 
 
 # ── session-creation pacing ──────────────────────────────────────────────────
@@ -106,7 +111,27 @@ async def paced_connect(client: Reactor, /, **kwargs: Any) -> None:
         if wait > 0:
             await asyncio.sleep(wait)
         _last_session_create_at = asyncio.get_running_loop().time()
-    await client.connect(**kwargs)
+    if not LOCAL:
+        await client.connect(**kwargs)
+        return
+    # A local runtime serves one session, and refuses a new one with 409 while
+    # the previous one is still closing, or orphaned by a client that went
+    # away without stopping it (close(), a failed test) until its orphan
+    # timeout ends it. Wait that out rather than fail the next test.
+    deadline = asyncio.get_running_loop().time() + _LOCAL_BUSY_TIMEOUT
+    while True:
+        try:
+            await client.connect(**kwargs)
+            return
+        except ConflictError:
+            if asyncio.get_running_loop().time() > deadline:
+                raise
+            await asyncio.sleep(0.5)
+
+
+# How long a local connect waits for the runtime to free up: well past the
+# orphan timeout scripts/local-runtime.sh starts it with.
+_LOCAL_BUSY_TIMEOUT = 30.0
 
 
 @pytest.fixture
@@ -126,8 +151,10 @@ async def reactor_factory() -> AsyncIterator[Callable[..., Reactor]]:
     """
     created: list[Reactor] = []
 
-    def factory(*, model_name: str = MODEL_NAME, jwt: str | None = None) -> Reactor:
-        r = new_reactor(model_name=model_name, jwt=jwt)
+    def factory(
+        *, model_name: str = MODEL_NAME, jwt: str | None = None, api_url: str = API_URL
+    ) -> Reactor:
+        r = new_reactor(model_name=model_name, jwt=jwt, api_url=api_url)
         created.append(r)
         return r
 

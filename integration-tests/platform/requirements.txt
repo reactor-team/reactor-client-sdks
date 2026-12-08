@@ -1,5 +1,0 @@
-# The local platform the SDK integration suites run against. Installed into
-# the same environment as ../echo/requirements.txt.
-httpx>=0.27
-uvicorn>=0.30
-starlette>=0.37

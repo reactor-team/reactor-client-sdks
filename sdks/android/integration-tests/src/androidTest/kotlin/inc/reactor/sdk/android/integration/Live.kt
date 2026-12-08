@@ -2,6 +2,7 @@ package inc.reactor.sdk.android.integration
 
 import android.os.Bundle
 import androidx.test.platform.app.InstrumentationRegistry
+import inc.reactor.sdk.android.ConflictException
 import inc.reactor.sdk.android.ConnectionStatus
 import inc.reactor.sdk.android.Generation
 import inc.reactor.sdk.android.Reactor
@@ -48,6 +49,31 @@ internal object Live {
     private fun arg(name: String): String? = args.getString(name)?.takeIf { it.isNotBlank() }
 
     val apiUrl: String get() = arg("reactorApiUrl") ?: "https://api.reactor.inc"
+
+    /** Whether [apiUrl] is a local runtime, which takes no key: REACTOR_LOCAL. */
+    val local: Boolean get() = arg("reactorLocal")?.lowercase() in setOf("1", "true")
+
+    /**
+     * Where a test that opens its own client, beside the shared session, connects. Locally that
+     * needs a runtime of its own, since a local runtime serves one session:
+     * REACTOR_SECOND_API_URL, or a skipped test without one. Against a platform, [apiUrl].
+     */
+    val ownClientUrl: String
+        get() {
+            if (!local) return apiUrl
+            val second = arg("reactorSecondApiUrl")
+            Assume.assumeTrue(
+                "a local runtime serves one session; set REACTOR_SECOND_API_URL",
+                second != null,
+            )
+            return second!!
+        }
+
+    /**
+     * How long a local connect waits for the runtime to free up: well past the orphan timeout
+     * scripts/local-runtime.sh starts it with.
+     */
+    private const val LOCAL_BUSY_TIMEOUT_MS = 30_000L
 
     val model: String get() = arg("reactorModel") ?: "reactor/echo"
 
@@ -124,23 +150,38 @@ internal object Live {
         sessionId: String? = null,
         model: String = this.model,
         generation: Generation = Generation.STREAMED,
+        url: String = apiUrl,
         beforeConnect: (Reactor) -> Unit = {},
     ): Reactor =
         connecting.withLock {
             pace()
-            val reactor =
-                Reactor(
-                    ReactorOptions(apiUrl = apiUrl, apiKey = apiKey(), generation = generation),
-                    dispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
-                )
-            try {
-                beforeConnect(reactor)
-                withTimeout(90_000) { reactor.connect(model, sessionId) }
-                reactor
-            } catch (failed: Throwable) {
-                reactor.close()
-                throw failed
+            val options =
+                if (local) {
+                    ReactorOptions(apiUrl = url, local = true, generation = generation)
+                } else {
+                    ReactorOptions(apiUrl = url, apiKey = apiKey(), generation = generation)
+                }
+            val busyDeadline = System.currentTimeMillis() + LOCAL_BUSY_TIMEOUT_MS
+            while (true) {
+                val reactor = Reactor(options, dispatcher = kotlinx.coroutines.Dispatchers.Unconfined)
+                try {
+                    beforeConnect(reactor)
+                    withTimeout(90_000) { reactor.connect(model, sessionId) }
+                    return@withLock reactor
+                } catch (busy: ConflictException) {
+                    reactor.close()
+                    // A local runtime serves one session and refuses a new one while the previous
+                    // one is still closing, or orphaned by a client that went away without
+                    // stopping it, until its orphan timeout ends it.
+                    if (!local || System.currentTimeMillis() > busyDeadline) throw busy
+                    kotlinx.coroutines.delay(500)
+                } catch (failed: Throwable) {
+                    reactor.close()
+                    throw failed
+                }
             }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
         }
 
     /** Waits for this process's turn to create a session. */

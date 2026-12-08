@@ -41,7 +41,7 @@ internal class LiveSteppedTest {
         runBlocking {
             val reactor =
                 try {
-                    Live.connected(generation = Generation.STEPPED)
+                    Live.connected(generation = Generation.STEPPED, url = Live.ownClientUrl)
                 } catch (refused: GenerationModeMismatchException) {
                     // A runtime that ignores the mode streams, and the client fails the connect.
                     assertEquals("GENERATION_MODE_MISMATCH", refused.code)
@@ -87,7 +87,9 @@ internal class LiveSteppedTest {
     ) = runBlocking {
         val reactor =
             try {
-                Live.connected(generation = Generation.STEPPED) { it.setCodecPreference(codecs) }
+                Live.connected(generation = Generation.STEPPED, url = Live.ownClientUrl) {
+                    it.setCodecPreference(codecs)
+                }
             } catch (refused: GenerationModeMismatchException) {
                 assertEquals("GENERATION_MODE_MISMATCH", refused.code)
                 return@runBlocking
@@ -194,7 +196,8 @@ internal class LiveSteppedTest {
         val model = Live.steppedModel
         assumeNotNull("REACTOR_STEPPED_MODEL_NAME is not set", model)
         runBlocking {
-            val reactor = Live.connected(model = model!!, generation = Generation.STEPPED)
+            val reactor =
+                Live.connected(model = model!!, generation = Generation.STEPPED, url = Live.ownClientUrl)
             try {
                 Live.awaitReady(reactor)
                 body(reactor)

@@ -1,59 +1,72 @@
-# Local platform for the SDK integration suites
+# Local runtimes for the SDK integration suites
 
 Every SDK's integration suite (`sdks/*/integration-tests`, and Swift's
-`IntegrationTests`) runs in CI against a platform that lives in this folder,
-started by the job itself. No run shares capacity, quota or a session with any
-other run, so a stack of PRs pushed at once cannot exhaust anything, and no
-secret is needed, so fork PRs run the suites too.
+`IntegrationTests`) runs in CI against `reactor-runtime` processes the job
+starts itself. The suites connect to them directly, in the SDKs' local mode,
+with no coordinator in between. No run shares capacity, quota or a session
+with any other run, so a stack of PRs pushed at once cannot exhaust anything,
+and no secret is needed, so fork PRs run the suites too.
 
-Production is still exercised before anything ships: each `release-*.yml`
-runs the same suites against `api.reactor.inc` before it publishes.
+The platform path (the coordinator's create, poll and delete calls, tokens,
+placement) is exercised before anything ships: each `release-*.yml` runs the
+same suites against production before it publishes.
 
-## What is here
+## The model
 
-- `echo/` — the model the suites run against, a `ReactorApp` served by
-  `reactor-runtime`. It loops the client's webcam and microphone back and
-  carries the surface the suites assert on: the commands `set_effect`,
-  `set_intensity`, `set_overlay_image` and `get_status`, the
-  `effect_changed` and `status` messages, the tracks `webcam`, `mic`,
-  `main_video` and `main_audio`, recording, and stepped sessions. A suite
-  that needs more of a model adds it here.
-- `platform/local_platform.py` — a stand-in for the coordinator. It starts a
-  pool of runtimes, each serving `echo/`, and answers the calls an SDK makes
-  in its normal, non-local mode: `POST /tokens` (any key is accepted),
-  `POST /sessions`, `GET` and `DELETE /sessions/{id}`. Each session gets a
-  runtime of its own; when every runtime is busy, a create waits for one to
-  free up. Signaling, uploads and clip downloads are forwarded to the runtime
-  holding the session.
+`echo/` is the model the runtimes serve, a `ReactorApp`. It loops the
+client's webcam and microphone back and carries the surface the suites assert
+on: the commands `set_effect`, `set_intensity`, `set_overlay_image` and
+`get_status`, the `effect_changed` and `status` messages, the tracks `webcam`,
+`mic`, `main_video` and `main_audio`, recording, and stepped sessions. A suite
+that needs more of a model adds it here.
 
-Because the SDKs connect exactly as they do against production, the suites
-also cover the create, poll and delete calls, not only the runtime.
-
-## Running a suite against it
+## Running a suite locally
 
 ```sh
-mise run integration:platform:start     # needs uv; returns once it serves
-REACTOR_API_URL=http://localhost:18080 INTEGRATION_TESTS_REACTOR_API_KEY=local \
+mise run integration:runtime:start      # needs uv; returns once both are ready
+REACTOR_LOCAL=true \
+REACTOR_API_URL=http://localhost:18080 \
+REACTOR_SECOND_API_URL=http://localhost:18081 \
   mise run test:python:integration-tests
-mise run integration:platform:stop
+mise run integration:runtime:stop
 ```
 
 Any suite works the same way. The Android emulator reaches the host as
-`http://10.0.2.2:18080`.
+`10.0.2.2`, so it takes `http://10.0.2.2:18080` and `http://10.0.2.2:18081`.
 
-`scripts/local-platform.sh` keeps a venv, the pid file and the logs
-(`platform.log` and one `runtime-<port>.log` per runtime) in
-`integration-tests/.platform/`. CI uploads the logs when a suite fails.
+`scripts/local-runtime.sh` keeps a venv, the pid files and one
+`runtime-<port>.log` per runtime in `integration-tests/.runtime/`. CI uploads
+the logs when a suite fails.
 
 | Variable | Default | |
 |---|---|---|
-| `PLATFORM_PORT` | `18080` | Where the platform listens. |
-| `PLATFORM_RUNTIMES` | `4` | How many runtimes it starts. |
-| `PLATFORM_FIRST_RUNTIME_PORT` | `18100` | The runtimes take consecutive ports from here. |
-| `PLATFORM_PLACEMENT_TIMEOUT_SECONDS` | `300` | How long a create waits for a free runtime before answering 503. |
+| `LOCAL_RUNTIMES` | `2` | How many runtimes to start. |
+| `LOCAL_RUNTIME_PORT` | `18080` | The first one's port; the rest follow. |
+| `ORPHAN_TIMEOUT_SECONDS` | `3` | How long a runtime keeps a session no client is attached to. |
+
+## What local mode changes in the suites
+
+A local runtime is not a platform, and four things differ. Each suite handles
+them the same way:
+
+- **One session per runtime.** A runtime refuses a new session (409) while
+  the previous one is still closing, or orphaned by a client that went away
+  without stopping it (`close()`, a failed test). The suites' connect helpers
+  retry that for up to 30 s in local mode, and the runtimes start with a 3 s
+  orphan timeout so the wait is short. Swift runs its tests one at a time
+  against a local runtime.
+- **A second session at once needs a second runtime.** The few tests that
+  hold two sessions together, or open their own client beside a class's
+  shared session (Java, Android), connect to `REACTOR_SECOND_API_URL`, and skip
+  without it.
+- **One fixed session id.** A runtime reports the same id for every session
+  and records under ids of its own, so the checks that compare session ids
+  run only against a platform.
+- **No authentication.** A runtime takes no key, so the tests about tokens and
+  keys run only against a platform.
 
 ## Updating the runtime
 
 The runtime version is pinned twice and both move together:
-`echo/requirements.txt` (what the platform installs) and
+`echo/requirements.txt` (what `scripts/local-runtime.sh` installs) and
 `echo/reactor.yaml`'s `build.runtime_version`.

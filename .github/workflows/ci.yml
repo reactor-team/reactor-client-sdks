@@ -98,11 +98,11 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
-            # The local platform every integration suite runs against: its
-            # model, the stand-in coordinator, and the script that starts them.
+            # The local runtimes every integration suite connects to: the
+            # model they serve and the script that starts them.
             integration: &integration
               - 'integration-tests/**'
-              - 'scripts/local-platform.sh'
+              - 'scripts/local-runtime.sh'
             rust:
               - *shared
               - *core
@@ -385,22 +385,24 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
-      # A stand-in coordinator in front of local runtimes serving
-      # integration-tests/echo; see integration-tests/README.md. No secret.
-      - name: Start the local platform
-        run: mise run integration:platform:start
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
+          REACTOR_LOCAL: "true"
           REACTOR_API_URL: http://localhost:18080
-          # Any value: the local platform accepts every key.
-          INTEGRATION_TESTS_REACTOR_API_KEY: local
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
         run: mise run test:python:integration-tests
-      - name: Upload the local platform's logs
+      - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: python-integration-tests-platform-logs
-          path: integration-tests/.platform/logs/
+          name: python-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   js:
@@ -485,26 +487,28 @@ jobs:
         with:
           path: ~/.cache/.wasm-pack
           key: wasm-pack-binaryen-${{ hashFiles('mise.lock') }}
-      # A stand-in coordinator in front of local runtimes serving
-      # integration-tests/echo; see integration-tests/README.md. No secret.
-      - name: Start the local platform
-        run: mise run integration:platform:start
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # test:js:integration-tests builds wasm + dist/ itself (mise.toml)
       # rather than reusing the `js` job's — same reasoning as
       # release-js.yml's build job: never test something that wasn't built
       # by the exact steps that just ran.
       - name: Integration tests (Playwright, real browser + real model)
         env:
+          REACTOR_LOCAL: "true"
           REACTOR_API_URL: http://localhost:18080
-          # Any value: the local platform accepts every key.
-          INTEGRATION_TESTS_REACTOR_API_KEY: local
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
         run: mise run test:js:integration-tests
-      - name: Upload the local platform's logs
+      - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: js-integration-tests-platform-logs
-          path: integration-tests/.platform/logs/
+          name: js-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   cpp:
@@ -595,23 +599,25 @@ jobs:
         uses: ./.github/actions/setup-libwebrtc-cxx
       - name: Build libreactor_ffi (what the suite loads)
         run: mise run build:ffi
-      # A stand-in coordinator in front of local runtimes serving
-      # integration-tests/echo; see integration-tests/README.md. No secret.
-      - name: Start the local platform
-        run: mise run integration:platform:start
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # Retries live inside the mise task, not around this step: release-java.yml runs the same
       # task, and a wrapper each caller had to remember is the drift that rule exists to prevent.
       - run: mise run test:java:integration-tests
         env:
+          REACTOR_LOCAL: "true"
           REACTOR_API_URL: http://localhost:18080
-          # Any value: the local platform accepts every key.
-          INTEGRATION_TESTS_REACTOR_API_KEY: local
-      - name: Upload the local platform's logs
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
+      - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: java-integration-tests-platform-logs
-          path: integration-tests/.platform/logs/
+          name: java-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   java:
@@ -822,18 +828,20 @@ jobs:
         with:
           name: android-native
           path: sdks/android/reactor-sdk-android/build/reactor-native
-      # A stand-in coordinator in front of local runtimes serving
-      # integration-tests/echo; see integration-tests/README.md. No secret.
-      - name: Start the local platform
-        run: mise run integration:platform:start
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # A 16 KB page-size image on purpose. On an ordinary 4 KB image a misaligned library loads
       # fine and the suite proves nothing; on this one it fails the way an Android 15 device does.
       - name: Run the live suite on an x86_64 emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
+          REACTOR_LOCAL: "true"
           REACTOR_API_URL: http://10.0.2.2:18080
-          # Any value: the local platform accepts every key.
-          INTEGRATION_TESTS_REACTOR_API_KEY: local
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://10.0.2.2:18081
           # The artifact above is this commit's cross-build. Without this the mise task's
           # `depends` would rebuild it here. The script still verifies what it was handed — see
           # its own comment for why this is opt-in rather than "skip if the files are there".
@@ -867,12 +875,12 @@ jobs:
             sdks/android/integration-tests/build/reports/androidTests/connected/
             sdks/android/integration-tests/build/outputs/androidTest-results/connected/
           if-no-files-found: ignore
-      - name: Upload the local platform's logs
+      - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: android-integration-tests-platform-logs
-          path: integration-tests/.platform/logs/
+          name: android-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   android-instrumented-tests:
@@ -992,22 +1000,24 @@ jobs:
             exit 1
           fi
           echo "CXX=/usr/bin/clang++" >> "$GITHUB_ENV"
-      # A stand-in coordinator in front of local runtimes serving
-      # integration-tests/echo; see integration-tests/README.md. No secret.
-      - name: Start the local platform
-        run: mise run integration:platform:start
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
+          REACTOR_LOCAL: "true"
           REACTOR_API_URL: http://localhost:18080
-          # Any value: the local platform accepts every key.
-          INTEGRATION_TESTS_REACTOR_API_KEY: local
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
         run: mise run test:cpp:integration-tests
-      - name: Upload the local platform's logs
+      - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: cpp-integration-tests-platform-logs
-          path: integration-tests/.platform/logs/
+          name: cpp-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   swift-integration-tests:
@@ -1033,22 +1043,24 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Build libreactor_ffi (the library the tests link)
         run: mise run build:ffi
-      # A stand-in coordinator in front of local runtimes serving
-      # integration-tests/echo; see integration-tests/README.md. No secret.
-      - name: Start the local platform
-        run: mise run integration:platform:start
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       - name: Swift SDK integration tests (real FFI, real model)
         env:
+          REACTOR_LOCAL: "true"
           REACTOR_API_URL: http://localhost:18080
-          # Any value: the local platform accepts every key.
-          INTEGRATION_TESTS_REACTOR_API_KEY: local
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
         run: mise run test:swift:integration-tests
-      - name: Upload the local platform's logs
+      - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: swift-integration-tests-platform-logs
-          path: integration-tests/.platform/logs/
+          name: swift-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   swift-integration-tests-ios-simulator:
@@ -1080,10 +1092,11 @@ jobs:
         with:
           version: ${{ env.MISE_VERSION }}
           sha256: ${{ env.MISE_SHA256 }}
-      # A stand-in coordinator in front of local runtimes serving
-      # integration-tests/echo; see integration-tests/README.md. No secret.
-      - name: Start the local platform
-        run: mise run integration:platform:start
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # test:swift:integration-tests:ios-simulator depends on
       # build:xcframework:ios-simulator-only (mise.toml), not the full
       # build:xcframework swift-package uses: this suite only ever runs
@@ -1094,9 +1107,10 @@ jobs:
       # reasoning as swift-package's own single-line job.
       - name: Swift SDK integration tests, iOS Simulator (real FFI, real model)
         env:
+          REACTOR_LOCAL: "true"
           REACTOR_API_URL: http://localhost:18080
-          # Any value: the local platform accepts every key.
-          INTEGRATION_TESTS_REACTOR_API_KEY: local
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
           # Package.swift's binaryTarget resolves to this archive rather than
           # the dev (REACTOR_SWIFT_DEV) or released shape — the whole point:
           # xcodebuild picks the right slice per destination on its own.
@@ -1104,12 +1118,12 @@ jobs:
           # for a local binaryTarget path and refuses an absolute one outright.
           REACTOR_XCFRAMEWORK: target/xcframework/ReactorFFI.xcframework
         run: mise run test:swift:integration-tests:ios-simulator
-      - name: Upload the local platform's logs
+      - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: swift-integration-tests-ios-simulator-platform-logs
-          path: integration-tests/.platform/logs/
+          name: swift-integration-tests-ios-simulator-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   swift:

@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 
-from conftest import paced_connect
+from conftest import LOCAL, paced_connect
 
 from reactor_sdk import Reactor, ReactorStatus
 
@@ -104,7 +104,10 @@ async def test_rapid_connect_disconnect_connect_ends_up_ready_on_a_new_session(
     await paced_connect(r)
     assert r.status == ReactorStatus.READY
     assert r.session_id
-    assert r.session_id != first_session
+    # A local runtime reports one fixed session id, so ids are only compared
+    # against a platform, which gives every session its own.
+    if not LOCAL:
+        assert r.session_id != first_session
 
 
 async def test_close_while_a_command_is_in_flight_does_not_hang(reactor_factory) -> None:
