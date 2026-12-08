@@ -508,31 +508,54 @@ class ConnectionEvent:
         )
 
 
-def _route_to(
-    loop: asyncio.AbstractEventLoop | None, callback: Callable[[Any], Any], value: Any
-) -> None:
-    """Run `callback` with `value` on `loop`, or here, on the library's thread,
-    without one; an exception it raises is logged."""
+class _Stream:
+    """Delivers one stream of callbacks, holds or connection steps, in the
+    order they came, one call at a time.
 
-    def call() -> None:
-        try:
-            result = callback(value)
-            if asyncio.iscoroutine(result):
-                if loop is None:
+    Without an event loop, `route` calls the callback right away, on the
+    library's thread, which hands on one value at a time. With one, the value
+    is queued for the one task that runs this stream's callbacks there, so an
+    `async def` callback finishes before the next value's callback starts. An
+    exception a callback raises is logged.
+    """
+
+    def __init__(self, what: str) -> None:
+        self._what = what
+        # Touched only on the loop the callbacks run on.
+        self._queue: collections.deque[tuple[Callable[[Any], Any], Any]] = collections.deque()
+        self._drain: asyncio.Task[None] | None = None
+
+    def route(
+        self, loop: asyncio.AbstractEventLoop | None, callback: Callable[[Any], Any], value: Any
+    ) -> None:
+        if loop is None:
+            try:
+                result = callback(value)
+                if asyncio.iscoroutine(result):
                     result.close()
-                    _log.error("async callback %r needs an event loop", callback)
-                else:
-                    loop.create_task(result)
-        except Exception:
-            _log.exception("error in callback %r", callback)
+                    _log.error("async %s callback %r needs an event loop", self._what, callback)
+            except Exception:
+                _log.exception("error in %s callback %r", self._what, callback)
+            return
+        try:
+            loop.call_soon_threadsafe(self._enqueue, callback, value)
+        except RuntimeError:
+            _log.debug("a %s came after its event loop closed; dropping it", self._what)
 
-    if loop is None:
-        call()
-        return
-    try:
-        loop.call_soon_threadsafe(call)
-    except RuntimeError:
-        _log.debug("a callback came after its event loop closed; dropping it")
+    def _enqueue(self, callback: Callable[[Any], Any], value: Any) -> None:
+        self._queue.append((callback, value))
+        if self._drain is None or self._drain.done():
+            self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
+
+    async def _drain_on_loop(self) -> None:
+        while self._queue:
+            callback, value = self._queue.popleft()
+            try:
+                result = callback(value)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                _log.exception("error in %s callback %r", self._what, callback)
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
@@ -1344,6 +1367,9 @@ class Robot:
         self._connection_route: (
             tuple[ConnectionCallback, asyncio.AbstractEventLoop | None] | None
         ) = None
+        # Each stream runs its callbacks in order, one at a time, even async.
+        self._holds = _Stream("hold")
+        self._connections = _Stream("connection")
         # What the robot registered: read at each tick of a run, and sent to
         # the model as it connects. Touched under `_lock`.
         self._readers: dict[str, CameraReader] = {}
@@ -1405,7 +1431,7 @@ class Robot:
                 robot = weak()
                 route = None if robot is None else robot._hold_route
                 if route is not None:
-                    _route_to(route[1], route[0], Hold._from_native(raw.contents))
+                    robot._holds.route(route[1], route[0], Hold._from_native(raw.contents))
             except Exception:
                 _log.exception("could not deliver a hold")
 
@@ -1420,7 +1446,7 @@ class Robot:
                     robot._fail_waiting("the robot lost its session before the capture got actions")
                 route = robot._connection_route
                 if route is not None:
-                    _route_to(route[1], route[0], event)
+                    robot._connections.route(route[1], route[0], event)
             except Exception:
                 _log.exception("could not deliver a connection event")
 
@@ -2255,9 +2281,10 @@ class Robot:
         Called with the callback, it sets it and returns it, so it also works
         as a decorator; called without, as ``@robot.on_hold(loop=loop)``, it
         returns the decorator. Set with an event loop running, or with
-        `loop`, the callback runs on that loop and may be an `async def`;
-        otherwise it runs on a thread of the library of its own, one call at a
-        time. An exception it raises is logged.
+        `loop`, the callback runs on that loop and may be an `async def`, which
+        finishes before the next call starts; otherwise it runs on a thread of
+        the library of its own, one call at a time. An exception it raises is
+        logged.
 
         Raises:
             TypeError: `callback` is neither callable nor None.

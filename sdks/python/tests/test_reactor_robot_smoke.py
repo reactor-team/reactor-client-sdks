@@ -1191,6 +1191,56 @@ class TestPlaybackHoldsAndConnection:
         assert threads == [threading.current_thread()] * 3
         robot.close()
 
+    async def test_an_async_callback_ends_before_the_next_of_its_stream_starts(
+        self, lib: FakeRobotLib
+    ) -> None:
+        robot = await Robot("robot-echo", local=True).connect()
+        release = asyncio.Event()
+        connection: list[str] = []
+        holds: list[str] = []
+
+        @robot.on_connection
+        async def follow(event: ConnectionEvent) -> None:
+            connection.append(f"start {event.state}")
+            if event.state == "disconnected":
+                await release.wait()
+            connection.append(f"end {event.state}")
+
+        @robot.on_hold
+        async def rest(hold: Hold) -> None:
+            holds.append(f"start {hold.reason}")
+            if hold.reason == "disconnected":
+                await release.wait()
+            holds.append(f"end {hold.reason}")
+
+        lib.connection(b"disconnected", 0, b"sess_1", b"the session stopped being ready")
+        lib.connection(b"reconnected", 1, b"sess_1", None)
+        lib.hold(b"disconnected", -1, None)
+        lib.hold(b"no_actions", 4, None)
+        await asyncio.sleep(0.05)
+        # Each stream waits for its first callback to end.
+        assert connection == ["start disconnected"]
+        assert holds == ["start disconnected"]
+
+        release.set()
+        for _ in range(100):
+            if len(connection) == 4 and len(holds) == 4:
+                break
+            await asyncio.sleep(0.01)
+        assert connection == [
+            "start disconnected",
+            "end disconnected",
+            "start reconnected",
+            "end reconnected",
+        ]
+        assert holds == [
+            "start disconnected",
+            "end disconnected",
+            "start no_actions",
+            "end no_actions",
+        ]
+        robot.close()
+
     def test_action_timeout_and_reconnect_reach_the_configuration(self, lib: FakeRobotLib) -> None:
         Robot(
             "robot-echo",
