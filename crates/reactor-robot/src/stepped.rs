@@ -141,7 +141,8 @@ pub type StepDone = Box<dyn FnMut(i64, Result<StepOutput, CoreError>) + Send>;
 /// The [`StepDone`] of a robot: hands the actions in each step's result to
 /// `actions`, which delivers them as an `actions` message of a streamed
 /// session ([`PolicyMessage::from_step`](crate::PolicyMessage::from_step)),
-/// and logs a step that did not run or whose result never came.
+/// and logs a step that did not run or whose result never came and tells
+/// `actions` of it, which ends the wait of its capture.
 pub fn deliver_step_actions(actions: StepActions) -> StepDone {
     Box::new(move |capture_time_us, outcome| match outcome {
         Ok(output) => {
@@ -152,7 +153,10 @@ pub fn deliver_step_actions(actions: StepActions) -> StepDone {
             );
             actions.deliver(capture_time_us, &output);
         }
-        Err(error) => log::warn!("the step of capture {capture_time_us} us failed: {error}"),
+        Err(error) => {
+            log::warn!("the step of capture {capture_time_us} us failed: {error}");
+            actions.fail(capture_time_us, &error);
+        }
     })
 }
 

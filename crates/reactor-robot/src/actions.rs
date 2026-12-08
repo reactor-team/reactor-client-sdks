@@ -25,7 +25,10 @@
 //! fields as the `actions` message every other connection, an operator's
 //! among them, receives for that step, so both give the same [`Actions`], and
 //! the same a streamed step gives. [`StepActions`] hands each result to the
-//! same thread, which delivers it as it does an `actions` message.
+//! same thread, which delivers it as it does an `actions` message. A step
+//! that ends without actions, with none in its result, with actions refused,
+//! or with its request failed, ends the wait of its capture there too
+//! ([`PendingError`]).
 
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -33,6 +36,7 @@ use std::thread;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::executor::block_on;
 use futures::{future, stream, StreamExt};
+use reactor_core::error::CoreError;
 use reactor_core::events::ReactorEvent;
 use reactor_core::state::ReactorStatus;
 use reactor_core::step::StepOutput;
@@ -40,7 +44,7 @@ use serde_json::{Map, Value};
 
 use crate::episode::{EpisodeMessage, EpisodeState, EpisodeTracker};
 use crate::hold::{policy_disabled, HoldMonitor, HoldReason};
-use crate::pending::PendingCaptures;
+use crate::pending::{PendingCaptures, PendingError};
 
 /// The message a step's actions arrive as.
 pub const ACTIONS: &str = "actions";
@@ -486,22 +490,59 @@ pub struct ActionsDelivery {
 /// delivers the actions each one holds as it does an `actions` message.
 #[derive(Clone)]
 pub struct StepActions {
-    sender: UnboundedSender<PolicyResult>,
+    sender: UnboundedSender<StepCompletion>,
 }
 
 /// A policy message as read, or why it was refused.
 type PolicyResult = Result<PolicyMessage, ActionsError>;
 
+/// How a stepped step ended, for the capture it was requested with.
+struct StepCompletion {
+    /// The stamp of the capture the step was requested with.
+    capture_time_us: i64,
+    outcome: StepOutcome,
+}
+
+/// What a stepped step ended with.
+enum StepOutcome {
+    /// Its result, read as the policy's message, or why it was refused.
+    Policy(PolicyResult),
+    /// Its result held no actions.
+    NoActions,
+    /// Its request was refused, or its result never came.
+    RequestFailed(String),
+}
+
 impl StepActions {
     /// Reads the result of the step requested with the capture stamped
     /// `capture_time_us` ([`PolicyMessage::from_step`]) and hands what it
-    /// holds to the actions thread; a step with no actions hands nothing.
+    /// holds to the actions thread: its actions or its failure, or, for a
+    /// result with none or with actions refused, that the capture gets none.
     /// Once the thread ended, with its core client, nothing is handed on.
     pub fn deliver(&self, capture_time_us: i64, output: &StepOutput) {
-        if let Some(message) = PolicyMessage::from_step(capture_time_us, output) {
-            // Fails only once the thread is gone, with nobody left to tell.
-            let _ = self.sender.unbounded_send(message);
-        }
+        let outcome = match PolicyMessage::from_step(capture_time_us, output) {
+            Some(policy) => StepOutcome::Policy(policy),
+            None => StepOutcome::NoActions,
+        };
+        self.send(capture_time_us, outcome);
+    }
+
+    /// Tells the actions thread that the step requested with the capture
+    /// stamped `capture_time_us` failed with `error`: refused, or lost
+    /// before its result came, so the capture gets no actions.
+    pub fn fail(&self, capture_time_us: i64, error: &CoreError) {
+        self.send(
+            capture_time_us,
+            StepOutcome::RequestFailed(error.to_string()),
+        );
+    }
+
+    fn send(&self, capture_time_us: i64, outcome: StepOutcome) {
+        // Fails only once the thread is gone, with nobody left to tell.
+        let _ = self.sender.unbounded_send(StepCompletion {
+            capture_time_us,
+            outcome,
+        });
     }
 }
 
@@ -509,8 +550,8 @@ impl StepActions {
 enum Incoming {
     /// An event of the core client.
     Event(ReactorEvent),
-    /// The actions of a stepped step.
-    Step(PolicyResult),
+    /// How a stepped step ended.
+    Step(StepCompletion),
     /// The core client is gone.
     Closed,
 }
@@ -676,7 +717,7 @@ fn call_guarded(callback: &ActionsCallback, actions: Actions) {
 /// gone.
 fn deliver(
     events: UnboundedReceiver<ReactorEvent>,
-    steps: UnboundedReceiver<PolicyResult>,
+    steps: UnboundedReceiver<StepCompletion>,
     slots: &Slots,
     episodes: &EpisodeTracker,
     pending: &PendingCaptures,
@@ -690,12 +731,13 @@ fn deliver(
     while let Some(incoming) = block_on(incoming.next()) {
         let event = match incoming {
             Incoming::Event(event) => event,
-            Incoming::Step(policy) => {
+            Incoming::Step(step) => {
                 // Step results come on a stream of their own, so one can be
                 // read after the disconnect that followed it: it is dropped,
-                // as a lost session never plays a chunk.
+                // as a lost session never plays a chunk, and the disconnect
+                // already ended the wait of its capture.
                 if ready {
-                    hand_on(policy, slots, episodes, pending);
+                    complete_step(step, slots, episodes, pending);
                 } else {
                     log::debug!("dropped a step's result read while the session was not ready");
                 }
@@ -761,6 +803,34 @@ fn deliver(
         }
     }
     pending.disconnect();
+}
+
+/// Hands on how a stepped step ended: what its result said, as a message
+/// would, or, when it gave no actions, why, to the capture it was requested
+/// with.
+fn complete_step(
+    step: StepCompletion,
+    slots: &Slots,
+    episodes: &EpisodeTracker,
+    pending: &PendingCaptures,
+) {
+    let capture_time_us = step.capture_time_us;
+    let error = match step.outcome {
+        StepOutcome::Policy(Err(error)) => {
+            log::warn!("refused the result of the step of capture {capture_time_us} us: {error}");
+            PendingError::InvalidResponse {
+                capture_time_us,
+                error,
+            }
+        }
+        StepOutcome::Policy(policy) => return hand_on(policy, slots, episodes, pending),
+        StepOutcome::NoActions => PendingError::NoActions { capture_time_us },
+        StepOutcome::RequestFailed(reason) => PendingError::RequestFailed {
+            capture_time_us,
+            reason,
+        },
+    };
+    pending.end_without_actions(capture_time_us, error);
 }
 
 /// Hands on what the policy said of one step, whether it arrived as a
@@ -971,6 +1041,76 @@ mod tests {
         assert_eq!(delivery.newest_step(), Some(5));
     }
 
+    /// The wait of a capture whose step ended with `end`, told to a ready
+    /// actions thread.
+    fn step_ends(stamp: i64, end: impl FnOnce(&StepActions)) -> Result<Actions, PendingError> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = ActionsDelivery::start(rx, Weak::new());
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Ready))
+            .unwrap();
+        // A chunk of an older capture, read once the thread read the session
+        // ready: step outcomes come on a stream of their own, and one read
+        // before that would be dropped.
+        let mut older = actions();
+        older["data"]["capture_time_us"] = json!(stamp - 1);
+        tx.unbounded_send(ReactorEvent::Message(older)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while delivery.newest_step().is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let waiting = delivery.pending().register(stamp);
+        end(&delivery.step_actions());
+        waiting.result(Some(std::time::Duration::from_secs(5)))
+    }
+
+    #[test]
+    fn a_step_whose_result_holds_no_actions_ends_its_captures_wait() {
+        let stamp = 1_712_345_678_901;
+        assert_eq!(
+            step_ends(stamp, |steps| steps
+                .deliver(stamp, &step_output(None, None))),
+            Err(PendingError::NoActions {
+                capture_time_us: stamp
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_whose_actions_are_refused_ends_its_captures_wait() {
+        // The result answers another capture than the one it was requested with.
+        let message = actions();
+        let stamp = message["data"]["capture_time_us"].as_i64().unwrap() + 1;
+        let outcome = step_ends(stamp, |steps| {
+            steps.deliver(stamp, &step_output(Some(&message["data"]), None))
+        });
+        assert!(
+            matches!(
+                outcome,
+                Err(PendingError::InvalidResponse {
+                    capture_time_us,
+                    error: ActionsError::Invalid {
+                        field: "capture_time_us",
+                        ..
+                    },
+                }) if capture_time_us == stamp
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_whose_request_failed_ends_its_captures_wait() {
+        let stamp = 1_712_345_678_901;
+        let error = CoreError::InvalidState("not connected".into());
+        assert_eq!(
+            step_ends(stamp, |steps| steps.fail(stamp, &error)),
+            Err(PendingError::RequestFailed {
+                capture_time_us: stamp,
+                reason: error.to_string()
+            })
+        );
+    }
+
     #[test]
     fn a_step_result_read_after_the_session_was_lost_is_not_played() {
         let (tx, rx) = futures::channel::mpsc::unbounded();
@@ -996,12 +1136,11 @@ mod tests {
         while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
             thread::sleep(std::time::Duration::from_millis(5));
         }
-        let step = Actions::parse(&actions()["data"]).unwrap();
+        let message = actions();
+        let stamp = message["data"]["capture_time_us"].as_i64().unwrap();
         delivery
             .step_actions()
-            .sender
-            .unbounded_send(Ok(PolicyMessage::Actions(step)))
-            .unwrap();
+            .deliver(stamp, &step_output(Some(&message["data"]), None));
         thread::sleep(std::time::Duration::from_millis(50));
 
         assert_eq!(*seen.lock().unwrap(), ["stop"]);
