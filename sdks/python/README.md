@@ -471,8 +471,11 @@ with Robot("my-policy", api_key="...") as robot:   # connects; closes on the way
   `async with Robot(...) as robot:` works as `with` does.
 - `connect()` tries again after each failure of the moment (the network, a session
   not ready in time, a server error) until the session is ready, so bound it with
-  the timeout of `result()` and cancel it then. The robot resumes none of the
-  model's outputs, so it receives no media. Streamed mode only.
+  the timeout of `result()` and cancel it then. With an `api_key`, the key is
+  exchanged for a token once, before that: a failed exchange, of the network or
+  the server included, ends the future at once rather than being tried again.
+  The robot resumes none of the model's outputs, so it receives no media.
+  Streamed mode only.
 - The actions callback never runs on the library's thread. Set from inside a
   running event loop, it runs on that loop and may be `async def`; otherwise it
   runs on whichever thread calls `dispatch()`. Either way: once per step, in

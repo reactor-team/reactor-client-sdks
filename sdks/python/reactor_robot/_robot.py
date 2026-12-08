@@ -912,12 +912,18 @@ class Robot:
         awaiting it be cancelled. Cancelling disconnects what it started.
         While a connect runs, calling this again returns the same future.
 
+        With ``api_key``, the key is exchanged for a token once, before the
+        native connect starts. Only what follows a successful exchange is
+        tried again: a failed exchange, a network or server error included,
+        ends the future at once with `reactor_sdk.AuthError`.
+
         The future fails with:
             InvalidArgumentError: The configuration was refused.
             UnknownCameraError: A camera is not a video input of the model.
             RobotError: The session, the transport, a publish or the join
                 failed for good.
-            Exception: Exchanging `api_key` for a token failed.
+            reactor_sdk.AuthError: Exchanging `api_key` for a token failed;
+                it is not tried again.
 
         Raises:
             RuntimeError: The robot is already connected, or the loaded
