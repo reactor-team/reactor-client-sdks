@@ -106,6 +106,8 @@ struct PolicyTransport {
     events: mpsc::UnboundedSender<PeerEvent>,
     /// Model messages the robot sent on the data channel.
     sent: Mutex<Vec<Value>>,
+    /// Each camera frame handed to its encoder, with its capture stamp.
+    frames: Mutex<Vec<(String, i64)>>,
 }
 
 impl PolicyTransport {
@@ -190,6 +192,21 @@ impl PeerTransport for PolicyTransport {
     }
 
     fn push_video_frame(&self, _: &str, _: &[u8], _: u32, _: u32) {}
+
+    fn push_video_frame_with_metadata_at(
+        &self,
+        track_name: &str,
+        _: &[u8],
+        _: u32,
+        _: u32,
+        _: &[u8],
+        capture_time_us: i64,
+    ) {
+        self.frames
+            .lock()
+            .unwrap()
+            .push((track_name.to_owned(), capture_time_us));
+    }
 }
 
 /// Connects a robot of `config` to the in-process runtime.
@@ -203,6 +220,7 @@ fn connect(
     let transport = Arc::new(PolicyTransport {
         events: tx,
         sent: Mutex::default(),
+        frames: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -472,6 +490,37 @@ fn a_capture_sends_its_state_under_its_stamp() {
             Some(stamp as f64)
         );
         assert_eq!(observe["data"]["state"], json!({"joints": [0.1, 0.2]}));
+
+        // A frame with no stamp of its own carries the capture's; one stamped
+        // in hardware carries that stamp, to the encoder.
+        let second = reactor_robot_capture_begin(robot);
+        let hardware: i64 = reactor_capture_time_us(second) + 1_500;
+        let status = reactor_capture_frame(
+            second,
+            scene.as_ptr(),
+            REACTOR_PIXEL_FORMAT_RGB8,
+            4,
+            2,
+            pixels.as_ptr(),
+            pixels.len(),
+            &hardware,
+            &mut error,
+        );
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        assert_eq!(
+            reactor_robot_send(robot, second, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        wait_for("both frames at the encoder", || {
+            transport.frames.lock().unwrap().len() == 2
+        });
+        assert_eq!(
+            *transport.frames.lock().unwrap(),
+            [
+                ("scene".to_string(), stamp),
+                ("scene".to_string(), hardware)
+            ]
+        );
 
         assert_eq!(reactor_robot_destroy(robot), 0);
     }
