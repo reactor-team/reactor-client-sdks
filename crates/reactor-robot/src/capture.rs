@@ -192,6 +192,14 @@ impl Capture {
     /// pairs it against the other tracks and the state, which carry the
     /// capture's stamp. Otherwise behaves as [`frame`](Capture::frame).
     ///
+    /// The stamp may be earlier or later than the capture's: a capture is
+    /// stamped when it opens, and a camera read after that, as a capture
+    /// loop reads its cameras within part of its period, exposes its frame
+    /// later. Any non-negative stamp is kept as given; the model joins it to
+    /// the capture while it is within the model's `sync_tolerance_ms` of the
+    /// capture's stamp, either way, and a stamp far from every other track's
+    /// makes the model start its synchronizer over.
+    ///
     /// # Errors
     ///
     /// The errors of [`frame`](Capture::frame), and
