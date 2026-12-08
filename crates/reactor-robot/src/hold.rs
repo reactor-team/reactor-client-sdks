@@ -229,8 +229,8 @@ pub type HoldCallback = Arc<dyn Fn(Hold) + Send + Sync + 'static>;
 /// comes, and hands every hold, whatever its reason, to the callback set
 /// with [`HoldMonitor::set`], once, in the order they started; one call ends
 /// before the next begins. A hold that starts while no callback is set is
-/// not handed on, and still lasts until the next chunk. A callback that
-/// panics is logged.
+/// never handed on, not even to a callback set before it ends, and still
+/// lasts until the next chunk. A callback that panics is logged.
 ///
 /// The thread stops when the monitor is dropped, within the call in flight.
 pub struct HoldMonitor {
@@ -248,9 +248,20 @@ struct Shared {
 struct State {
     holds: Holds,
     callback: Option<HoldCallback>,
-    /// Holds started and not handed on yet.
+    /// Holds started while a callback was set, and not handed on yet.
     announce: VecDeque<Hold>,
     stopped: bool,
+}
+
+impl State {
+    /// `hold` started: logged, and queued for the callback only when one is
+    /// set now, so a callback set later never hears of it.
+    fn started(&mut self, hold: Hold) {
+        log::info!("the robot holds: {}", hold.reason);
+        if self.callback.is_some() {
+            self.announce.push_back(hold);
+        }
+    }
 }
 
 impl HoldMonitor {
@@ -339,7 +350,7 @@ impl HoldMonitor {
     fn update(&self, change: impl FnOnce(&mut Holds) -> Option<Hold>) {
         let mut state = self.shared.state.lock().unwrap();
         if let Some(hold) = change(&mut state.holds) {
-            state.announce.push_back(hold);
+            state.started(hold);
         }
         drop(state);
         self.shared.wake.notify_all();
@@ -370,7 +381,6 @@ fn watch(shared: &Shared, clock: Clock) {
         if let Some(hold) = state.announce.pop_front() {
             let callback = state.callback.clone();
             drop(state);
-            log::info!("the robot holds: {}", hold.reason);
             if let Some(callback) = callback {
                 let reason = hold.reason;
                 if catch_unwind(AssertUnwindSafe(|| callback(hold))).is_err() {
@@ -382,7 +392,7 @@ fn watch(shared: &Shared, clock: Clock) {
         }
         let now_us = clock.now_us();
         if let Some(hold) = state.holds.poll(now_us) {
-            state.announce.push_back(hold);
+            state.started(hold);
             continue;
         }
         state = match state.holds.deadline_us() {

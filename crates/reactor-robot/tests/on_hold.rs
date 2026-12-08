@@ -31,7 +31,8 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    Actions, Hold, HoldReason, Holds, Image, Robot, RobotConfig, DEFAULT_ACTION_TIMEOUT_MS,
+    Actions, Clock, Hold, HoldMonitor, HoldReason, Holds, Image, Robot, RobotConfig,
+    DEFAULT_ACTION_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 
@@ -155,6 +156,37 @@ fn a_repeated_or_older_step_keeps_the_hold_and_the_wait_as_they_were() {
     assert_eq!(holds.chunk(&chunk(6, 30_000, 1), 90_000), None);
     assert_eq!(holds.deadline_us(), Some(140_000));
     assert_eq!(holds.poll(140_000).unwrap().last_step, Some(6));
+}
+
+#[test]
+fn a_hold_started_before_a_callback_is_set_never_reaches_it() {
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    // Set right after the hold starts, the callback often wins the race with
+    // the hold thread; twenty monitors make sure one of them does.
+    let monitors: Vec<_> = (0..20)
+        .map(|_| {
+            let monitor = HoldMonitor::start(Clock::new(), None);
+            monitor.hold(HoldReason::ActionsFailed, None);
+            let hear = Arc::clone(&heard);
+            monitor.set(Arc::new(move |hold: Hold| {
+                hear.lock().unwrap().push(hold.reason)
+            }));
+            monitor
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(heard.lock().unwrap().is_empty());
+    let monitor = &monitors[0];
+    assert_eq!(monitor.held().unwrap().reason, HoldReason::ActionsFailed);
+
+    // It still lasts until a chunk; the next hold reaches the callback.
+    monitor.chunk(&chunk(1, 0, 1));
+    monitor.hold(HoldReason::PolicyDisabled, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while heard.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(*heard.lock().unwrap(), [HoldReason::PolicyDisabled]);
 }
 
 #[test]
