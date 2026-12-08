@@ -33,6 +33,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -44,7 +45,7 @@ use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
     Actions, CameraFrame, CancelToken, Capture, CaptureError, Clock, EpisodeError, EpisodeStart,
     EpisodeStep, FutureError, Image, Mode, PendingError, ReaderId, ResultsError, Robot,
-    RobotConfig, RobotError, RunError, RunStats, SendError, SetError,
+    RobotConfig, RobotError, RunError, RunHandle, RunStats, SendError, SetError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -102,6 +103,69 @@ pub struct ReactorRobot {
     tasks: TaskSet,
     /// The media its transport decoded, read by [`reactor_robot_media_received`].
     media: Arc<MediaReceived>,
+    /// Whether the newest run [`reactor_robot_start`] started has left its
+    /// last tick, as [`reactor_robot_run_wait`] waits for.
+    run_exit: Arc<RunExit>,
+}
+
+/// Whether the newest run started through the C ABI has ended: its loop
+/// left its last tick, as opposed to only being asked to stop.
+#[derive(Default)]
+struct RunExit {
+    /// The runs started so far, and whether the newest has ended.
+    state: Mutex<(u64, bool)>,
+    ended: Condvar,
+}
+
+impl RunExit {
+    /// Follows `run`, started now, until its loop ends.
+    fn follow(self: &Arc<Self>, run: RunHandle) {
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            *state = (state.0 + 1, false);
+            state.0
+        };
+        let exit = Arc::clone(self);
+        thread::Builder::new()
+            .name("reactor-robot-run-wait".into())
+            .spawn(move || {
+                // The only wait on the run: it returns once the loop's
+                // thread, and with it its last tick, is done.
+                run.wait();
+                let mut state = exit.state.lock().unwrap();
+                if state.0 == generation {
+                    state.1 = true;
+                    exit.ended.notify_all();
+                }
+            })
+            .expect("spawn the thread that waits for a robot's run");
+    }
+
+    /// Whether a run was started here, and then whether it has ended.
+    fn ended(&self) -> Option<bool> {
+        let (runs, ended) = *self.state.lock().unwrap();
+        (runs > 0).then_some(ended)
+    }
+
+    /// Waits until the newest run ended, for at most `timeout`; whether it
+    /// did. True when none was started.
+    fn wait(&self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut state = self.state.lock().unwrap();
+        while state.0 > 0 && !state.1 {
+            match deadline {
+                None => state = self.ended.wait(state).unwrap(),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    state = self.ended.wait_timeout(state, deadline - now).unwrap().0;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// The media a robot's transport decoded since it connected, frame by frame.
@@ -452,6 +516,7 @@ fn prepare(
         gate: Arc::new(CallbackGate::new()),
         tasks,
         media,
+        run_exit: Arc::default(),
     })
 }
 
@@ -1895,12 +1960,7 @@ pub unsafe extern "C" fn reactor_robot_set(
 ) -> c_int {
     let result = (|| {
         let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
-        let raw = required_str(fields_json, "fields_json")?;
-        let fields: serde_json::Value =
-            serde_json::from_str(raw).map_err(|e| invalid(format!("fields are not JSON: {e}")))?;
-        let serde_json::Value::Object(fields) = fields else {
-            return Err(invalid("fields must be a JSON object"));
-        };
+        let fields = parse_fields(fields_json)?;
         runtime()
             .block_on(robot.robot.set(fields))
             .map_err(set_failure)
@@ -1908,6 +1968,19 @@ pub unsafe extern "C" fn reactor_robot_set(
     match result {
         Ok(()) => REACTOR_ROBOT_OK,
         Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// The fields a set reads from `fields_json`: a JSON object.
+unsafe fn parse_fields(
+    fields_json: *const c_char,
+) -> Result<serde_json::Map<String, serde_json::Value>, Failure> {
+    let raw = required_str(fields_json, "fields_json")?;
+    let fields: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| invalid(format!("fields are not JSON: {e}")))?;
+    match fields {
+        serde_json::Value::Object(fields) => Ok(fields),
+        _ => Err(invalid("fields must be a JSON object")),
     }
 }
 
@@ -1923,7 +1996,8 @@ pub unsafe extern "C" fn reactor_robot_set(
 /// [`reactor_robot_on_actions`].
 ///
 /// The run lasts until [`reactor_robot_stop`] or [`reactor_robot_destroy`];
-/// [`reactor_robot_run_stats`] tells whether it still runs.
+/// [`reactor_robot_run_stats`] tells whether it still runs, and
+/// [`reactor_robot_run_wait`] waits until it ended.
 ///
 /// # Errors
 ///
@@ -1946,7 +2020,9 @@ pub unsafe extern "C" fn reactor_robot_start(
     let result = (|| {
         let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
         let hz = (hz != 0.0).then_some(hz);
-        robot.robot.start(hz).map(drop).map_err(run_failure)
+        let run = robot.robot.start(hz).map_err(run_failure)?;
+        robot.run_exit.follow(run);
+        Ok(())
     })();
     match result {
         Ok(()) => REACTOR_ROBOT_OK,
@@ -2004,7 +2080,8 @@ fn run_stats_json(stats: &RunStats, running: bool) -> serde_json::Value {
 /// Store what the robot's newest loop did in `*stats_json_out`, a JSON
 /// object the caller releases with
 /// [`reactor_free_string`](crate::reactor_free_string), or the JSON `null`
-/// before the robot ever ran: `running` (whether it still runs), `hz`,
+/// before the robot ever ran: `running` (whether its loop has yet to leave
+/// its last tick: a run asked to stop runs until it has), `hz`,
 /// `ticks`, `missed_ticks` (skipped as the loop fell behind), `sent`,
 /// `send_errors`, `empty_ticks` (nothing to send), and `readers`, cameras
 /// first, then the state, each with `kind` (`"camera"` or `"state"`), `name`
@@ -2032,7 +2109,12 @@ pub unsafe extern "C" fn reactor_robot_run_stats(
             return Err(invalid("stats_json_out is null"));
         }
         let json = match robot.robot.last_run() {
-            Some(run) => run_stats_json(&run.stats(), !run.stopped()),
+            // Running until the loop left its last tick, not only until it
+            // was asked to stop: its counters are final only then.
+            Some(run) => {
+                let ended = robot.run_exit.ended().unwrap_or_else(|| run.stopped());
+                run_stats_json(&run.stats(), !ended)
+            }
             None => serde_json::Value::Null,
         };
         *stats_json_out = CString::new(json.to_string())
@@ -2043,6 +2125,192 @@ pub unsafe extern "C" fn reactor_robot_run_stats(
     match result {
         Ok(()) => REACTOR_ROBOT_OK,
         Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Wait until the robot's newest run ended, for at most `timeout_ms`
+/// milliseconds (negative: for as long as it takes; 0: only look): until its
+/// loop left its last tick, which [`reactor_robot_stop`] does not wait for.
+/// Its statistics are final from then on. A robot that never ran has
+/// nothing to wait for.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_PENDING` when the run still runs at the timeout.
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `error_out` must be null or
+/// writable. Must not be called from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_run_wait(
+    robot: *mut ReactorRobot,
+    timeout_ms: i64,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return fail(error_out, invalid("robot is null"));
+    };
+    let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
+    if robot.run_exit.wait(timeout) {
+        REACTOR_ROBOT_OK
+    } else {
+        fail(
+            error_out,
+            (REACTOR_ROBOT_PENDING, "the run is still running".into()),
+        )
+    }
+}
+
+/// A set of the model's fields on its way, begun with
+/// [`reactor_robot_set_begin`]: to wait for, cancel and release.
+pub struct ReactorRobotSet {
+    cancel: CancelToken,
+    shared: Arc<SetShared>,
+}
+
+struct SetShared {
+    outcome: Mutex<Option<Result<(), Failure>>>,
+    done: Condvar,
+}
+
+/// Begin setting fields of the model, as [`reactor_robot_set`] does, and
+/// return at once with the set on its way in `*set_out`, to wait for with
+/// [`reactor_robot_set_wait`], cancel with [`reactor_robot_set_cancel`], and
+/// release with [`reactor_robot_set_free`].
+///
+/// The fields are recorded, and the set takes its turn, before this
+/// returns: sets reach the model in the order they were begun, after the
+/// fields a connect sends.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `set_out`, or
+/// JSON that is not an object; nothing is recorded and `*set_out` is
+/// untouched. Every other failure is the set's own, returned by
+/// [`reactor_robot_set_wait`].
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `fields_json` must be null or a
+/// NUL-terminated string. `set_out` and `error_out` must be null or
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_set_begin(
+    robot: *mut ReactorRobot,
+    fields_json: *const c_char,
+    set_out: *mut *mut ReactorRobotSet,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        if set_out.is_null() {
+            return Err(invalid("set_out is null"));
+        }
+        let fields = parse_fields(fields_json)?;
+        let future = robot.robot.set(fields);
+        let cancel = future.cancel_token();
+        let shared = Arc::new(SetShared {
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        let done = Arc::clone(&shared);
+        runtime().spawn(async move {
+            let outcome = future.await.map_err(set_failure);
+            *done.outcome.lock().unwrap() = Some(outcome);
+            done.done.notify_all();
+        });
+        *set_out = Box::into_raw(Box::new(ReactorRobotSet { cancel, shared }));
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Wait for `set` for at most `timeout_ms` milliseconds (negative: for as
+/// long as it takes; 0: only look). Every later wait returns the same.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_PENDING` when the set is still on its way at the timeout;
+/// it goes on. `REACTOR_ROBOT_CANCELLED` once it was cancelled.
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `set`. Otherwise as
+/// [`reactor_robot_set`].
+///
+/// # Safety
+///
+/// `set` must be null or a live set. `error_out` must be null or writable.
+/// Must not be called from a thread of this library's async runtime, nor
+/// from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_set_wait(
+    set: *mut ReactorRobotSet,
+    timeout_ms: i64,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let Some(set) = set.as_ref() else {
+        return fail(error_out, invalid("set is null"));
+    };
+    let deadline = u64::try_from(timeout_ms)
+        .ok()
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut outcome = set.shared.outcome.lock().unwrap();
+    while outcome.is_none() {
+        match deadline {
+            None => outcome = set.shared.done.wait(outcome).unwrap(),
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return fail(
+                        error_out,
+                        (REACTOR_ROBOT_PENDING, "the set is still on its way".into()),
+                    );
+                }
+                outcome = set
+                    .shared
+                    .done
+                    .wait_timeout(outcome, deadline - now)
+                    .unwrap()
+                    .0;
+            }
+        }
+    }
+    match outcome.as_ref().expect("waited above") {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure.clone()),
+    }
+}
+
+/// Cancel `set`: it stops waiting for the model at once, and sends none of
+/// its fields after the one on its way, which is not rolled back; its wait
+/// then returns `REACTOR_ROBOT_CANCELLED`. The fields stay recorded for the
+/// next connect. A set that already ended keeps its outcome. Null is
+/// accepted.
+///
+/// # Safety
+///
+/// `set` must be null or a live set.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_set_cancel(set: *mut ReactorRobotSet) {
+    if let Some(set) = set.as_ref() {
+        set.cancel.cancel();
+    }
+}
+
+/// Release `set`, cancelling it if it is still on its way. Null is accepted.
+///
+/// # Safety
+///
+/// `set` must be null or a live set, not waited on by another thread, and
+/// must not be used again.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_set_free(set: *mut ReactorRobotSet) {
+    if !set.is_null() {
+        let set = Box::from_raw(set);
+        set.cancel.cancel();
     }
 }
 

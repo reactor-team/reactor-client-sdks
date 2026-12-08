@@ -1300,6 +1300,7 @@ typedef struct ReactorRobot        ReactorRobot;
 typedef struct ReactorRobotConnect ReactorRobotConnect;
 typedef struct ReactorCapture      ReactorCapture;
 typedef struct ReactorEpisodeRun   ReactorEpisodeRun;
+typedef struct ReactorRobotSet     ReactorRobotSet;
 
 #define REACTOR_ROBOT_OK               0
 /* A null pointer, a string that is not UTF-8, JSON that does not parse, a
@@ -1675,13 +1676,41 @@ int reactor_robot_state(ReactorRobot *robot, reactor_robot_read_state_fn callbac
 int reactor_robot_set(ReactorRobot *robot, const char *fields_json, char **error_out);
 
 /*
+ * Begin setting fields of the model as reactor_robot_set() does, and return at
+ * once with the set on its way in *set_out.  The fields are recorded and the
+ * set takes its turn before this returns: sets reach the model in the order
+ * they were begun, after the fields a connect sends.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or set_out, or JSON that is
+ * not an object (nothing recorded; *set_out untouched).  Any other failure is
+ * the set's own, returned by reactor_robot_set_wait().
+ */
+int reactor_robot_set_begin(ReactorRobot *robot, const char *fields_json, ReactorRobotSet **set_out, char **error_out);
+
+/*
+ * Wait for a set for at most timeout_ms (negative: for as long as it takes; 0:
+ * only look).  REACTOR_ROBOT_PENDING when it is still on its way (it goes on);
+ * REACTOR_ROBOT_CANCELLED once cancelled; otherwise as reactor_robot_set().
+ * Every later wait returns the same.  Do not call from inside a callback of
+ * this library.
+ */
+int reactor_robot_set_wait(ReactorRobotSet *set, int64_t timeout_ms, char **error_out);
+
+/* Cancel a set: it stops waiting at once and sends no field after the one on
+ * its way, which is not rolled back; the fields stay recorded.  A set that
+ * already ended keeps its outcome.  NULL is accepted. */
+void reactor_robot_set_cancel(ReactorRobotSet *set);
+
+/* Release a set, cancelling it if it is still on its way.  NULL is accepted. */
+void reactor_robot_set_free(ReactorRobotSet *set);
+
+/*
  * Start the robot's loop on a thread of the SDK and return at once.  At hz
  * ticks a second, or the rate the model states when hz is 0, each tick stamps
  * one capture, reads every camera and the state into it in parallel, each
  * within half a period, and sends it as reactor_robot_send() does.  The ticks
  * never drift; those the loop fell a whole period behind on are skipped.  The
  * actions reach the actions callback.  Runs until reactor_robot_stop() or
- * reactor_robot_destroy().
+ * reactor_robot_destroy(); reactor_robot_run_wait() waits until it ended.
  * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot, hz below zero or NaN, hz 0
  * for a model that states no rate, no reader, or a run already running;
  * REACTOR_ROBOT_NOT_CONNECTED once the robot is no longer connected;
@@ -1696,12 +1725,24 @@ int reactor_robot_stop(ReactorRobot *robot);
 /*
  * Store what the robot's newest loop did in *stats_json_out, a JSON object to
  * release with reactor_free_string(), or the JSON null before it ever ran:
- * running, hz, ticks, missed_ticks, sent, send_errors, empty_ticks, and
+ * running (until the loop left its last tick, which a stopped run may still
+ * be in), hz, ticks, missed_ticks, sent, send_errors, empty_ticks, and
  * readers (cameras first, then the state), each with kind ("camera" or
  * "state"), name (the camera, or null), read, empty, late, busy and failed.
  * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or stats_json_out.
  */
 int reactor_robot_run_stats(ReactorRobot *robot, char **stats_json_out, char **error_out);
+
+/*
+ * Wait until the robot's newest run ended, for at most timeout_ms (negative:
+ * for as long as it takes; 0: only look): until its loop left its last tick,
+ * which reactor_robot_stop() does not wait for.  Its statistics are final from
+ * then on.  A robot that never ran has nothing to wait for.
+ * REACTOR_ROBOT_PENDING when it still runs at the timeout;
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot.  Do not call from inside a
+ * callback of this library.
+ */
+int reactor_robot_run_wait(ReactorRobot *robot, int64_t timeout_ms, char **error_out);
 
 /*
  * Disconnect and release a robot; its loop, if one runs, stops first.  Blocks

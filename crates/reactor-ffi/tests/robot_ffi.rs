@@ -52,10 +52,12 @@ use reactor_ffi::{
     reactor_robot_connect_free, reactor_robot_connect_wait, reactor_robot_destroy,
     reactor_robot_end_episode, reactor_robot_episode_record, reactor_robot_episode_run,
     reactor_robot_episode_steps, reactor_robot_media_received, reactor_robot_on_actions,
-    reactor_robot_run_stats, reactor_robot_send, reactor_robot_send_pending,
-    reactor_robot_session_id, reactor_robot_set, reactor_robot_start, reactor_robot_start_episode,
-    reactor_robot_state, reactor_robot_stop, ReactorEpisodeRun, ReactorPendingOutcome,
-    ReactorRobot, ReactorRobotActions, ReactorRobotConnect, ReactorRobotFrame,
+    reactor_robot_run_stats, reactor_robot_run_wait, reactor_robot_send,
+    reactor_robot_send_pending, reactor_robot_session_id, reactor_robot_set,
+    reactor_robot_set_begin, reactor_robot_set_cancel, reactor_robot_set_free,
+    reactor_robot_set_wait, reactor_robot_start, reactor_robot_start_episode, reactor_robot_state,
+    reactor_robot_stop, ReactorEpisodeRun, ReactorPendingOutcome, ReactorRobot,
+    ReactorRobotActions, ReactorRobotConnect, ReactorRobotFrame,
 };
 use reactor_robot::RobotConfig;
 use serde_json::{json, Value};
@@ -165,6 +167,10 @@ struct PolicyTransport {
     frames: Mutex<Vec<(String, i64)>>,
     /// Episodes started in the session, and whether the newest still runs.
     episodes: Mutex<(u64, bool)>,
+    /// Whether to hold the answer to the next `set_*`, and the request id of
+    /// the one held.
+    hold_set: AtomicBool,
+    held_set: Mutex<Option<String>>,
 }
 
 impl PolicyTransport {
@@ -303,7 +309,11 @@ impl PeerTransport for PolicyTransport {
                 if matches!(command.r#type.as_str(), "start_episode" | "end_episode") {
                     self.episode_command(&message.request_id, &command.r#type, &data);
                 } else if command.r#type.starts_with("set_") {
-                    self.acknowledge(&message.request_id);
+                    if self.hold_set.swap(false, Ordering::SeqCst) {
+                        *self.held_set.lock().unwrap() = Some(message.request_id);
+                    } else {
+                        self.acknowledge(&message.request_id);
+                    }
                 }
             }
         }
@@ -366,6 +376,8 @@ fn connect(
         sent: Mutex::default(),
         frames: Mutex::default(),
         episodes: Mutex::default(),
+        hold_set: AtomicBool::new(false),
+        held_set: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime::default()) as SharedHttp,
@@ -398,6 +410,8 @@ fn start_registered(
         sent: Mutex::default(),
         frames: Mutex::default(),
         episodes: Mutex::default(),
+        hold_set: AtomicBool::new(false),
+        held_set: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: http.unwrap_or_else(|| Arc::new(LocalRuntime::default()) as SharedHttp),
@@ -1105,6 +1119,8 @@ fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
         sent: Mutex::default(),
         frames: Mutex::default(),
         episodes: Mutex::default(),
+        hold_set: AtomicBool::new(false),
+        held_set: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime::default()) as SharedHttp,
@@ -1880,6 +1896,136 @@ fn the_run_entry_points_refuse_null_arguments() {
             reactor_robot_run_stats(robot, ptr::null_mut(), ptr::null_mut()),
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn a_stopped_run_still_runs_until_its_last_tick_ends_and_run_wait_waits_for_that() {
+    let (robot, _transport) = connected();
+    let scene = Reader::new(1);
+    scene.block.store(true, Ordering::SeqCst);
+    unsafe {
+        let name = CString::new("scene").unwrap();
+        reactor_robot_camera(
+            robot,
+            name.as_ptr(),
+            Some(read_scene),
+            Arc::as_ptr(&scene) as *mut c_void,
+            ptr::null_mut(),
+        );
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_run_wait(robot, 0, &mut error),
+            REACTOR_ROBOT_OK,
+            "nothing ran: nothing to wait for"
+        );
+        // At 0.5 Hz a tick waits a second for its reader, which is held.
+        assert_eq!(
+            reactor_robot_start(robot, 0.5, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        wait_for("the reader to be entered", || {
+            scene.inside.load(Ordering::SeqCst)
+        });
+        assert_eq!(reactor_robot_stop(robot), REACTOR_ROBOT_OK);
+        assert_eq!(
+            run_stats(robot)["running"],
+            json!(true),
+            "asked to stop, its tick still runs"
+        );
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_run_wait(robot, 50, &mut error),
+            REACTOR_ROBOT_PENDING
+        );
+        assert!(take_message(error).contains("still running"));
+
+        scene.release.store(true, Ordering::SeqCst);
+        assert_eq!(
+            reactor_robot_run_wait(robot, 5_000, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        let stats = run_stats(robot);
+        assert_eq!(stats["running"], json!(false));
+        assert_eq!(stats["readers"][0]["read"], json!(1), "{stats}");
+        assert_eq!(stats["sent"], json!(1), "the held tick sent: {stats}");
+        assert_eq!(
+            reactor_robot_run_wait(ptr::null_mut(), 0, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn a_set_begun_through_the_c_abi_waits_its_turn_and_cancels_at_once() {
+    let (robot, transport) = connected();
+    let sets = || -> Vec<Value> {
+        transport
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["type"] == "set_task")
+            .map(|m| m["data"]["task"].clone())
+            .collect()
+    };
+    unsafe {
+        transport.hold_set.store(true, Ordering::SeqCst);
+        let pick = CString::new(r#"{"task": "pick"}"#).unwrap();
+        let place = CString::new(r#"{"task": "place"}"#).unwrap();
+        let mut first = ptr::null_mut();
+        let mut second = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_set_begin(robot, pick.as_ptr(), &mut first, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_robot_set_begin(robot, place.as_ptr(), &mut second, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        wait_for("the first set to reach the model", || sets().len() == 1);
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_set_wait(first, 50, &mut error),
+            REACTOR_ROBOT_PENDING
+        );
+        take_message(error);
+        assert_eq!(sets(), [json!("pick")], "the second waits its turn");
+
+        // Cancelled, the first stops waiting for its answer, still held, and
+        // the second goes.
+        reactor_robot_set_cancel(first);
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_set_wait(first, 5_000, &mut error),
+            REACTOR_ROBOT_CANCELLED
+        );
+        take_message(error);
+        assert_eq!(
+            reactor_robot_set_wait(second, 5_000, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(sets(), [json!("pick"), json!("place")]);
+        reactor_robot_set_free(first);
+        reactor_robot_set_free(second);
+
+        let mut set = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let not_object = CString::new("[1]").unwrap();
+        assert_eq!(
+            reactor_robot_set_begin(robot, not_object.as_ptr(), &mut set, &mut error),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(set.is_null());
+        assert!(take_message(error).contains("JSON object"));
+        assert_eq!(
+            reactor_robot_set_wait(ptr::null_mut(), 0, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        reactor_robot_set_cancel(ptr::null_mut());
+        reactor_robot_set_free(ptr::null_mut());
         assert_eq!(reactor_robot_destroy(robot), 0);
     }
 }
