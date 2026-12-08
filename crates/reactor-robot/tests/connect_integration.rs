@@ -137,6 +137,8 @@ struct EchoTransport {
     activated: Mutex<Vec<String>>,
     /// Output tracks that reached the client.
     media_received: AtomicUsize,
+    /// Tracks whose next publish the runtime refuses, once each.
+    fail_publish_once: Mutex<Vec<String>>,
 }
 
 impl EchoTransport {
@@ -149,6 +151,7 @@ impl EchoTransport {
             resumed: Mutex::default(),
             activated: Mutex::default(),
             media_received: AtomicUsize::new(0),
+            fail_publish_once: Mutex::default(),
         }
     }
 
@@ -225,7 +228,18 @@ impl PeerTransport for EchoTransport {
                     .upgrade()
                     .map(|client| client.status())
                     .unwrap_or_default();
-                let reply = if self.is_input(&publish.name) {
+                let refused = {
+                    let mut failing = self.fail_publish_once.lock().unwrap();
+                    let at = failing.iter().position(|t| *t == publish.name);
+                    at.map(|at| failing.remove(at)).is_some()
+                };
+                let reply = if refused {
+                    control_server_message::Payload::Error(WireError {
+                        code: "publish_failed".into(),
+                        message: format!("refused to publish {}", publish.name),
+                        ..Default::default()
+                    })
+                } else if self.is_input(&publish.name) {
                     self.published
                         .lock()
                         .unwrap()
@@ -384,6 +398,27 @@ async fn a_robot_connects_publishes_its_cameras_and_receives_no_media() {
     assert_eq!(robot.reactor().status(), ReactorStatus::Disconnected);
     assert!(host.runtime.saw(Method::Post, "/stop_session"));
     assert!(robot.cameras().is_empty());
+}
+
+#[tokio::test]
+async fn a_publish_that_fails_after_another_camera_ends_the_session_and_connects_again() {
+    let mut host = Host::new(LocalRuntime::new());
+    let robot = host.robot(RobotConfig::new(API_URL, MODEL));
+    host.transport
+        .fail_publish_once
+        .lock()
+        .unwrap()
+        .push("wrist".into());
+
+    assert!(matches!(connect(&robot).await, Err(RobotError::Core(_))));
+    assert_eq!(host.transport.published(), ["scene"], "scene went first");
+    assert!(robot.cameras().is_empty());
+    assert_eq!(robot.reactor().status(), ReactorStatus::Disconnected);
+    assert!(host.runtime.saw(Method::Post, "/stop_session"));
+
+    connect(&robot).await.unwrap();
+    assert_eq!(robot.cameras(), ["scene", "wrist"]);
+    robot.disconnect().await;
 }
 
 /// The same runtime does send media to a client that resumes its outputs, so
