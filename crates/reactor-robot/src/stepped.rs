@@ -230,7 +230,10 @@ pub fn deliver_step_actions(actions: StepActions, reactor: Arc<Reactor>) -> Step
     // left or lost on the way.
     let mut answers = Answers::new(reactor.step_results_received());
     Box::new(move |capture_time_us, outcome| {
-        let answered = answers.next(reactor.step_results_received());
+        // Read once the step ended: the count includes its result, if one
+        // came, which is that result's place among the core's.
+        let received = reactor.step_results_received();
+        let answered = answers.next(received);
         match outcome {
             Ok(output) => {
                 log::debug!(
@@ -238,11 +241,11 @@ pub fn deliver_step_actions(actions: StepActions, reactor: Arc<Reactor>) -> Step
                     output.step,
                     output.elapsed
                 );
-                actions.deliver(capture_time_us, &output);
+                actions.deliver(received, capture_time_us, &output);
             }
             Err(error) => {
                 log::warn!("the step of capture {capture_time_us} us failed: {error}");
-                actions.fail(capture_time_us, &error, answered);
+                actions.fail(answered.then_some(received), capture_time_us, &error);
             }
         }
     })
