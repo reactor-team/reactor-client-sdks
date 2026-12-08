@@ -30,8 +30,8 @@
 //!
 //! Both follow how the session goes with `robot_status`, typed as
 //! [`RobotStatus`] and handed to the callback set with [`Robot::on_status`]
-//! or [`Operator::on_status`]. A robot measures the offset between its clock
-//! and the runtime's as it connects, and reports it, so the model can tell
+//! or [`Operator::on_status`]. Once connected, a robot measures the offset
+//! between its clock and the runtime's, and reports it, so the model can tell
 //! how long a capture took to become actions
 //! ([`clock_offset`](crate::clock_offset)).
 

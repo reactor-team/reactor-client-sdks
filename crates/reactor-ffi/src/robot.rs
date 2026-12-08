@@ -64,8 +64,9 @@ pub struct ReactorRobot {
     robot: Arc<Robot>,
     /// Guards the actions callback. Retired by [`reactor_robot_destroy`].
     gate: Arc<CallbackGate>,
-    /// The peer-event pump, the ICE flush, the heartbeat and the client-stats
-    /// reporter, stopped by [`reactor_robot_destroy`].
+    /// The peer-event pump, the ICE flush, the heartbeat, the client-stats
+    /// reporter and the clock-offset measurement, stopped by
+    /// [`reactor_robot_destroy`].
     tasks: TaskSet,
     /// The media its transport decoded, read by [`reactor_robot_media_received`].
     media: Arc<MediaReceived>,
@@ -284,6 +285,9 @@ pub fn connect_with_media(
                 &handle.tasks,
                 async move { reactor.run_client_stats().await },
             );
+            // Beside the connection, never in its way: it serves metrics only.
+            let robot = Arc::clone(&handle.robot);
+            spawn_tracked(&handle.tasks, async move { robot.run_clock_offset().await });
             Ok(handle)
         }
         Err(error) => {

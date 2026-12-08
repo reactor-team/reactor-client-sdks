@@ -12,6 +12,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -38,7 +39,8 @@ use reactor_core::reactor::{Reactor, ReactorDeps};
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    Clock, Operator, OperatorConfig, Robot, RobotConfig, RobotStatus, OFFSET_ROUNDS,
+    Clock, ClockOffsetError, CommandError, Operator, OperatorConfig, Robot, RobotConfig,
+    RobotStatus, OFFSET_ROUNDS,
 };
 use serde_json::{json, Value};
 
@@ -150,9 +152,32 @@ struct PolicyTransport {
     offsets: Mutex<Vec<f64>>,
     /// How many `get_robot_status` were answered.
     rounds: Mutex<usize>,
+    /// Whether a `clock_offset` waits, unanswered, for [`PolicyTransport::answer_report`].
+    hold_report: AtomicBool,
+    /// The request of the `clock_offset` held.
+    held_report: Mutex<Option<String>>,
 }
 
 impl PolicyTransport {
+    /// The model's answer to the `clock_offset` held, for the test to hand
+    /// to the client itself.
+    fn report_answer(&self) -> PeerEvent {
+        let request_id = self
+            .held_report
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a report held");
+        PeerEvent::DataChannelMessage(
+            DataServerMessage {
+                request_id,
+                kind: MessageKind::Response as i32,
+                payload: None,
+            }
+            .encode_to_vec(),
+        )
+    }
+
     fn commands(&self) -> Vec<String> {
         self.commands.lock().unwrap().clone()
     }
@@ -253,7 +278,11 @@ impl PeerTransport for PolicyTransport {
                     .lock()
                     .unwrap()
                     .push(data["offset_us"].as_f64().expect("offset_us, a number"));
-                self.ack(message.request_id);
+                if self.hold_report.load(Ordering::SeqCst) {
+                    *self.held_report.lock().unwrap() = Some(message.request_id);
+                } else {
+                    self.ack(message.request_id);
+                }
             }
             _ => self.ack(message.request_id),
         }
@@ -319,6 +348,8 @@ fn host(
         commands: Mutex::default(),
         offsets: Mutex::default(),
         rounds: Mutex::default(),
+        hold_report: AtomicBool::new(false),
+        held_report: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -382,9 +413,13 @@ impl Statuses {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_robot_reports_the_offset_of_its_shortest_round_trip_as_it_connects() {
+async fn a_robot_reports_the_offset_of_its_shortest_round_trip_once_connected() {
     let (robot, transport) = robot(true);
     within(robot.connect()).await.unwrap();
+    // Connecting measures nothing: the host runs the measurement after.
+    assert_eq!(transport.commands(), ["join"]);
+    assert!(robot.clock_offset().is_none());
+    within(robot.run_clock_offset()).await;
 
     let mut expected = vec!["join".to_string()];
     expected.extend(std::iter::repeat_n(
@@ -425,6 +460,7 @@ async fn a_robot_reports_the_offset_of_its_shortest_round_trip_as_it_connects() 
 async fn a_status_the_robot_cannot_read_leaves_it_connected_without_an_offset() {
     let (robot, transport) = robot(false);
     within(robot.connect()).await.unwrap();
+    within(robot.run_clock_offset()).await;
     assert!(robot.clock_offset().is_none());
     assert_eq!(transport.commands(), ["join", "get_robot_status"]);
     assert!(transport.offsets.lock().unwrap().is_empty());
@@ -439,6 +475,7 @@ async fn every_status_reaches_the_robot_typed_in_order_on_one_sdk_thread() {
     let sink = Arc::clone(&statuses);
     robot.on_status(move |s| sink.record(s));
     within(robot.connect()).await.unwrap();
+    within(robot.run_clock_offset()).await;
 
     // The replies to the measure's get_robot_status arrive as statuses too.
     wait_for("the measure's statuses", || {
@@ -488,4 +525,40 @@ async fn an_operator_gets_every_status_and_measures_no_offset() {
     wait_for("the status", || statuses.steps() == [7]).await;
     assert_ne!(statuses.threads.lock().unwrap()[0], thread::current().id());
     operator.disconnect().await;
+}
+
+// On one thread, so the measurement resumes only when this test yields: after
+// the model answered its report, and after the robot began to disconnect.
+#[tokio::test(flavor = "current_thread")]
+async fn an_offset_whose_report_is_answered_as_the_robot_disconnects_is_not_kept() {
+    let (robot, transport) = robot(true);
+    let robot = Arc::new(robot);
+    within(robot.connect()).await.unwrap();
+    transport.hold_report.store(true, Ordering::SeqCst);
+    let measuring = tokio::spawn({
+        let robot = Arc::clone(&robot);
+        async move { robot.measure_clock_offset().await }
+    });
+    wait_for("the report", || {
+        transport.held_report.lock().unwrap().is_some()
+    })
+    .await;
+
+    // The model answers the report; before the measurement takes the answer,
+    // the robot disconnects.
+    robot
+        .reactor()
+        .handle_peer_event(transport.report_answer())
+        .await;
+    within(robot.disconnect()).await;
+
+    let measured = within(measuring).await.unwrap();
+    assert!(
+        matches!(
+            measured,
+            Err(ClockOffsetError::Command(CommandError::NotConnected))
+        ),
+        "{measured:?}"
+    );
+    assert!(robot.clock_offset().is_none());
 }

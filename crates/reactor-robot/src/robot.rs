@@ -8,8 +8,9 @@
 //! A robot joins its session as [`ROBOT_ROLE`], and sends only the commands
 //! the model's `joined` lists for that role ([`join_role`](crate::join_role)).
 //!
-//! As it connects, a robot measures the offset between its clock and the
-//! runtime's and reports it, so the model's latency figures span both
+//! Once connected, a robot measures the offset between its clock and the
+//! runtime's and reports it ([`Robot::run_clock_offset`]), so the model's
+//! latency figures span both
 //! ([`clock_offset`](crate::clock_offset)).
 
 use std::sync::{Arc, Mutex};
@@ -72,7 +73,24 @@ pub struct Robot {
     /// The thread that hands the model's `robot_status` to the robot.
     status: StatusDelivery,
     /// The clock offset last reported to the model, while connected.
-    clock_offset: Mutex<Option<ClockOffset>>,
+    clock_offset: Mutex<OffsetSlot>,
+}
+
+/// The clock offset of the current connection, and which connection that is.
+#[derive(Default)]
+struct OffsetSlot {
+    /// Counts the connections begun and ended, so a measurement started on
+    /// one is never kept for another, nor after it ends.
+    connection: u64,
+    offset: Option<ClockOffset>,
+}
+
+impl OffsetSlot {
+    /// Forgets the offset: the connection it was measured on is over.
+    fn next_connection(&mut self) {
+        self.connection += 1;
+        self.offset = None;
+    }
 }
 
 impl Robot {
@@ -91,7 +109,7 @@ impl Robot {
             actions,
             joined: Mutex::new(None),
             status,
-            clock_offset: Mutex::new(None),
+            clock_offset: Mutex::default(),
         }
     }
 
@@ -239,16 +257,17 @@ impl Robot {
     /// measured and reported to the model. `None` until one is, and after
     /// [`Robot::disconnect`].
     pub fn clock_offset(&self) -> Option<ClockOffset> {
-        *self.clock_offset.lock().unwrap()
+        self.clock_offset.lock().unwrap().offset
     }
 
     /// Measures the offset between this robot's clock and the runtime's over
     /// [`OFFSET_ROUNDS`] round trips of `get_robot_status`, one after the
     /// other, and reports it to the model with `clock_offset`.
     ///
-    /// [`Robot::connect`] does this once; a robot that runs for long calls it
-    /// again now and then, as the two clocks drift apart. The offset serves
-    /// the model's latency figures only: no stamp is ever corrected by it.
+    /// [`Robot::run_clock_offset`] does this once per connection; a robot that
+    /// runs for long calls it again now and then, as the two clocks drift
+    /// apart. The offset serves the model's latency figures only: no stamp is
+    /// ever corrected by it.
     ///
     /// # Errors
     ///
@@ -257,14 +276,43 @@ impl Robot {
     /// the model refused one; [`ClockOffsetError::NoStatus`] and
     /// [`ClockOffsetError::Status`] when its reply was not a `robot_status`
     /// this SDK can read. Either way the offset held before is kept.
+    /// [`ClockOffsetError::Command`] with [`CommandError::NotConnected`] too
+    /// when the robot disconnected, or connected again, while it measured:
+    /// the offset is then not kept, as it was measured on a connection that
+    /// is over.
     pub async fn measure_clock_offset(&self) -> Result<ClockOffset, ClockOffsetError> {
+        let connection = self.clock_offset.lock().unwrap().connection;
         let joined = self.joined();
         let offset =
             clock_offset::measure(&self.reactor, &self.clock, joined.clone(), OFFSET_ROUNDS)
                 .await?;
         clock_offset::report(&self.reactor, joined, &offset).await?;
-        *self.clock_offset.lock().unwrap() = Some(offset);
+        let mut slot = self.clock_offset.lock().unwrap();
+        if slot.connection != connection {
+            return Err(CommandError::NotConnected.into());
+        }
+        slot.offset = Some(offset);
         Ok(offset)
+    }
+
+    /// Measures and reports the clock offset once, as
+    /// [`Robot::measure_clock_offset`] does, when the robot's role may send
+    /// both `get_robot_status` and `clock_offset`; otherwise does nothing.
+    ///
+    /// For the host to spawn once [`Robot::connect`] succeeds, beside the core
+    /// client's heartbeat: [`Robot::connect`] does not wait for it, as up to
+    /// [`OFFSET_ROUNDS`] round trips serve the model's metrics only. A failure
+    /// is logged, and the robot stays connected.
+    pub async fn run_clock_offset(&self) {
+        let measures = self
+            .joined()
+            .is_some_and(|j| j.allows(GET_ROBOT_STATUS) && j.allows(CLOCK_OFFSET));
+        if !measures {
+            return;
+        }
+        if let Err(error) = self.measure_clock_offset().await {
+            log::warn!("did not report the clock offset to the model: {error}");
+        }
     }
 
     /// The session this robot is connected to, if any.
@@ -317,10 +365,9 @@ impl Robot {
     /// [`RobotConfig::cameras`], or every video input of the model when that
     /// is empty.
     ///
-    /// Then, when the robot's role may send both `get_robot_status` and
-    /// `clock_offset`, it measures and reports its clock offset, as
-    /// [`Robot::measure_clock_offset`] does. That serves the model's metrics
-    /// only, so a failure is logged and the robot stays connected.
+    /// The clock offset is not measured here: the host spawns
+    /// [`Robot::run_clock_offset`] once this returns, so the model's metrics
+    /// never hold up the connection.
     ///
     /// # Errors
     ///
@@ -340,23 +387,17 @@ impl Robot {
                 ..Default::default()
             })
             .await?;
-        // A new connection: the role of the one before is not its own. Not
-        // before, so a robot already connected keeps it.
+        // A new connection: the role and the offset of the one before are not
+        // its own. Not before, so a robot already connected keeps them.
         self.joined.lock().unwrap().take();
+        self.clock_offset.lock().unwrap().next_connection();
         match self.join_and_publish().await {
             Ok((joined, cameras)) => {
                 let sink = Arc::clone(&self.reactor) as Arc<dyn FrameSink>;
                 match FrameQueues::try_start(&cameras, sink) {
                     Ok(queues) => {
                         *self.queues.lock().unwrap() = Some(queues);
-                        let measures =
-                            joined.allows(GET_ROBOT_STATUS) && joined.allows(CLOCK_OFFSET);
                         *self.joined.lock().unwrap() = Some(joined);
-                        if measures {
-                            if let Err(error) = self.measure_clock_offset().await {
-                                log::warn!("did not report the clock offset to the model: {error}");
-                            }
-                        }
                         Ok(())
                     }
                     Err(error) => {
@@ -378,7 +419,7 @@ impl Robot {
     pub async fn disconnect(&self) {
         self.queues.lock().unwrap().take();
         self.joined.lock().unwrap().take();
-        self.clock_offset.lock().unwrap().take();
+        self.clock_offset.lock().unwrap().next_connection();
         let _ = self.reactor.disconnect(false).await;
     }
 

@@ -319,10 +319,8 @@ async fn a_robot_joins_as_robot_before_it_publishes_and_sends_only_what_joined_l
     assert_eq!(joined.role, ROBOT_ROLE);
     assert!(joined.step);
     assert_eq!(robot.commands(), strings(&commands_of("robot")));
-    // The role may report a clock offset, so the robot tried to measure one;
-    // this model's status carries no runtime_time_us, so it stopped there.
-    assert_eq!(connection.commands(), ["join", "get_robot_status"]);
-    assert!(robot.clock_offset().is_none());
+    // Connecting measures no clock offset: the host runs that after.
+    assert_eq!(connection.commands(), ["join"]);
     assert_eq!(
         *connection.published.lock().unwrap(),
         [("scene".to_string(), true)],
@@ -353,10 +351,7 @@ async fn a_robot_joins_as_robot_before_it_publishes_and_sends_only_what_joined_l
         within(robot.send_command("join", json!({"role": "operator"}))).await,
         Err(CommandError::NotAllowed { .. })
     ));
-    assert_eq!(
-        connection.commands(),
-        ["join", "get_robot_status", "get_robot_status"]
-    );
+    assert_eq!(connection.commands(), ["join", "get_robot_status"]);
 
     robot.disconnect().await;
     assert!(robot.joined().is_none());
