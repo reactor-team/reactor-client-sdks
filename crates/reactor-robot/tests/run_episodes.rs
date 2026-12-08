@@ -119,6 +119,9 @@ struct PolicyTransport {
     policy: Mutex<Policy>,
     /// Every episode command the robot sent, with its data.
     commands: Mutex<Vec<(String, Value)>>,
+    /// Whether another client ends the running episode, as `success`, just
+    /// before each `end_episode` reaches the model.
+    other_ends_first: AtomicBool,
 }
 
 impl PolicyTransport {
@@ -292,6 +295,9 @@ impl PeerTransport for PolicyTransport {
                     .unwrap()
                     .push(("end_episode".into(), data.clone()));
                 let mut policy = self.policy.lock().unwrap();
+                if self.other_ends_first.load(Ordering::SeqCst) && policy.running.is_some() {
+                    self.finish(&mut policy, "success", "end_episode");
+                }
                 if policy.running.is_none() {
                     self.refuse(&id, "no_episode");
                     return Ok(());
@@ -400,6 +406,7 @@ async fn connected_with(
             ..Policy::default()
         }),
         commands: Mutex::default(),
+        other_ends_first: AtomicBool::new(false),
     });
     let deps = reactor_core::reactor::ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -611,5 +618,56 @@ async fn actions_no_callback_took_do_not_count_toward_max_steps() {
         "no callback played those three chunks, so the episode has not reached 3 steps"
     );
     running.abort();
+    robot.disconnect().await;
+}
+
+/// Runs episode `id` for at most `max_steps` on a task of its own.
+fn spawn_run(
+    robot: &Arc<Robot>,
+    id: u64,
+    max_steps: u64,
+) -> tokio::task::JoinHandle<Result<EpisodeResult, EpisodeError>> {
+    let robot = Arc::clone(robot);
+    tokio::spawn(async move { robot.run_episode(id, Some(max_steps)).await })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_concurrent_runs_of_an_episode_only_the_one_that_ended_it_reached_max_steps() {
+    for limits in [[3, 3], [3, 5]] {
+        let (robot, transport) = connected(None).await;
+        let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+        let runs = limits.map(|max| spawn_run(&robot, episode.id, max));
+        let _streaming = Streaming::start(&robot);
+        let mut reached = Vec::new();
+        for run in runs {
+            let result = within("run_episode()", run).await.unwrap().unwrap();
+            assert_eq!(result.outcome, "aborted", "{limits:?}: {result:?}");
+            reached.push(result.reached_max_steps);
+        }
+        assert_eq!(
+            reached.iter().filter(|r| **r).count(),
+            1,
+            "{limits:?}: {reached:?}"
+        );
+        let ends = transport
+            .commands()
+            .iter()
+            .filter(|c| c.0 == "end_episode")
+            .count();
+        assert_eq!(ends, 1, "{limits:?}: {:?}", transport.commands());
+        robot.disconnect().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_close_another_client_beat_did_not_reach_max_steps() {
+    let (robot, transport) = connected(None).await;
+    transport.other_ends_first.store(true, Ordering::SeqCst);
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    let run = spawn_run(&robot, episode.id, 3);
+    let _streaming = Streaming::start(&robot);
+    let result = within("run_episode()", run).await.unwrap().unwrap();
+    assert_eq!(result.outcome, "success");
+    assert!(!result.reached_max_steps, "{result:?}");
     robot.disconnect().await;
 }

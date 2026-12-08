@@ -1473,7 +1473,9 @@ ReactorEpisodeRun *reactor_robot_episode_run(ReactorRobot *robot, uint64_t episo
  * counted them), duration_ms and reached_max_steps.  It ends by the model,
  * another client, or the robot: once the actions callback returned from the
  * episode's max_steps-th chunk, the robot ends it with end_episode, not as
- * aborted.  Captures sent meanwhile, from another thread, are what make the
+ * aborted.  Of several runs of one episode, only the first to reach its
+ * max_steps sends end_episode, and only it reports reached_max_steps, when
+ * that command ended the episode.  Captures sent meanwhile, from another thread, are what make the
  * policy step.  An episode that already ended, if it is the newest that did,
  * returns at once.
  * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL run or result_json_out, or an

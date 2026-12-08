@@ -215,8 +215,10 @@ pub struct EpisodeResult {
     pub steps: u64,
     /// Milliseconds from its start to its end, on the runtime's clock.
     pub duration_ms: f64,
-    /// Whether the robot ended it, on handing on its `max_steps`-th chunk,
-    /// rather than the model or another client.
+    /// Whether this run ended it, on handing on its `max_steps`-th chunk,
+    /// rather than the model, another client or another run of the same
+    /// episode. Of several runs of one episode, only the one that sent
+    /// `end_episode` says so, and only when that command ended it.
     pub reached_max_steps: bool,
 }
 
@@ -394,6 +396,8 @@ struct Tracked {
     ended: Option<EpisodeEnded>,
     /// Chunks of the running episode handed on.
     steps: u64,
+    /// The episode a run claimed the close of at its step limit.
+    limit_close: Option<u64>,
     watchers: Vec<UnboundedSender<()>>,
 }
 
@@ -447,6 +451,18 @@ impl EpisodeTracker {
         }
     }
 
+    /// Claims, for one run, the close of episode `id` at its step limit: true
+    /// for the first claim while `id` runs, false for every other one, so
+    /// only one run sends `end_episode` for it.
+    pub fn claim_limit_close(&self, id: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.state != EpisodeState::Running(id) || inner.limit_close == Some(id) {
+            return false;
+        }
+        inner.limit_close = Some(id);
+        true
+    }
+
     /// The episode running, if the robot heard it start and not end.
     pub fn running(&self) -> Option<u64> {
         match self.state() {
@@ -485,6 +501,7 @@ impl EpisodeTracker {
         inner.started = None;
         inner.ended = None;
         inner.steps = 0;
+        inner.limit_close = None;
         inner.wake();
     }
 
@@ -581,9 +598,10 @@ pub(crate) async fn end(
 ///
 /// The episode ends by the model or another client, or by the robot once it
 /// handed on `max_steps` chunks of it: then it is ended with `end_episode`,
-/// not as aborted. With no `max_steps` only the model or another client ends
-/// it. An episode that already ended, if it is the newest that did, returns
-/// at once.
+/// not as aborted, by the first run of the episode to reach its limit only;
+/// the others wait for the end like any other. With no `max_steps` only the
+/// model or another client ends it. An episode that already ended, if it is
+/// the newest that did, returns at once.
 pub(crate) async fn run(
     reactor: &Reactor,
     joined: Option<Joined>,
@@ -601,17 +619,21 @@ pub(crate) async fn run(
     let mut reached = false;
     loop {
         if let Some(ended) = tracker.ended(id) {
-            return Ok(EpisodeResult::new(episode, ended, reached));
+            // Ended by the model, another client or another run.
+            return Ok(EpisodeResult::new(episode, ended, false));
         }
         let Some(steps) = tracker.steps(id) else {
             return Err(EpisodeError::NotRunning { id });
         };
         if !reached && max_steps.is_some_and(|max| steps >= max) {
             reached = true;
-            if let Some(ended) = end(reactor, joined.clone(), tracker, id, false).await? {
-                return Ok(EpisodeResult::new(episode, ended, true));
+            if tracker.claim_limit_close(id) {
+                if let Some(ended) = end(reactor, joined.clone(), tracker, id, false).await? {
+                    return Ok(EpisodeResult::new(episode, ended, true));
+                }
             }
-            // It ended meanwhile, by someone else: the tracker has heard how.
+            // Another run closes it, or it ended meanwhile by someone else:
+            // the tracker hears how.
             continue;
         }
         if reactor.status() != ReactorStatus::Ready {

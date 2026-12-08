@@ -225,8 +225,10 @@ class EpisodeResult:
             their way when the robot ended it.
         duration_ms: Milliseconds from its start to its end, on the runtime's
             clock.
-        reached_max_steps: Whether the robot ended it on its ``max_steps``-th
-            chunk, rather than the model or another client.
+        reached_max_steps: Whether this run ended it on its ``max_steps``-th
+            chunk, rather than the model, another client or another run of
+            the same episode; of several runs of one episode, only the one
+            whose ``end_episode`` ended it says so.
     """
 
     episode: Episode
