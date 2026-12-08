@@ -192,6 +192,14 @@ dir = "sdks/python"
 # Tests needing the compiled dylib skip themselves when it is absent.
 run = "uv run --group dev --locked pytest"
 
+[tasks."integration:runtime:start"]
+description = "[Testing] Start the local runtimes the SDK integration suites connect to directly (background; see integration-tests/README.md)"
+run = "scripts/local-runtime.sh start"
+
+[tasks."integration:runtime:stop"]
+description = "[Testing] Stop the local runtimes started by integration:runtime:start"
+run = "scripts/local-runtime.sh stop"
+
 [tasks."test:python:integration-tests"]
 description = "[Testing] Python SDK integration tests — real FFI client, real WebRTC, against a live model (needs INTEGRATION_TESTS_REACTOR_API_KEY)"
 dir = "sdks/python"

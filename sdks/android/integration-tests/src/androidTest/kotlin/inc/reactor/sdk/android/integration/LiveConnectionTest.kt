@@ -28,7 +28,7 @@ internal class LiveConnectionTest {
     @Test
     fun anApiKeyConnects() =
         runBlocking {
-            val reactor = Live.connected()
+            val reactor = Live.connected(url = Live.ownClientUrl)
             try {
                 Live.awaitReady(reactor)
                 assertNotNull(reactor.sessionId.value)
@@ -47,13 +47,13 @@ internal class LiveConnectionTest {
     @Test
     fun aSecondClientAdoptsTheSession() =
         runBlocking {
-            val first = Live.connected()
+            val first = Live.connected(url = Live.ownClientUrl)
             try {
                 Live.awaitReady(first)
                 val sessionId = first.sessionId.value
                 assertNotNull("the first client must have a session to adopt", sessionId)
 
-                val second = Live.connected(sessionId)
+                val second = Live.connected(sessionId, url = Live.ownClientUrl)
                 try {
                     Live.awaitReady(second)
                     assertEquals(
@@ -81,7 +81,7 @@ internal class LiveConnectionTest {
     @Test
     fun aClosedClientRefusesFurtherWork() =
         runBlocking {
-            val reactor = Live.connected()
+            val reactor = Live.connected(url = Live.ownClientUrl)
             Live.awaitReady(reactor)
             runCatching { reactor.disconnect() }
             reactor.close()

@@ -96,7 +96,11 @@ TEST_CASE("rapid connect, disconnect, connect ends up ready on a new session") {
   integration::paced_connect(r);
   REQUIRE(r.status() == reactor::Status::Ready);
   REQUIRE(r.session_id().has_value());
-  REQUIRE(r.session_id() != first_session);
+  // A local runtime reports one fixed session id, so ids are only compared
+  // against a platform, which gives every session its own.
+  if (!integration::LOCAL) {
+    REQUIRE(r.session_id() != first_session);
+  }
 }
 
 TEST_CASE("destroying the client while a command is in flight does not hang") {
