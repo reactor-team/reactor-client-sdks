@@ -665,3 +665,31 @@ async fn a_view_frame_with_no_stamp_in_its_metadata_arrives_without_one() {
 
     operator.disconnect().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_starts_over_joins_none_of_the_frames_of_the_one_before() {
+    let (operator, connection, _) = joined().await;
+    let joined = on_actions(&operator);
+    let mut model = Model::default();
+    operator.watch(["scene"]).await.unwrap();
+    for n in 0..3 {
+        model.emit(&connection, "scene", stamp(1_000_000, n));
+    }
+    model.arrive(&operator, 3);
+    connection.broadcast(model.actions(0, stamp(1_000_000, 1)));
+    let got = wait_for_actions(&joined, 1).await;
+    assert_eq!(got[0].frames.keys().collect::<Vec<_>>(), ["scene"]);
+
+    // The model starts over, and its clock with it: its first step observes
+    // a capture stamped as one of the session before, whose frame it never
+    // emitted.
+    let mut model = Model::default();
+    model.emit(&connection, "scene", stamp(1_000_000, 5));
+    connection.broadcast(model.actions(0, stamp(1_000_000, 1)));
+
+    let got = wait_for_actions(&joined, 2).await;
+    assert!(got[1].frames.is_empty(), "{:?}", got[1].frames.keys());
+    assert_eq!(got[1].missing, ["scene"]);
+
+    operator.disconnect().await;
+}

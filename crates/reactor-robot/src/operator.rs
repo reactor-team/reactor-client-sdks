@@ -426,6 +426,9 @@ struct Watching {
     views: HashMap<String, View>,
     /// The watched outputs that are no camera's view.
     outputs: Vec<String>,
+    /// The step of the newest actions joined, to tell a session that started
+    /// over, whose steps count from 0 again.
+    last_step: Option<u64>,
 }
 
 /// One watched camera's view, and its recent frames.
@@ -540,8 +543,19 @@ impl Frames {
 
     /// `actions`, with the frames of its observation out of each watched
     /// view's ring.
+    ///
+    /// A session that started over numbers its steps from 0 again and stamps
+    /// its captures anew: actions whose step is not past the newest joined
+    /// drop every view's frames first, so none of the session before joins
+    /// them.
     fn join(&self, actions: crate::actions::Actions) -> JoinedActions {
-        let watching = self.watching.lock().unwrap();
+        let mut watching = self.watching.lock().unwrap();
+        if watching.last_step.is_some_and(|last| actions.step <= last) {
+            for view in watching.views.values_mut() {
+                view.ring.clear();
+            }
+        }
+        watching.last_step = Some(actions.step);
         let (frames, missing) = join(
             actions.capture_time_us,
             watching

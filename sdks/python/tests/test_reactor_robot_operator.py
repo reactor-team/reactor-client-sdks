@@ -348,6 +348,66 @@ class TestActions:
 
         assert asyncio.run(run()) == []
 
+    def test_two_threads_dispatching_never_overlap_and_keep_the_order(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        inside = threading.Event()
+        release = threading.Event()
+        seen: list[int] = []
+        overlap: list[int] = []
+        running = threading.Lock()
+
+        def on_actions(actions: OperatorActions) -> None:
+            if not running.acquire(blocking=False):
+                overlap.append(actions.step)
+                return
+            try:
+                seen.append(actions.step)
+                if actions.step == 0:
+                    inside.set()
+                    release.wait(5)
+            finally:
+                running.release()
+
+        operator.on_actions(on_actions)
+        lib.deliver(0, {}, [])
+        lib.deliver(1, {}, [])
+        first = threading.Thread(target=operator.dispatch)
+        first.start()
+        assert inside.wait(5)
+        second = threading.Thread(target=operator.dispatch, kwargs={"timeout": 1.0})
+        second.start()
+        release.set()
+        first.join(5)
+        second.join(5)
+
+        assert overlap == []
+        assert seen == [0, 1]
+
+    def test_actions_queued_for_dispatch_never_run_after_close(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        seen: list[int] = []
+        operator.on_actions(lambda a: seen.append(a.step))
+        lib.deliver(0, {}, [])
+
+        operator.close()
+
+        assert operator.dispatch() == 0
+        assert seen == []
+
+    async def test_actions_queued_on_a_loop_never_run_after_close(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        seen: list[int] = []
+        operator.on_actions(lambda a: seen.append(a.step))
+        lib.deliver(0, {}, [])  # queued on this loop, not run yet
+
+        operator.close()
+        await asyncio.sleep(0.05)
+
+        assert seen == []
+
     def test_a_close_with_a_delivery_still_running_keeps_the_callback_alive(
         self, lib: FakeOperatorLib, operator: Operator
     ) -> None:
