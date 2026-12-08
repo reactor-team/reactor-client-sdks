@@ -1189,6 +1189,9 @@ impl Robot {
         self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().next_connection();
+        // Closed first, so a chunk the actions thread still holds for this
+        // connection cannot be offered once the queue is cleared.
+        self.actions.close_player();
         if let Some(executor) = self.executor.lock().unwrap().as_ref() {
             executor.clear();
         }

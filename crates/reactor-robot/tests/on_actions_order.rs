@@ -383,3 +383,44 @@ async fn execute_plays_the_rows_of_each_chunk_the_callback_gets_on_another_threa
     assert_eq!(robot.playback_stats().unwrap().stale, 1);
     robot.disconnect().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_still_queued_at_disconnect_is_never_played() {
+    let (robot, transport) = connected().await;
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let played = Arc::clone(&rows);
+    robot.execute(move |row| played.lock().unwrap().push((row.step(), row.index)));
+    // on_actions holds the actions thread on step 1, with step 2 queued
+    // behind it, while the robot disconnects.
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let calls = Arc::new(Calls::default());
+    let seen = Arc::clone(&calls);
+    robot.on_actions(move |a| {
+        if a.step == 1 {
+            entered_tx.send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+        }
+        seen.record(a, Duration::ZERO);
+    });
+    for step in [1, 2] {
+        let mut message = actions(step);
+        message["data"]["capture_time_us"] = json!(robot.clock().now_us());
+        transport.broadcast(message);
+    }
+    tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("on_actions must get step 1");
+
+    robot.disconnect().await;
+    release.send(()).unwrap();
+    wait_for("step 2 to reach on_actions", || calls.steps() == [1, 2]).await;
+
+    // The player is called before on_actions: step 2 was never offered.
+    assert_eq!(robot.playback_stats().unwrap().chunks, 1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let rows = rows.lock().unwrap().clone();
+    assert!(rows.iter().all(|(step, _)| *step == 1), "{rows:?}");
+}

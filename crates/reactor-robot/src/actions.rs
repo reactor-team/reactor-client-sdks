@@ -395,7 +395,7 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// thread ends when the core client is dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
-    player: Arc<Mutex<Option<ActionsCallback>>>,
+    player: Arc<Mutex<Player>>,
     stop_player: Arc<Mutex<Option<StopCallback>>>,
     episodes: Arc<EpisodeTracker>,
     pending: Arc<PendingCaptures>,
@@ -410,7 +410,7 @@ impl ActionsDelivery {
     /// [`std::thread::spawn`] does.
     pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
-        let player = Arc::new(Mutex::new(None));
+        let player = Arc::new(Mutex::new(Player::default()));
         let stop_player = Arc::new(Mutex::new(None));
         let episodes = Arc::new(EpisodeTracker::default());
         let pending = Arc::new(PendingCaptures::default());
@@ -456,7 +456,20 @@ impl ActionsDelivery {
     /// each chunk the callback is, right before it, so a slow callback never
     /// delays the playback ([`execute`](crate::execute)).
     pub fn set_player(&self, player: ActionsCallback) {
-        *self.player.lock().unwrap() = Some(player);
+        self.player.lock().unwrap().play = Some(player);
+    }
+
+    /// Stops handing chunks to the player until the session is ready again,
+    /// after it stopped being ready: for a disconnect the robot asked for.
+    ///
+    /// Once this returns, the player is offered no chunk, not even one this
+    /// thread already took for the connection that ends: a chunk being
+    /// handed on when it is called has been by then. The player is offered
+    /// chunks again after the next status that is not ready is followed by
+    /// one that is, so a ready status of the connection that ends, still
+    /// queued, does not reopen it.
+    pub fn close_player(&self) {
+        self.player.lock().unwrap().gate = Gate::Closed;
     }
 
     /// Sets what drops everything the player queued, called on this thread
@@ -473,8 +486,28 @@ pub type StopCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 /// What the actions thread hands each chunk to.
 struct Slots {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
-    player: Arc<Mutex<Option<ActionsCallback>>>,
+    player: Arc<Mutex<Player>>,
     stop_player: Arc<Mutex<Option<StopCallback>>>,
+}
+
+/// What plays the actions, and whether it may be offered a chunk now.
+#[derive(Default)]
+struct Player {
+    play: Option<ActionsCallback>,
+    gate: Gate,
+}
+
+/// Whether the player may be offered a chunk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Gate {
+    /// Every chunk is offered.
+    #[default]
+    Open,
+    /// [`ActionsDelivery::close_player`] closed it: no chunk is offered.
+    Closed,
+    /// Still closed, but the session stopped being ready since it was: the
+    /// next ready status opens it.
+    Rearmed,
 }
 
 /// Calls `callback` with `actions`, logging a panic instead of letting it end
@@ -500,14 +533,27 @@ fn deliver(
             ReactorEvent::Message(message) => message,
             ReactorEvent::StatusChanged(ReactorStatus::Ready) => {
                 ready = true;
+                let mut player = slots.player.lock().unwrap();
+                if player.gate == Gate::Rearmed {
+                    player.gate = Gate::Open;
+                }
                 continue;
             }
             ReactorEvent::StatusChanged(_) => {
                 // Only the loss of a session that was ready ends the captures
                 // sent on it and stops the executor: a status of its connect,
                 // read late, does neither.
-                if std::mem::take(&mut ready) {
+                let lost = std::mem::take(&mut ready);
+                if lost {
                     pending.disconnect();
+                }
+                {
+                    let mut player = slots.player.lock().unwrap();
+                    if player.gate == Gate::Closed {
+                        player.gate = Gate::Rearmed;
+                    }
+                }
+                if lost {
                     let stop = slots.stop_player.lock().unwrap().clone();
                     if let Some(stop) = stop {
                         stop();
@@ -535,12 +581,19 @@ fn deliver(
             }
             Some(Ok(PolicyMessage::Actions(actions))) => {
                 pending.answer(&actions);
+                // Called under the lock, so once close_player returns no chunk
+                // reaches the player until it is opened again.
+                let played = {
+                    let player = slots.player.lock().unwrap();
+                    match (&player.play, player.gate) {
+                        (Some(play), Gate::Open) => {
+                            play(actions.clone());
+                            true
+                        }
+                        _ => false,
+                    }
+                };
                 // Taken out of the lock, so the callback may set another.
-                let player = slots.player.lock().unwrap().clone();
-                let played = player.is_some();
-                if let Some(player) = player {
-                    player(actions.clone());
-                }
                 let current = slots.callback.lock().unwrap().clone();
                 let episode_id = actions.episode_id;
                 let taken = played || current.is_some();
@@ -637,6 +690,56 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(*seen.lock().unwrap(), ["play 7", "stop"]);
+    }
+
+    #[test]
+    fn a_closed_player_is_offered_nothing_until_a_new_connection_is_ready() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = ActionsDelivery::start(rx);
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let player = Arc::clone(&offered);
+        delivery.set_player(Arc::new(move |actions: Actions| {
+            player.lock().unwrap().push(actions.step);
+        }));
+        // The callback holds the actions thread on step 7, with step 8 queued
+        // behind it, while the robot disconnects.
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        delivery.set(Arc::new(move |actions: Actions| {
+            if actions.step == 7 {
+                entered_tx.send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+            }
+            seen_tx.send(actions.step).unwrap();
+        }));
+        let step = |step: u64| {
+            let mut message = actions();
+            message["data"]["step"] = json!(step);
+            ReactorEvent::Message(message)
+        };
+        let status = |status| ReactorEvent::StatusChanged(status);
+        let wait = std::time::Duration::from_secs(5);
+
+        tx.unbounded_send(step(7)).unwrap();
+        tx.unbounded_send(step(8)).unwrap();
+        entered.recv_timeout(wait).unwrap();
+        delivery.close_player();
+        release.send(()).unwrap();
+        // A ready status of the connection that ended does not reopen it.
+        tx.unbounded_send(status(ReactorStatus::Ready)).unwrap();
+        tx.unbounded_send(step(9)).unwrap();
+        tx.unbounded_send(status(ReactorStatus::Disconnected))
+            .unwrap();
+        tx.unbounded_send(status(ReactorStatus::Connecting))
+            .unwrap();
+        tx.unbounded_send(status(ReactorStatus::Ready)).unwrap();
+        tx.unbounded_send(step(10)).unwrap();
+
+        let steps: Vec<u64> = (0..4).map(|_| seen.recv_timeout(wait).unwrap()).collect();
+        assert_eq!(steps, [7, 8, 9, 10]);
+        assert_eq!(*offered.lock().unwrap(), [7, 10]);
     }
 
     fn with(field: &str, value: Value) -> Value {
