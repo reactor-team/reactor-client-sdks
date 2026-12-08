@@ -8,7 +8,7 @@
 //! acquisition so that two concurrent callers cannot both pass the guard.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::channel::{mpsc, oneshot};
@@ -357,6 +357,11 @@ pub struct Reactor {
     /// observes, sends no steps and so needs no data-channel chunking. Sticky
     /// for the reconnects that follow, like the mode itself.
     adopted_generation: std::sync::atomic::AtomicBool,
+    /// Held to read by a frame push bound to a connection
+    /// ([`Reactor::push_video_frame_of`]) for the whole handoff to the
+    /// transport, and to write while a new connection begins: a push of the
+    /// connection before is through, or refused, before the next one starts.
+    push_gate: RwLock<()>,
     dispatcher: Dispatcher,
     control: ControlCorrelator,
     data: DataCorrelator,
@@ -483,6 +488,7 @@ impl Reactor {
             message_times: MessageTimes::new(),
             generation: Mutex::new(options.generation),
             adopted_generation: std::sync::atomic::AtomicBool::new(false),
+            push_gate: RwLock::new(()),
             state: Mutex::new(State {
                 auto_resume_tracks: options.auto_resume_tracks,
                 sdp_max_attempts: options.sdp_poll.max_attempts,
@@ -598,8 +604,7 @@ impl Reactor {
         // Frames timed before this connection belong to no batch of it. Cleared
         // here, at the boundary, not when the reporter task first runs: the host
         // can push frames before that.
-        self.stage_times.begin_connection();
-        self.message_times.begin_connection();
+        self.begin_connection();
         self.dispatcher
             .dispatch(ReactorEvent::StatusChanged(ReactorStatus::Connecting));
 
@@ -760,8 +765,7 @@ impl Reactor {
             sid
         };
         // As in connect(): the previous connection's frames end here.
-        self.stage_times.begin_connection();
-        self.message_times.begin_connection();
+        self.begin_connection();
         self.dispatcher
             .dispatch(ReactorEvent::StatusChanged(ReactorStatus::Connecting));
         self.set_status(ReactorStatus::Waiting);
@@ -2023,6 +2027,48 @@ impl Reactor {
             capture_time_us,
         );
         self.submitted(track_name, started);
+    }
+
+    /// Starts the timing of a new connection, once every frame push bound to
+    /// the connection before ([`Reactor::push_video_frame_of`]) is through.
+    fn begin_connection(&self) {
+        let _gate = self.push_gate.write().unwrap();
+        self.stage_times.begin_connection();
+        self.message_times.begin_connection();
+    }
+
+    /// [`Reactor::push_video_frame_with_metadata_at`], for a frame of the
+    /// connection `connection` ([`Reactor::push_begin`]) only: once a newer
+    /// connection began, the frame is refused rather than sent into it.
+    /// Returns whether the frame was handed on.
+    ///
+    /// The check and the handoff to the transport happen together: a new
+    /// connection waits for a push already past the check to return, so a
+    /// frame of one session never reaches the next.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_video_frame_of(
+        &self,
+        connection: u64,
+        track_name: &str,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        user_data: &[u8],
+        capture_time_us: i64,
+    ) -> bool {
+        let _gate = self.push_gate.read().unwrap();
+        if self.push_begin() != connection {
+            return false;
+        }
+        self.push_video_frame_with_metadata_at(
+            track_name,
+            data,
+            width,
+            height,
+            user_data,
+            capture_time_us,
+        );
+        true
     }
 
     /// The connection a frame push belongs to, for a host binding to read as
@@ -4792,6 +4838,21 @@ mod tests {
 
         let current = reactor.push_begin();
         assert!(reactor.stage_times.take_from(current).unwrap().is_empty());
+    }
+
+    /// A push bound to a connection a newer one replaced is refused, and one
+    /// of the current connection goes through.
+    #[test]
+    fn a_push_of_a_connection_that_ended_is_refused() {
+        let reactor = make_reactor();
+        let first = reactor.push_begin();
+        reactor.begin_connection();
+        let second = reactor.push_begin();
+
+        assert!(!reactor.push_video_frame_of(first, "webcam", &[0; 16], 2, 2, &[], 1));
+        assert!(reactor.push_video_frame_of(second, "webcam", &[0; 16], 2, 2, &[], 2));
+        let stages = reactor.stage_times.take_from(second).unwrap();
+        assert_eq!(stages["webcam"][0].frames, 1);
     }
 
     /// A frame timed before `reconnect()` belongs to the old connection, and

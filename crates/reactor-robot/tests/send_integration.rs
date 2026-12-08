@@ -120,6 +120,10 @@ struct LoggingTransport {
     refuse_data: std::sync::atomic::AtomicBool,
     /// The largest data-channel message, when set lower than the default.
     max_bytes: std::sync::atomic::AtomicUsize,
+    /// Connections prepared so far: the first is 1.
+    prepared: std::sync::atomic::AtomicUsize,
+    /// For each frame encoded, in order, the connection it was encoded on.
+    encoded_on: Mutex<Vec<usize>>,
 }
 
 impl LoggingTransport {
@@ -133,6 +137,8 @@ impl LoggingTransport {
             unstalled: Condvar::new(),
             refuse_data: std::sync::atomic::AtomicBool::new(false),
             max_bytes: std::sync::atomic::AtomicUsize::new(0),
+            prepared: std::sync::atomic::AtomicUsize::new(0),
+            encoded_on: Mutex::default(),
         }
     }
 
@@ -147,6 +153,8 @@ impl LoggingTransport {
             stalled = self.unstalled.wait(stalled).unwrap();
         }
         drop(stalled);
+        let connection = self.prepared.load(std::sync::atomic::Ordering::SeqCst);
+        self.encoded_on.lock().unwrap().push(connection);
         self.frames.lock().unwrap().push(frame);
     }
 
@@ -166,6 +174,8 @@ impl PeerTransport for LoggingTransport {
         _: &[IceServer],
         _: &[TrackCapability],
     ) -> Result<PreparedOffer, CoreError> {
+        self.prepared
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(PreparedOffer {
             sdp_offer: "offer".into(),
             track_mapping: vec![],
@@ -582,4 +592,56 @@ async fn a_capture_with_a_state_is_refused_whole_when_joined_lists_no_observe() 
     })
     .await;
     assert!(transport.commands().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_on_its_way_as_the_robot_reconnects_never_reaches_the_new_session() {
+    let (robot, transport) = connected().await;
+    transport.stall(true);
+    let mut old = robot.capture();
+    old.frame("scene", Image::rgb8(W, H, &pixels(1))).unwrap();
+    let old_stamp = old.capture_time_us();
+    robot.send(old).unwrap();
+    // Let the camera's thread take the frame into the stalled encoder.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    robot.disconnect().await;
+    let reconnecting = tokio::spawn({
+        let robot = Arc::clone(&robot);
+        async move { robot.connect().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    transport.stall(false);
+    tokio::time::timeout(Duration::from_secs(5), reconnecting)
+        .await
+        .expect("connect() must not hang")
+        .unwrap()
+        .unwrap();
+
+    let mut new = robot.capture();
+    new.frame("scene", Image::rgb8(W, H, &pixels(2))).unwrap();
+    let new_stamp = new.capture_time_us();
+    robot.send(new).unwrap();
+    wait_for("the new capture's frame", || {
+        transport
+            .frames()
+            .iter()
+            .any(|f| f.capture_time_us == Some(new_stamp))
+    })
+    .await;
+
+    let frames = transport.frames();
+    let on = transport.encoded_on.lock().unwrap().clone();
+    let first_connection = 1;
+    for (frame, connection) in frames.iter().zip(&on) {
+        if frame.capture_time_us == Some(old_stamp) {
+            assert_eq!(
+                *connection, first_connection,
+                "the old frame reached a later session"
+            );
+        } else {
+            assert_eq!(frame.capture_time_us, Some(new_stamp));
+            assert!(*connection > first_connection);
+        }
+    }
 }
