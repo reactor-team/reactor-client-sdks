@@ -47,7 +47,7 @@ use std::time::Duration;
 
 use reactor_core::error::CoreError;
 use reactor_core::http::{
-    check_status, parse_retry_after_ms, AuthRequest, HttpRequest, HttpResponse, Method,
+    check_status, parse_retry_after_ms, same_origin, AuthRequest, HttpRequest, HttpResponse, Method,
 };
 use reactor_core::protocol::{API_ACCEPT_VERSION_HEADER, API_VERSION_HEADER, REACTOR_API_VERSION};
 use reactor_core::{SharedAuth, SharedHttp, SharedPlatform};
@@ -490,11 +490,12 @@ impl StepResults {
         format!("{}/sessions/{}/steps{rest}", self.api_url, self.session_id)
     }
 
-    /// GETs `url`, asking again while it is answered 202. The token goes
-    /// only to URLs under the API: a download URL of its own is signed.
+    /// GETs `url`, asking again while it is answered 202. The token and the
+    /// API-version headers go only to URLs with the API's scheme and
+    /// authority: a download URL elsewhere is signed, and gets neither.
     async fn get(&self, url: &str, step: Option<u64>) -> Result<HttpResponse, ResultsError> {
         let mut headers = Vec::new();
-        if url.starts_with(&self.api_url) {
+        if same_origin(url, &self.api_url) {
             headers.push((API_VERSION_HEADER.into(), REACTOR_API_VERSION.into()));
             headers.push((API_ACCEPT_VERSION_HEADER.into(), REACTOR_API_VERSION.into()));
             let request = AuthRequest::for_session(&self.session_id);

@@ -23,7 +23,9 @@ use reactor_core::http::{HttpClient, HttpRequest, HttpResponse, StaticAuth};
 use reactor_core::runtime::Platform;
 use reactor_core::BoxFut;
 use reactor_robot::export::{self, lerobot, mp4, ExportError, ExportOptions};
-use reactor_robot::results::{EpisodeRecording, ResultsError, StepResults, STEPS_DIR};
+use reactor_robot::results::{
+    EpisodeRecording, ResultsError, StepFileInfo, StepResults, STEPS_DIR,
+};
 use reactor_robot::EpisodeEnded;
 use serde_json::{json, Value};
 
@@ -310,6 +312,44 @@ fn an_episodes_steps_are_read_from_the_newest_back_and_stop_at_the_episode_befor
     assert!(asked.iter().all(|(_, headers)| headers
         .iter()
         .any(|(k, v)| k == "Authorization" && v == "Bearer token")));
+}
+
+/// The token goes only to URLs with the API's scheme and authority. A host
+/// whose name merely starts like the API's, or another host altogether, is
+/// sent neither the token nor the API-version headers, and is still read.
+#[test]
+fn a_download_url_on_another_authority_gets_no_credentials() {
+    let routes = Arc::new(StepRoutes::default());
+    let results = results(&routes);
+    for (url, credentials) in [
+        ("http://runtime.test.evil/inputs.mp4", false),
+        ("https://cdn.example.com/inputs.mp4?signature=x", false),
+        ("http://runtime.test/signed/inputs.mp4", true),
+    ] {
+        routes
+            .answers
+            .lock()
+            .unwrap()
+            .insert(url.into(), (200, b"frames".to_vec()));
+        let file = StepFileInfo {
+            name: "inputs.mp4".into(),
+            content_type: "video/mp4".into(),
+            size: 6,
+            url: Some(url.into()),
+        };
+        assert_eq!(block_on(results.file(1, &file)).unwrap(), b"frames");
+        let asked = routes.asked.lock().unwrap();
+        let (asked_url, headers) = asked.last().unwrap();
+        assert_eq!(asked_url, url);
+        assert_eq!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v == "Bearer token"),
+            credentials,
+            "{url}"
+        );
+        assert_eq!(!headers.is_empty(), credentials, "{url}");
+    }
 }
 
 #[test]
