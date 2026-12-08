@@ -103,7 +103,9 @@ fn episode_path(template: &str, episode: usize, video_key: &str) -> String {
 /// step. [`ExportError::Mismatch`] when the recordings' cameras differ, in
 /// their names or their pictures, or when a step has two state or action
 /// values that flatten to one name. The errors of
-/// [`camera_frames`](super::camera_frames), and [`ExportError::Io`] or
+/// [`camera_frames`](super::camera_frames). [`ExportError::Format`], before
+/// anything is written, when the rate is above [`mp4::MAX_FPS`]; and
+/// [`ExportError::Io`] or
 /// [`ExportError::Format`] when writing fails, which may leave part of the
 /// dataset written.
 pub fn write(
@@ -124,6 +126,8 @@ pub fn write(
         )));
     }
     let fps = options.fps.unwrap_or_else(|| median_fps(recordings)).max(1);
+    // Refused before anything is written, rather than at the first video.
+    mp4::timescale(fps).map_err(|e| ExportError::Format(e.to_string()))?;
 
     let mut videos: Vec<Vec<CameraFrames>> = Vec::with_capacity(recordings.len());
     for recording in recordings {
@@ -198,7 +202,8 @@ pub fn write(
             create_parent(&path)?;
             let samples: Vec<&[u8]> = camera.filled().iter().map(|s| s.data.as_slice()).collect();
             let track = &camera.track;
-            let file = mp4::write_video(track.width, track.height, &track.avcc, &samples, fps);
+            let file = mp4::write_video(track.width, track.height, &track.avcc, &samples, fps)
+                .map_err(|e| ExportError::Format(e.to_string()))?;
             fs::write(&path, file).map_err(io(&path))?;
         }
         episodes_meta.push(json!({"episode_index": e, "tasks": [task], "length": rows}));

@@ -224,6 +224,7 @@ fn scene_only() -> Vec<u8> {
         &[&scene.samples[0].data],
         30,
     )
+    .unwrap()
 }
 
 /// A session whose steps 1 and 2 ran in episode 1, 4 to 6 in episode 2,
@@ -436,6 +437,35 @@ fn floats(field: &Field) -> Vec<f32> {
         .collect()
 }
 
+/// A rate whose MP4 timescale does not fit in 32 bits is refused before
+/// anything is written; the highest one that fits is exported.
+#[test]
+fn a_rate_too_high_for_the_videos_is_refused_before_writing() {
+    let recording = TempDir::new("fps-src");
+    let recorded = record(&recording.0);
+    let options = |fps| ExportOptions {
+        fps: Some(fps),
+        robot_type: None,
+    };
+    let out = TempDir::new("fps-too-high");
+    let error = lerobot::write(
+        std::slice::from_ref(&recorded),
+        &out.0,
+        &options(mp4::MAX_FPS + 1),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ExportError::Format(_)), "{error}");
+    assert!(!out.0.exists(), "nothing is written");
+    let out = TempDir::new("fps-highest");
+    let exported = lerobot::write(
+        std::slice::from_ref(&recorded),
+        &out.0,
+        &options(mp4::MAX_FPS),
+    )
+    .unwrap();
+    assert_eq!(exported.fps, mp4::MAX_FPS);
+}
+
 #[test]
 fn a_recorded_episode_exports_to_a_lerobot_dataset() {
     let recording = TempDir::new("lerobot-src");
@@ -638,8 +668,8 @@ fn a_step_with_a_window_of_frames_is_refused() {
     let recorded = record(&recording.0);
     let tracks = mp4::read_video_tracks(&fixture("inputs-1.mp4")).unwrap();
     let frame = tracks[0].samples[0].data.as_slice();
-    let window = mp4::write_video(64, 48, &tracks[0].avcc, &[frame, frame], 30);
-    let scene_only = mp4::write_video(64, 48, &tracks[0].avcc, &[frame], 30);
+    let window = mp4::write_video(64, 48, &tracks[0].avcc, &[frame, frame], 30).unwrap();
+    let scene_only = mp4::write_video(64, 48, &tracks[0].avcc, &[frame], 30).unwrap();
     // Step 5 observed only the scene: its file holds the scene's window.
     let step_dir = recorded.step_dir(&recorded.steps[1]);
     fs::write(step_dir.join("inputs.mp4"), &window).unwrap();

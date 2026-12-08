@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-/// Why an MP4 file could not be read.
+/// Why an MP4 file could not be read or written.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct Mp4Error(pub String);
@@ -352,13 +352,40 @@ fn matrix() -> Vec<u8> {
 /// Ticks per frame in the files written: the timescale is `fps` times this.
 const TICKS_PER_FRAME: u32 = 1_000;
 
+/// The highest rate a written file can hold: its timescale, `fps` times
+/// [`TICKS_PER_FRAME`], is a 32-bit field.
+pub const MAX_FPS: u32 = u32::MAX / TICKS_PER_FRAME;
+
+/// The timescale of a file written at `fps` frames a second, 0 taken as 1.
+///
+/// # Errors
+///
+/// When `fps` is above [`MAX_FPS`], whose timescale does not fit in the
+/// file.
+pub fn timescale(fps: u32) -> Result<u32, Mp4Error> {
+    fps.max(1).checked_mul(TICKS_PER_FRAME).ok_or_else(|| {
+        error(format!(
+            "{fps} frames a second is too high for an MP4 timescale (at most {MAX_FPS})"
+        ))
+    })
+}
+
 /// An MP4 file of one H.264 track: `samples`, each a sync sample in the
 /// length-prefixed form of `avcc`, one after another at `fps` frames a
 /// second, `width` by `height`. The movie comes before the media, so the
 /// file plays while it downloads.
-pub fn write_video(width: u16, height: u16, avcc: &[u8], samples: &[&[u8]], fps: u32) -> Vec<u8> {
-    let fps = fps.max(1);
-    let timescale = fps * TICKS_PER_FRAME;
+///
+/// # Errors
+///
+/// As [`timescale`], when `fps` is above [`MAX_FPS`].
+pub fn write_video(
+    width: u16,
+    height: u16,
+    avcc: &[u8],
+    samples: &[&[u8]],
+    fps: u32,
+) -> Result<Vec<u8>, Mp4Error> {
+    let timescale = timescale(fps)?;
     let count = u32::try_from(samples.len()).expect("fewer than 2^32 samples");
     let duration = u64::from(count) * u64::from(TICKS_PER_FRAME);
     let media: usize = samples.iter().map(|s| s.len()).sum();
@@ -400,7 +427,7 @@ pub fn write_video(width: u16, height: u16, avcc: &[u8], samples: &[&[u8]], fps:
     for sample in samples {
         out.extend_from_slice(sample);
     }
-    out
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -563,7 +590,7 @@ mod tests {
     fn a_written_track_reads_back_sample_for_sample() {
         let samples = [sample(1, 10), sample(2, 300), sample(3, 1)];
         let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
-        let file = write_video(64, 48, &avcc(), &refs, 30);
+        let file = write_video(64, 48, &avcc(), &refs, 30).unwrap();
         assert_eq!(&file[4..8], b"ftyp");
         let tracks = read_video_tracks(&file).unwrap();
         assert_eq!(tracks.len(), 1);
@@ -573,6 +600,20 @@ mod tests {
         let read: Vec<&[u8]> = track.samples.iter().map(|s| s.data.as_slice()).collect();
         assert_eq!(read, refs);
         assert!(track.samples.iter().all(|s| s.sync));
+    }
+
+    #[test]
+    fn the_highest_rate_whose_timescale_fits_is_written_and_the_next_is_refused() {
+        let samples = [sample(1, 10)];
+        let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        assert_eq!(MAX_FPS, 4_294_967);
+        assert_eq!(timescale(MAX_FPS).unwrap(), 4_294_967_000);
+        let file = write_video(64, 48, &avcc(), &refs, MAX_FPS).unwrap();
+        assert_eq!(read_video_tracks(&file).unwrap()[0].samples.len(), 1);
+        for fps in [MAX_FPS + 1, 2_147_483_648, u32::MAX] {
+            assert!(timescale(fps).is_err(), "{fps}");
+            assert!(write_video(64, 48, &avcc(), &refs, fps).is_err(), "{fps}");
+        }
     }
 
     #[test]
