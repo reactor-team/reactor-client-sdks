@@ -378,9 +378,13 @@ impl Robot {
             self.reactor.status() == ReactorStatus::Ready
         })?;
         if self.config.mode == Mode::Stepped {
-            drop(guard);
             self.holds.sent();
+            // Submitted under the queues' lock, as a lost connection takes
+            // the queues before it clears the slot: the capture is either
+            // refused above or cleared with the connection, never left in the
+            // slot for the next one.
             let slotted = self.stepper.submit(capture);
+            drop(guard);
             if let Slotted::Replaced {
                 replaced_capture_time_us,
             } = slotted
