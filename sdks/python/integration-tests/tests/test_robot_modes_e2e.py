@@ -1,10 +1,13 @@
 """One robot script, the same assertions, in streamed and in stepped mode.
 
 `reactor_robot.Robot` end to end — real `libreactor_ffi`, real WebRTC —
-against the reference robot policy, `reactor/robot-echo` by default (override
-with `REACTOR_ROBOT_MODEL_NAME`), which must run both streamed and stepped
-sessions. The script is written once and run with ``mode="streamed"`` and
-with ``mode="stepped"``; nothing else changes between the two runs.
+against the reference robot policy, which must run both streamed and stepped
+sessions. CI runs it against a local runtime serving
+`integration-tests/robot-echo` (`REACTOR_ROBOT_API_URL`, the runtime version
+pinned in its `reactor.yaml`); pointed at a platform instead, the model is
+`reactor/robot-echo` unless `REACTOR_ROBOT_MODEL_NAME` names another. The
+script is written once and run with ``mode="streamed"`` and with
+``mode="stepped"``; nothing else changes between the two runs.
 
 How a capture reaches the model differs. Streamed, its frame travels as video
 with the stamp beside it, its state as an `observe` message, and the model
