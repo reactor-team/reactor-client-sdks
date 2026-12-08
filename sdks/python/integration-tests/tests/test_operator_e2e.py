@@ -34,7 +34,7 @@ import asyncio
 import os
 from typing import Any
 
-from conftest import API_KEY, API_URL, LOCAL, pace_session_create, wait_until
+from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
 
 from reactor_robot import MediaReceived, Operator, OperatorActions, Robot
 from reactor_sdk._auth import fetch_jwt
@@ -59,16 +59,16 @@ def _operator_token(session_id: str) -> str | None:
     if LOCAL:
         return None
     assert API_KEY is not None
-    return fetch_jwt(API_KEY, API_URL, sessions=[session_id])
+    return fetch_jwt(API_KEY, ROBOT_API_URL, sessions=[session_id])
 
 
 async def test_the_operator_gets_each_step_joined_to_the_frame_it_observed() -> None:
-    await pace_session_create()
+    await pace_session_create(ROBOT_API_URL)
     robot = await asyncio.to_thread(
         Robot.connect,
         MODEL_NAME,
         API_KEY,
-        api_url=API_URL,
+        api_url=ROBOT_API_URL,
         local=LOCAL,
         cameras=[CAMERA],
     )
@@ -95,7 +95,7 @@ async def test_the_operator_gets_each_step_joined_to_the_frame_it_observed() -> 
             assert session_id, "a connected robot has a session"
             token = await asyncio.to_thread(_operator_token, session_id)
             operator = await asyncio.to_thread(
-                Operator.connect, session_id, token, api_url=API_URL, local=LOCAL
+                Operator.connect, session_id, token, api_url=ROBOT_API_URL, local=LOCAL
             )
             actions = operator.actions(maxsize=WANTED_ACTIONS * 2)
             watched = await asyncio.to_thread(operator.watch, [CAMERA])
