@@ -375,9 +375,14 @@ ROBOT_EPISODE_RUN_FUNCTIONS = (
     "reactor_robot_camera",
     "reactor_robot_state",
     "reactor_robot_set",
+    "reactor_robot_set_begin",
+    "reactor_robot_set_wait",
+    "reactor_robot_set_cancel",
+    "reactor_robot_set_free",
     "reactor_robot_start",
     "reactor_robot_stop",
     "reactor_robot_run_stats",
+    "reactor_robot_run_wait",
 )
 
 #: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_ffi.h).
@@ -578,6 +583,23 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     ]
     lib.reactor_robot_set.restype = ctypes.c_int
     lib.reactor_robot_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p, error_out]
+    lib.reactor_robot_set_begin.restype = ctypes.c_int
+    lib.reactor_robot_set_begin.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_char_p,  # fields_json
+        ctypes.POINTER(ctypes.c_void_p),  # set_out (free with reactor_robot_set_free)
+        error_out,
+    ]
+    lib.reactor_robot_set_wait.restype = ctypes.c_int
+    lib.reactor_robot_set_wait.argtypes = [
+        ctypes.c_void_p,  # set
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
+        error_out,
+    ]
+    lib.reactor_robot_set_cancel.restype = None
+    lib.reactor_robot_set_cancel.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_set_free.restype = None
+    lib.reactor_robot_set_free.argtypes = [ctypes.c_void_p]
     lib.reactor_robot_start.restype = ctypes.c_int
     lib.reactor_robot_start.argtypes = [
         ctypes.c_void_p,  # robot
@@ -590,6 +612,12 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     lib.reactor_robot_run_stats.argtypes = [
         ctypes.c_void_p,  # robot
         ctypes.POINTER(ctypes.c_void_p),  # stats_json_out (free with reactor_free_string)
+        error_out,
+    ]
+    lib.reactor_robot_run_wait.restype = ctypes.c_int
+    lib.reactor_robot_run_wait.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
         error_out,
     ]
 

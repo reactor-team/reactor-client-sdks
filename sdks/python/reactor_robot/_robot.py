@@ -56,6 +56,13 @@ _UNSET: Any = object()
 #: run again, in seconds.
 _RUN_POLL_S = 0.05
 
+#: How long the set thread waits on a set before it looks whether the robot
+#: closed meanwhile, in milliseconds.
+_SET_POLL_MS = 100
+
+#: Ends the set thread, queued behind the sets before it.
+_STOP_SETS: Any = object()
+
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -1135,8 +1142,9 @@ class Robot:
         self._readers: dict[str, CameraReader] = {}
         self._state: StateReader | None = None
         self._fields: dict[str, Any] = {}
-        # Connected sets, in call order, for one thread to send one at a time.
-        self._sets: queue.SimpleQueue[tuple[bytes, RobotFuture[None]]] = queue.SimpleQueue()
+        # Connected sets, in call order, for one thread to send one at a time;
+        # ended by `_STOP_SETS`.
+        self._sets: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._set_worker: threading.Thread | None = None
         # The C readers handed to the library, kept until it lets them go.
         self._native_readers: list[Any] = []
@@ -1284,24 +1292,38 @@ class Robot:
             _check(lib, status, error)
             if not handle.value:
                 raise RobotError(_ffi.ROBOT_CORE_ERROR, "connect returned no robot")
-            if not self._attach(lib, handle.value, future):
+            attached, late = self._attach(lib, handle.value, future, fields)
+            if not attached:
                 raise concurrent.futures.CancelledError()
-            self._set_late(lib, fields)
+            if late is not None:
+                try:
+                    late.result()
+                except Exception:
+                    self.close()
+                    raise
             if not future._resolve(self):
                 # Cancelled just as it attached: this connect's robot only.
                 self._detach(handle.value)
         except Exception as error:
             future._fail(error)
 
-    def _attach(self, lib: Any, handle: int, future: RobotFuture[Robot]) -> bool:
+    def _attach(
+        self, lib: Any, handle: int, future: RobotFuture[Robot], sent: dict[str, Any]
+    ) -> tuple[bool, RobotFuture[None] | None]:
         """Take the connected robot `handle` of `lib` for the connect `future`,
         route its actions, and hand it the readers registered; False, with the
         handle released, when that connect is no longer this robot's, because
-        it was cancelled or closed and maybe followed by another."""
+        it was cancelled or closed and maybe followed by another.
+
+        The fields given to `set` while it connected, after its connect read
+        them as `sent`, are queued in the same critical section the handle is
+        taken in, so every `set` after it goes after them; their future comes
+        back with True, None when there are none."""
         status = lib.reactor_robot_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
         if status != _ffi.ROBOT_OK:
             lib.reactor_robot_destroy(ctypes.c_void_p(handle))
             raise RobotError(status, "could not set the actions callback")
+        late: RobotFuture[None] | None = None
         with self._lock:
             current = self._connecting is future and not future.cancelled()
             if current:
@@ -1315,9 +1337,15 @@ class Robot:
                     raise
                 self._lib = lib
                 self._handle = handle
+                late_fields = {
+                    k: v for k, v in self._fields.items() if k not in sent or sent[k] != v
+                }
+                if late_fields:
+                    late = RobotFuture()
+                    self._queue_set(json.dumps(late_fields).encode(), late)
         if not current:
             lib.reactor_robot_destroy(ctypes.c_void_p(handle))
-        return current
+        return current, late
 
     def _detach(self, handle: int) -> None:
         """Release `handle` if it is still the robot's, leaving any other alone."""
@@ -1325,23 +1353,9 @@ class Robot:
             if self._handle != handle:
                 return
             self._handle = None
+            worker = self._take_set_worker()
         self._release(self._lib, handle)
-
-    def _set_late(self, lib: Any, sent: dict[str, Any]) -> None:
-        """Set the fields given to `set` while the robot connected, after its
-        connect read them; a failure closes the robot."""
-        with self._lock:
-            late = {k: v for k, v in self._fields.items() if k not in sent or sent[k] != v}
-            handle = self._handle
-            if not late or handle is None:
-                return
-            error = ctypes.c_void_p()
-            status = lib.reactor_robot_set(
-                ctypes.c_void_p(handle), json.dumps(late).encode(), ctypes.byref(error)
-            )
-        if status != _ffi.ROBOT_OK:
-            self.close()
-        _check(lib, status, error)
+        self._end_set_worker(worker)
 
     def _give_camera(self, lib: Any, handle: int, name: str, reader: CameraReader) -> None:
         """Hand the library the reader of camera `name`; under `_lock`."""
@@ -2001,7 +2015,10 @@ class Robot:
         published. While connected, those given here are also set now, on the
         robot's set thread, one call after another in the order they were
         made: the future ends once the model took them. While not, it ends at
-        once, and they wait for the connect.
+        once, and they wait for the connect. Cancelling the future cancels the
+        set: it stops waiting at once, and no field after the one on its way
+        is sent; the fields stay kept. A set the robot closes under settles
+        as one while not connected.
 
         The future fails with:
             RobotError: The robot's role may not set a field, as for one the
@@ -2015,54 +2032,111 @@ class Robot:
         """
         encoded = json.dumps(fields).encode()
         future: RobotFuture[None] = RobotFuture()
+        # Recorded and queued in one critical section, so the order of the
+        # queue is the order the fields were recorded in, and the model ends
+        # with the value `fields` holds.
         with self._lock:
             self._fields.update(fields)
-            connected = self._handle is not None
-        if not connected or not fields:
-            future._resolve(None)
-            return future
-        # One thread sends them in call order, so the model ends with the
-        # value of the last call.
-        with self._lock:
-            self._sets.put((encoded, future))
-            if self._set_worker is None:
-                self._set_worker = threading.Thread(
-                    target=Robot._send_sets,
-                    args=(weakref.ref(self), self._sets),
-                    name="reactor-robot-set",
-                    daemon=True,
-                )
-                self._set_worker.start()
+            if self._handle is not None and fields:
+                self._queue_set(encoded, future)
+                return future
+        future._resolve(None)
         return future
 
+    def _queue_set(self, encoded: bytes, future: RobotFuture[None]) -> None:
+        """Queue a connected set for the set thread, started if need be;
+        under `_lock`. One thread sends them in the order they were queued."""
+        self._sets.put((encoded, future))
+        if self._set_worker is None:
+            self._set_worker = threading.Thread(
+                target=Robot._send_sets,
+                args=(weakref.ref(self), self._sets),
+                name="reactor-robot-set",
+                daemon=True,
+            )
+            self._set_worker.start()
+
+    def _take_set_worker(self) -> tuple[threading.Thread, queue.SimpleQueue[Any]] | None:
+        """Take the set thread and its queue from the robot, for
+        `_end_set_worker`; under `_lock`. A later set starts another."""
+        if self._set_worker is None:
+            return None
+        taken = (self._set_worker, self._sets)
+        self._set_worker = None
+        self._sets = queue.SimpleQueue()
+        return taken
+
     @staticmethod
-    def _send_sets(
-        robot: weakref.ref[Robot], sets: queue.SimpleQueue[tuple[bytes, RobotFuture[None]]]
-    ) -> None:
-        """The set thread: each connected set in call order. Holds the robot
-        only while it sends, so a robot no longer used can still be freed."""
+    def _end_set_worker(taken: tuple[threading.Thread, queue.SimpleQueue[Any]] | None) -> None:
+        """End the set thread `taken`, once the sets queued before are settled,
+        and wait for it; outside `_lock`, which a set takes."""
+        if taken is None:
+            return
+        worker, sets = taken
+        sets.put(_STOP_SETS)
+        if worker is not threading.current_thread():
+            worker.join()
+
+    @staticmethod
+    def _send_sets(robot: weakref.ref[Robot], sets: queue.SimpleQueue[Any]) -> None:
+        """The set thread: each connected set in call order, until
+        `_STOP_SETS`. Holds the robot only while it sends, so a robot no
+        longer used can still be freed."""
         while True:
-            encoded, future = sets.get()
+            item = sets.get()
+            if item is _STOP_SETS:
+                return
+            encoded, future = item
             alive = robot()
             if alive is None:
-                return
+                future._resolve(None)
+                continue
             alive._run_set(encoded, future)
             del alive
 
     def _run_set(self, encoded: bytes, future: RobotFuture[None]) -> None:
+        """Send one connected set and settle its future: on a cancel, the
+        native set is cancelled, and sends no field after the one on its way.
+        One closed meanwhile, or before its turn, settles as a set while not
+        connected does: its fields wait for the next connect."""
+        if future.done():
+            return  # cancelled before its turn
         try:
             lib = self._lib
+            pending = ctypes.c_void_p()
             error = ctypes.c_void_p()
-            # Held across the call, as close() frees the handle under it.
             with self._lock:
                 handle = self._handle
                 if handle is None:
-                    # Closed since: the fields wait for the next connect.
                     future._resolve(None)
                     return
-                status = lib.reactor_robot_set(
-                    ctypes.c_void_p(handle), encoded, ctypes.byref(error)
+                status = lib.reactor_robot_set_begin(
+                    ctypes.c_void_p(handle), encoded, ctypes.byref(pending), ctypes.byref(error)
                 )
+            _check(lib, status, error)
+            native = ctypes.c_void_p(pending.value)
+            try:
+                future._on_cancel(lambda: lib.reactor_robot_set_cancel(native))
+                while True:
+                    error = ctypes.c_void_p()
+                    status = lib.reactor_robot_set_wait(
+                        native, ctypes.c_int64(_SET_POLL_MS), ctypes.byref(error)
+                    )
+                    if status != _ffi.ROBOT_PENDING:
+                        break
+                    _check(lib, _ffi.ROBOT_OK, error)
+                    if self._handle != handle:
+                        # Closed while it waits: nothing answers it any more.
+                        lib.reactor_robot_set_cancel(native)
+            finally:
+                future._on_cancel(None)
+                lib.reactor_robot_set_free(native)
+            if status == _ffi.ROBOT_CANCELLED:
+                _check(lib, _ffi.ROBOT_OK, error)
+                # Cancelled by its caller, it is cancelled already; by a close,
+                # its fields wait for the next connect.
+                future._resolve(None)
+                return
             _check(lib, status, error)
             future._resolve(None)
         except Exception as error:
@@ -2151,26 +2225,49 @@ class Robot:
             The errors of `connect` and `start`, and KeyboardInterrupt.
         """
         opened = self._handle is None
-        if opened:
-            self.connect().result()
+        # Kept, so Ctrl-C while it connects cancels it: a connect that goes on
+        # could attach a session after run() is gone.
+        connecting = self.connect() if opened else None
         stats: RunStats | None = None
         try:
+            if connecting is not None:
+                connecting.result()
             self.start(hz)
-            try:
-                while True:
-                    current = self.run_stats
-                    if current is None:
-                        return stats
-                    stats = current
-                    if not stats.running:
-                        return stats
-                    self.dispatch(timeout=_RUN_POLL_S)
-            except KeyboardInterrupt:
-                self.stop()
-                raise
+            while True:
+                current = self.run_stats
+                if current is None:
+                    return stats
+                stats = current
+                if self._run_exited():
+                    # Read again once the loop left its last tick: its
+                    # counters are final only now.
+                    return self.run_stats or stats
+                self.dispatch(timeout=_RUN_POLL_S)
+        except KeyboardInterrupt:
+            if connecting is not None:
+                connecting.cancel()
+            self.stop()
+            raise
         finally:
             if opened:
                 self.close()
+
+    def _run_exited(self) -> bool:
+        """Whether the robot's newest run has ended: its loop left its last
+        tick, not only was asked to stop. True once the robot is closed."""
+        lib = self._lib
+        error = ctypes.c_void_p()
+        with self._lock:
+            if self._handle is None:
+                return True
+            status = lib.reactor_robot_run_wait(
+                ctypes.c_void_p(self._handle), ctypes.c_int64(0), ctypes.byref(error)
+            )
+        if status == _ffi.ROBOT_PENDING:
+            _check(lib, _ffi.ROBOT_OK, error)
+            return False
+        _check(lib, status, error)
+        return True
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
         """Run the actions callbacks waiting for a thread, on this one.
@@ -2257,9 +2354,12 @@ class Robot:
             # A connect still running sees it is no longer this robot's, and
             # releases only what it connected itself.
             connecting, self._connecting = self._connecting, None
+            # Ended below, once the sets queued before it are settled.
+            worker = self._take_set_worker()
         if connecting is not None:
             connecting.cancel()
         if handle is None:
+            self._end_set_worker(worker)
             return
         # Actions queued for a thread or a loop and not run yet are dropped;
         # a callback already running finishes.
@@ -2270,6 +2370,7 @@ class Robot:
             except queue.Empty:
                 break
         self._release(self._lib, handle)
+        self._end_set_worker(worker)
         # The library hands back no outcome once destroyed: the waits still
         # open end here.
         with self._waiting_lock:
