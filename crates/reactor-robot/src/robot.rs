@@ -33,7 +33,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use futures::future::{select, Either};
+use futures::channel::oneshot;
+use futures::future::{select, BoxFuture, Either, FutureExt, Shared};
 use reactor_core::backoff::PollConfig;
 use reactor_core::error::CoreError;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
@@ -186,7 +187,14 @@ pub struct Robot {
     registry: Mutex<Registry>,
     /// The run [`Robot::start`] started last.
     run: Mutex<Option<RunHandle>>,
+    /// Resolves once every send of fields that took its turn so far is done:
+    /// fields reach the model in the order they were set.
+    set_turns: Mutex<SetTurn>,
 }
+
+/// What resolves once a send of fields may go: when every one that took its
+/// turn before it is done.
+type SetTurn = Shared<BoxFuture<'static, ()>>;
 
 /// The clock offset of the current connection, and which connection that is.
 #[derive(Default)]
@@ -230,6 +238,7 @@ impl Robot {
             last_session: Mutex::new(None),
             registry: Mutex::new(Registry::new()),
             run: Mutex::new(None),
+            set_turns: Mutex::new(futures::future::ready(()).boxed().shared()),
         }
     }
 
@@ -447,6 +456,16 @@ impl Robot {
     /// given here are also sent now, in order, one after the other; while
     /// not, the future ends at once and they wait for the connect.
     ///
+    /// Sends reach the model in the order the calls were made, after the
+    /// fields a connect sends: each waits until the ones called before it
+    /// are done, or dropped. So the model ends with the value of the last
+    /// call, as [`Robot::fields`] does. A future kept but never driven holds
+    /// up the sets called after it.
+    ///
+    /// Cancelling the future stops it at once: a field whose command is on
+    /// its way is not waited for, nor rolled back, and no field after it is
+    /// sent. The fields stay recorded for the next connect.
+    ///
     /// # Errors
     ///
     /// [`SetError::EmptyName`] for a field with no name, and nothing is
@@ -459,15 +478,43 @@ impl Robot {
         I: IntoIterator<Item = (K, Value)>,
         K: Into<String>,
     {
-        let recorded = self.registry.lock().unwrap().set(fields);
+        // Recorded, and given its turn, in one critical section with the
+        // connect's snapshot of the fields: a set either is in that
+        // snapshot, or goes after it.
+        let ticket = {
+            let mut registry = self.registry.lock().unwrap();
+            registry.set(fields).map(|fields| {
+                self.joined()
+                    .map(|joined| (fields, joined, self.take_set_turn()))
+            })
+        };
         let robot = Arc::clone(self);
-        RobotFuture::new(move |_cancel| async move {
-            let fields = recorded?;
-            match robot.joined() {
-                Some(joined) => robot.send_fields(joined, fields).await,
-                None => Ok(()),
+        RobotFuture::new(move |cancel| async move {
+            let Some((fields, joined, (turn, _done))) = ticket? else {
+                return Ok(());
+            };
+            if let Either::Left(_) = select(cancel.cancelled(), turn).await {
+                return Err(FutureError::Cancelled.into());
             }
+            robot.send_fields(joined, fields, &cancel).await
         })
+    }
+
+    /// Takes the next turn to send fields: returns what resolves once every
+    /// send that took a turn before is done, and what marks this one done
+    /// once dropped. Taken under the registry's lock.
+    fn take_set_turn(&self) -> (SetTurn, oneshot::Sender<()>) {
+        let (done, finished) = oneshot::channel::<()>();
+        let mut turns = self.set_turns.lock().unwrap();
+        let before = turns.clone();
+        let after = before.clone();
+        *turns = async move {
+            after.await;
+            let _ = finished.await;
+        }
+        .boxed()
+        .shared();
+        (before, done)
     }
 
     /// The fields set with [`Robot::set`], in the order each was first set,
@@ -476,22 +523,29 @@ impl Robot {
         self.registry.lock().unwrap().fields()
     }
 
-    /// Sends `fields`, one after the other, as `joined` lets the robot.
+    /// Sends `fields`, one after the other, as `joined` lets the robot,
+    /// until `cancel` is: then it stops waiting at once, and sends no field
+    /// after the one in flight.
     async fn send_fields(
         &self,
         joined: Joined,
         fields: Vec<(String, Value)>,
+        cancel: &CancelToken,
     ) -> Result<(), SetError> {
         for (field, value) in fields {
+            if cancel.is_cancelled() {
+                return Err(FutureError::Cancelled.into());
+            }
             let data = set_data(&field, &value);
-            send_allowed(
-                &self.reactor,
-                Some(joined.clone()),
-                &set_command(&field),
-                data,
-            )
-            .await
-            .map_err(|source| SetError::Command { field, source })?;
+            let command = set_command(&field);
+            let send = send_allowed(&self.reactor, Some(joined.clone()), &command, data);
+            futures::pin_mut!(send);
+            match select(cancel.cancelled(), send).await {
+                Either::Left(_) => return Err(FutureError::Cancelled.into()),
+                Either::Right((sent, _)) => {
+                    sent.map_err(|source| SetError::Command { field, source })?;
+                }
+            }
         }
         Ok(())
     }
@@ -1084,19 +1138,25 @@ impl Robot {
     /// Joins, checks the cameras with a reader, sends the fields set, and
     /// publishes the cameras.
     ///
-    /// The robot's `joined` is kept as soon as the model answers, so a field
-    /// set meanwhile is sent by [`Robot::set`] itself if this already read
-    /// the fields: none is left out.
+    /// The robot's `joined` is kept, and the fields read, in one critical
+    /// section with [`Robot::set`]'s: a field set meanwhile is either in what
+    /// this sends, or sent by [`Robot::set`] after it, never before. None is
+    /// left out, and the model ends with the newest value.
     async fn join_and_publish(&self) -> Result<(Joined, Vec<String>), RobotError> {
         let joined = join(&self.reactor, ROBOT_ROLE).await?;
-        *self.joined.lock().unwrap() = Some(joined.clone());
         let tracks = self.reactor.tracks();
-        let cameras = select_cameras(&tracks, &self.config.cameras)?;
-        let checked = self
-            .registry
-            .lock()
-            .unwrap()
-            .check_cameras(&video_inputs(&tracks), &cameras);
+        let (checked, fields, turn) = {
+            let registry = self.registry.lock().unwrap();
+            *self.joined.lock().unwrap() = Some(joined.clone());
+            let cameras = select_cameras(&tracks, &self.config.cameras);
+            let checked = cameras.map(|cameras| {
+                let checked = registry.check_cameras(&video_inputs(&tracks), &cameras);
+                (cameras, checked)
+            });
+            (checked, registry.fields(), self.take_set_turn())
+        };
+        let (turn, _done) = turn;
+        let (cameras, checked) = checked?;
         checked.map_err(|mismatch| match mismatch {
             CameraMismatch::Unknown { camera, available } => {
                 RobotError::UnknownCamera { camera, available }
@@ -1105,8 +1165,9 @@ impl Robot {
                 RobotError::CameraNotPublished { camera, published }
             }
         })?;
-        let fields = self.fields();
-        self.send_fields(joined.clone(), fields).await?;
+        turn.await;
+        self.send_fields(joined.clone(), fields, &CancelToken::new())
+            .await?;
         for camera in &cameras {
             self.reactor.publish_track(camera).await?;
         }

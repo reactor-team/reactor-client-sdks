@@ -33,7 +33,7 @@ use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    CameraFrame, CommandError, Robot, RobotConfig, RobotError, RunError, SetError,
+    CameraFrame, CommandError, FutureError, Robot, RobotConfig, RobotError, RunError, SetError,
 };
 use serde_json::{json, Value};
 
@@ -99,11 +99,37 @@ struct Connection {
     log: Mutex<Vec<String>>,
     /// The stamp of each frame the encoder took, by camera.
     frames: Mutex<Vec<(String, i64)>>,
+    /// The command whose next answer is held until [`Connection::release`].
+    hold: Mutex<Option<String>>,
+    /// The answer held, by its request id.
+    held: Mutex<Option<(String, Option<data_server_message::Payload>)>>,
 }
 
 impl Connection {
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+
+    /// Holds the model's answer to the next `command`, until released.
+    fn hold(&self, command: &str) {
+        *self.hold.lock().unwrap() = Some(command.to_string());
+    }
+
+    /// Sends the answer held, if any.
+    fn release(&self) {
+        if let Some((request_id, reply)) = self.held.lock().unwrap().take() {
+            self.respond(request_id, reply);
+        }
+    }
+
+    /// Waits until `entry` reached the model.
+    async fn reached(&self, entry: &str) {
+        within(async {
+            while !self.log().iter().any(|e| e == entry) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
     }
 
     fn respond(&self, request_id: String, payload: Option<data_server_message::Payload>) {
@@ -174,6 +200,13 @@ impl PeerTransport for Connection {
             }
             _ => None,
         };
+        let mut hold = self.hold.lock().unwrap();
+        if hold.as_deref() == Some(kind) {
+            hold.take();
+            *self.held.lock().unwrap() = Some((message.request_id, reply));
+            return Ok(());
+        }
+        drop(hold);
         self.respond(message.request_id, reply);
         Ok(())
     }
@@ -248,6 +281,8 @@ fn robot(config: RobotConfig) -> (Arc<Robot>, Arc<Connection>) {
         events: tx,
         log: Mutex::default(),
         frames: Mutex::default(),
+        hold: Mutex::default(),
+        held: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(Runtime) as SharedHttp,
@@ -439,5 +474,114 @@ async fn the_registered_readers_are_what_a_run_reads() {
         robot.start(Some(100.0)),
         Err(RunError::UnknownCamera { camera, .. }) if camera == "elbow"
     ));
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_sets_reach_the_model_in_the_order_they_were_called() {
+    let (robot, connection) = robot(config());
+    within(robot.connect()).await.unwrap();
+    connection.hold("set_task");
+    let first = robot.set([("task", json!("pick"))]);
+    let second = robot.set([("speed", json!(1.0))]);
+    let third = robot.set([("task", json!("place"))]);
+    // Driven last to first: the order of the calls is what counts.
+    let third = tokio::spawn(third);
+    let second = tokio::spawn(second);
+    let first = tokio::spawn(first);
+    connection.reached(r#"set_task {"task":"pick"}"#).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        connection.log().last().unwrap(),
+        r#"set_task {"task":"pick"}"#,
+        "no set goes before the one called first is done"
+    );
+
+    connection.release();
+    for set in [first, second, third] {
+        within(set).await.unwrap().unwrap();
+    }
+    let sets: Vec<String> = connection
+        .log()
+        .into_iter()
+        .filter(|e| e.starts_with("set_"))
+        .collect();
+    assert_eq!(
+        sets,
+        [
+            r#"set_task {"task":"pick"}"#,
+            r#"set_speed {"speed":1.0}"#,
+            r#"set_task {"task":"place"}"#,
+        ]
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_racing_the_connect_goes_after_the_fields_the_connect_sends() {
+    let (robot, connection) = robot(config());
+    within(robot.set([("speed", json!(0.5)), ("task", json!("pick"))]))
+        .await
+        .unwrap();
+    connection.hold("set_speed");
+    let connecting = tokio::spawn(robot.connect());
+    // The connect read the fields, and holds on the first of them.
+    connection.reached(r#"set_speed {"speed":0.5}"#).await;
+    let racing = tokio::spawn(robot.set([("task", json!("place"))]));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    connection.release();
+    within(connecting).await.unwrap().unwrap();
+    within(racing).await.unwrap().unwrap();
+    let sets: Vec<String> = connection
+        .log()
+        .into_iter()
+        .filter(|e| e.starts_with("set_"))
+        .collect();
+    assert_eq!(
+        sets,
+        [
+            r#"set_speed {"speed":0.5}"#,
+            r#"set_task {"task":"pick"}"#,
+            r#"set_task {"task":"place"}"#,
+        ],
+        "the connect sends what it read, then the set: the model ends with the newest value"
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_set_ends_its_wait_and_sends_no_field_after_the_one_in_flight() {
+    let (robot, connection) = robot(config());
+    within(robot.connect()).await.unwrap();
+    connection.hold("set_task");
+    let set = robot.set([("task", json!("pick")), ("speed", json!(1.0))]);
+    let cancel = set.cancel_token();
+    let setting = tokio::spawn(set);
+    connection.reached(r#"set_task {"task":"pick"}"#).await;
+
+    cancel.cancel();
+    let outcome = within(setting).await.unwrap();
+    assert!(
+        matches!(outcome, Err(SetError::Future(FutureError::Cancelled))),
+        "{outcome:?}"
+    );
+    connection.release();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        connection.log().iter().all(|e| !e.starts_with("set_speed")),
+        "{:?}",
+        connection.log()
+    );
+    assert_eq!(
+        robot.fields(),
+        [
+            ("task".to_string(), json!("pick")),
+            ("speed".to_string(), json!(1.0)),
+        ],
+        "the fields stay recorded"
+    );
+    // The next set goes once the cancelled one is done.
+    within(robot.set([("speed", json!(2.0))])).await.unwrap();
     robot.disconnect().await;
 }
