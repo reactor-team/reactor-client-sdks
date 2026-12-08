@@ -210,6 +210,15 @@ impl Model {
                 if !*running {
                     return refuse("no_episode");
                 }
+                // An end that names an episode ends that one only; its id
+                // arrives as a JSON number, 7.0.
+                let current = *self.started.lock().unwrap();
+                if data
+                    .get("episode_id")
+                    .is_some_and(|id| id.as_f64() != Some(current as f64))
+                {
+                    return refuse("no_episode");
+                }
                 *running = false;
                 self.broadcast(json!({"type": "episode_ended", "data": {
                     "episode_id": *self.started.lock().unwrap(),
@@ -522,6 +531,40 @@ async fn an_operator_ends_whichever_episode_runs_and_none_when_none_does() {
         }))) => assert_eq!(code, "episode_running"),
         other => panic!("expected episode_running, got {other:?}"),
     }
+    operator.disconnect().await;
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_ending_another_episode_than_the_one_running_ends_none() {
+    let (model, robot, operator, _, seen) = connected().await;
+    operator.start_episode(&EpisodeStart::new()).await.unwrap();
+    wait_for("the operator's start", || seen.lock().unwrap().len() == 1).await;
+
+    // Episode 1 runs; an end that names episode 7 is refused by the model,
+    // as the operator keeps no running id of its own to check it against.
+    assert_eq!(
+        operator
+            .end_episode(&EpisodeEnd::new().with_episode(7))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        model.commands().last().unwrap(),
+        &("end_episode".to_string(), json!({"episode_id": 7.0}))
+    );
+    assert_eq!(operator.running_episode(), Some(1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*seen.lock().unwrap(), [Seen::Started(1)]);
+
+    // Named right, it ends.
+    let ended = operator
+        .end_episode(&EpisodeEnd::new().with_episode(1))
+        .await
+        .unwrap()
+        .expect("episode 1 ran");
+    assert_eq!(ended.id, 1);
     operator.disconnect().await;
     robot.disconnect().await;
 }

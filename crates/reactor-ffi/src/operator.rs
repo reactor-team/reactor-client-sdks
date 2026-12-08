@@ -866,8 +866,14 @@ mod tests {
                 .with_result(EpisodeResult::Failure)
                 .with_detail("dropped it")
         );
+        assert_eq!(
+            EndConfig::parse(r#"{"episode_id": 3}"#).unwrap(),
+            EpisodeEnd::new().with_episode(3)
+        );
         for raw in [
-            r#"{"result": "reset"}"#,
+            r#"{"outcome": "reset"}"#,
+            r#"{"episode_id": -1}"#,
+            r#"{"episode_id": "3"}"#,
             r#"{"aborted": true}"#,
             r#"{"detail": 3}"#,
             "[]",
