@@ -180,7 +180,8 @@ final class Live {
      * @return a connected client the caller closes
      */
     static Reactor connected() {
-        return connected(LOCAL ? options() : ReactorOptions.builder(API_URL, MODEL).jwt(jwt()));
+        return connected(
+                LOCAL ? options() : ReactorOptions.builder(API_URL, MODEL).jwt(jwt()));
     }
 
     /**

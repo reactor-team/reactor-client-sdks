@@ -12,8 +12,10 @@ const NAME = 'lifecycle';
 // disconnected server-side even when a test fails partway through — a page
 // close alone drops the transport without sending the SDK's own
 // disconnect(), leaving the session to consume model capacity until timeout.
+// `?.`: a test skipped before page.goto() (the garbage-token one, locally)
+// leaves a page with no harness on it.
 test.afterEach(async ({ page }) => {
-  await page.evaluate(() => window.__harness.destroyAll());
+  await page.evaluate(() => window.__harness?.destroyAll());
 });
 
 test('connect walks disconnected -> connecting -> waiting -> ready, and getters agree', async ({ page }) => {
