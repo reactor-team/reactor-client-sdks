@@ -2704,3 +2704,29 @@ pub unsafe extern "C" fn reactor_robot_destroy(robot: *mut ReactorRobot) -> c_in
         Quiescence::Incomplete => -1,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_connect_json_reads_stepped_and_defaults_to_streamed() {
+        for (raw, expected) in [
+            (
+                r#"{"api_url":"http://localhost","model":"m","mode":"stepped"}"#,
+                Mode::Stepped,
+            ),
+            (
+                r#"{"api_url":"http://localhost","model":"m","mode":"streamed"}"#,
+                Mode::Streamed,
+            ),
+            (
+                r#"{"api_url":"http://localhost","model":"m"}"#,
+                Mode::Streamed,
+            ),
+        ] {
+            let config = ConnectConfig::parse(raw).unwrap();
+            assert_eq!(config.robot_config().mode, expected, "{raw}");
+        }
+    }
+}
