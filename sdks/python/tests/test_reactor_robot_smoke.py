@@ -670,6 +670,69 @@ class TestEpisodes:
         assert lib.episode_calls[-1] == ("end", (1, 1))
         assert len(threads) == 2 and loop_thread not in threads
 
+    async def test_a_cancelled_async_entry_ends_the_episode_it_started_as_aborted(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        called, release = threading.Event(), threading.Event()
+        start = lib.reactor_robot_start_episode
+
+        def slow_start(*args: Any) -> int:
+            called.set()
+            release.wait(timeout=5)
+            return start(*args)
+
+        lib.reactor_robot_start_episode = slow_start  # type: ignore[method-assign]
+        ran = False
+
+        async def block() -> None:
+            nonlocal ran
+            async with robot.episode(task="pick the cube"):
+                ran = True
+
+        task = asyncio.ensure_future(block())
+        assert await asyncio.to_thread(called.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done(), "the cancellation waits for the start under way"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not ran
+        assert lib.episode_calls == [("start", {"task": "pick the cube"}), ("end", (1, 1))]
+        assert lib.running_episode is None
+
+    def test_a_library_without_the_episode_functions_keeps_its_older_accessors(
+        self, lib: FakeRobotLib, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in _ffi.ROBOT_EPISODES:
+            monkeypatch.delattr(FakeRobotLib, name)
+        assert _ffi.has_robot_accessors(lib)
+        assert not _ffi.has_robot_episodes(lib)
+
+        robot = Robot.connect("robot-echo", local=True)
+        assert robot.session_id == "sess_1"
+        assert robot.media_received.video_frames == 0
+        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+            robot.start_episode()
+        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+            robot.end_episode(1)
+        robot.close()
+
+    def test_binding_a_library_without_the_episode_functions_binds_its_older_accessors(
+        self,
+    ) -> None:
+        class Symbol:
+            restype: Any = None
+            argtypes: Any = None
+
+        names = _ffi.ROBOT_FUNCTIONS + _ffi.ROBOT_ACCESSORS
+        old = type("OldLib", (), {name: Symbol() for name in names})()
+        _ffi._bind_robot(old)  # type: ignore[arg-type]
+
+        assert old.reactor_robot_session_id.restype is ctypes.c_void_p
+        assert old.reactor_robot_media_received.restype is ctypes.c_int
+        assert not _ffi.has_robot_episodes(old)
+
     def test_a_closed_robot_starts_no_episode(self, robot: Robot) -> None:
         robot.close()
         with pytest.raises(RuntimeError, match="closed"):

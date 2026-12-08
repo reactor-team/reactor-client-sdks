@@ -249,10 +249,49 @@ class EpisodeScope:
             _log.exception("could not end episode %d as aborted", episode.id)
 
     async def __aenter__(self) -> Episode:
-        return await asyncio.to_thread(self.__enter__)
+        """Start the episode on a worker thread.
+
+        Cancelled while the start is under way, the block never runs and
+        Python never calls `__aexit__`, while the worker thread goes on and
+        may still start the episode. So the cancellation waits for the
+        worker, ends whatever episode it started as aborted, and only then
+        propagates.
+        """
+        worker = asyncio.ensure_future(asyncio.to_thread(self.__enter__))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            await self._abort_started(worker)
+            raise
+
+    async def _abort_started(self, worker: asyncio.Future[Episode]) -> None:
+        """End, as aborted, the episode `worker` started, once it is done."""
+        try:
+            episode = await _finished(worker)
+        except Exception:
+            return  # The start failed: there is no episode to end.
+        end = asyncio.ensure_future(
+            asyncio.to_thread(self._robot.end_episode, episode, aborted=True)
+        )
+        try:
+            await _finished(end)
+        except Exception:
+            _log.exception("could not end episode %d as aborted", episode.id)
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await asyncio.to_thread(self.__exit__, exc_type, exc, tb)
+
+
+async def _finished(future: asyncio.Future[Any]) -> Any:
+    """What `future` comes to, waiting for it through any cancellation of the
+    caller: the work it stands for runs on a thread, which a cancellation
+    cannot stop."""
+    while True:
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            if future.done():
+                return future.result()
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +638,13 @@ class Robot:
                 f"{name} needs a newer libreactor_ffi than the one loaded",
             )
 
+    def _require_episodes(self, name: str) -> None:
+        if not _ffi.has_robot_episodes(self._lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                f"{name} needs a newer libreactor_ffi than the one loaded",
+            )
+
     def capture(self) -> Capture:
         """Start a capture stamped now on the robot's clock.
 
@@ -692,7 +738,9 @@ class Robot:
                 it cannot take; or the robot's role may not start episodes.
             TypeError: `metadata` is not JSON-serializable.
             RuntimeError: The robot is closed.
+            RobotError: The library predates episodes.
         """
+        self._require_episodes("start_episode()")
         fields: dict[str, Any] = {}
         if task is not None:
             fields["task"] = task
@@ -737,9 +785,10 @@ class Robot:
         Raises:
             NotConnectedError: The robot has not joined its session.
             RobotError: The model refused, or the robot's role may not end
-                episodes.
+                episodes; or the library predates episodes.
             RuntimeError: The robot is closed.
         """
+        self._require_episodes("end_episode()")
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
         lib = self._lib
         ended = ctypes.c_int()

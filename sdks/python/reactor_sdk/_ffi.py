@@ -349,6 +349,12 @@ ROBOT_FUNCTIONS = (
 ROBOT_ACCESSORS = (
     "reactor_robot_session_id",
     "reactor_robot_media_received",
+)
+
+#: The robot's episode functions, added after `ROBOT_ACCESSORS`: a library may
+#: have those accessors and lack these, so they are bound on their own and
+#: `has_robot_episodes()` says whether they are there.
+ROBOT_EPISODES = (
     "reactor_robot_start_episode",
     "reactor_robot_end_episode",
 )
@@ -373,6 +379,11 @@ def has_robot(lib: object) -> bool:
 def has_robot_accessors(lib: object) -> bool:
     """Whether `lib` exports the robot's session id and media accessors."""
     return all(hasattr(lib, name) for name in ROBOT_ACCESSORS)
+
+
+def has_robot_episodes(lib: object) -> bool:
+    """Whether `lib` exports the robot's episode functions."""
+    return all(hasattr(lib, name) for name in ROBOT_EPISODES)
 
 
 def _bind_robot(lib: ctypes.CDLL) -> None:
@@ -421,6 +432,11 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
     lib.reactor_robot_destroy.restype = ctypes.c_int
     lib.reactor_robot_destroy.argtypes = [ctypes.c_void_p]
+    _bind_robot_accessors(lib)
+    _bind_robot_episodes(lib)
+
+
+def _bind_robot_accessors(lib: ctypes.CDLL) -> None:
     if not has_robot_accessors(lib):
         return
     # A heap string to free with reactor_free_string, or NULL.
@@ -432,6 +448,12 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_uint64),  # video_frames_out
         ctypes.POINTER(ctypes.c_uint64),  # audio_frames_out
     ]
+
+
+def _bind_robot_episodes(lib: ctypes.CDLL) -> None:
+    if not has_robot_episodes(lib):
+        return
+    error_out = ctypes.POINTER(ctypes.c_void_p)
     lib.reactor_robot_start_episode.restype = ctypes.c_int
     lib.reactor_robot_start_episode.argtypes = [
         ctypes.c_void_p,  # robot
