@@ -420,6 +420,66 @@ class TestActions:
         assert seen == [0, 1]
         assert "boom" in caplog.text
 
+    def test_two_threads_dispatching_never_overlap_and_keep_the_order(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        inside = threading.Event()
+        release = threading.Event()
+        seen: list[int] = []
+        overlap: list[int] = []
+        running = threading.Lock()
+
+        def on_actions(actions: Actions) -> None:
+            if not running.acquire(blocking=False):
+                overlap.append(actions.step)
+                return
+            try:
+                seen.append(actions.step)
+                if actions.step == 0:
+                    inside.set()
+                    release.wait(5)
+            finally:
+                running.release()
+
+        robot.on_actions(on_actions)
+        lib.deliver(0, 1, [[0.0]])
+        lib.deliver(1, 2, [[0.0]])
+        first = threading.Thread(target=robot.dispatch)
+        first.start()
+        assert inside.wait(5)
+        second = threading.Thread(target=robot.dispatch, kwargs={"timeout": 1.0})
+        second.start()
+        release.set()
+        first.join(5)
+        second.join(5)
+
+        assert overlap == []
+        assert seen == [0, 1]
+
+    def test_actions_queued_for_dispatch_never_run_after_close(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[int] = []
+        robot.on_actions(lambda a: seen.append(a.step))
+        lib.deliver(0, 1, [[0.0]])
+
+        robot.close()
+
+        assert robot.dispatch() == 0
+        assert seen == []
+
+    async def test_actions_queued_on_a_loop_never_run_after_close(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[int] = []
+        robot.on_actions(lambda a: seen.append(a.step))
+        lib.deliver(0, 1, [[0.0]])  # queued on this loop, not run yet
+
+        robot.close()
+        await asyncio.sleep(0.05)
+
+        assert seen == []
+
     def test_actions_without_a_callback_are_dropped(self, lib: FakeRobotLib, robot: Robot) -> None:
         robot.on_actions(lambda a: None)
         robot.on_actions(None)

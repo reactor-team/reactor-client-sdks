@@ -357,9 +357,14 @@ class Robot:
         self._handle: int | None = handle
         self._lock = threading.Lock()
         self._route: tuple[ActionsCallback, asyncio.AbstractEventLoop | None] | None = None
-        self._pending: queue.SimpleQueue[tuple[ActionsCallback, Actions]] = queue.SimpleQueue()
+        # Each queued action carries the generation it was queued in; close()
+        # moves to the next, so nothing queued before it runs after it.
+        self._generation = 0
+        self._pending: queue.SimpleQueue[tuple[int, ActionsCallback, Actions]] = queue.SimpleQueue()
+        # Held by the thread running dispatch(), so callbacks run one at a time.
+        self._dispatch_lock = threading.Lock()
         # Touched only on the loop the callback was set with.
-        self._on_loop: collections.deque[tuple[ActionsCallback, Actions]] = collections.deque()
+        self._on_loop: collections.deque[tuple[int, ActionsCallback, Actions]] = collections.deque()
         self._drain: asyncio.Task[None] | None = None
         weak = weakref.ref(self)
 
@@ -509,54 +514,65 @@ class Robot:
 
         For a callback set without an event loop. Waits up to `timeout` seconds
         (None: for ever) for the first actions, then runs every one already
-        waiting, and returns how many ran.
+        waiting, and returns how many ran. Threads calling it at once take
+        turns: callbacks never overlap and keep the order the actions arrived
+        in. Actions queued before `close()` never run.
         """
-        ran = 0
-        try:
-            if timeout == 0:
-                item = self._pending.get_nowait()
-            else:
-                item = self._pending.get(timeout=timeout)
-        except queue.Empty:
-            return 0
-        while True:
-            callback, actions = item
+        with self._dispatch_lock:
+            ran = 0
             try:
-                result = callback(actions)
-                if asyncio.iscoroutine(result):
-                    result.close()
-                    _log.error("async actions callback %r needs an event loop", callback)
-            except Exception:
-                _log.exception("error in actions callback %r", callback)
-            ran += 1
-            try:
-                item = self._pending.get_nowait()
+                if timeout == 0:
+                    item = self._pending.get_nowait()
+                else:
+                    item = self._pending.get(timeout=timeout)
             except queue.Empty:
-                return ran
+                return 0
+            while True:
+                generation, callback, actions = item
+                if generation == self._generation:
+                    try:
+                        result = callback(actions)
+                        if asyncio.iscoroutine(result):
+                            result.close()
+                            _log.error("async actions callback %r needs an event loop", callback)
+                    except Exception:
+                        _log.exception("error in actions callback %r", callback)
+                    ran += 1
+                try:
+                    item = self._pending.get_nowait()
+                except queue.Empty:
+                    return ran
 
     def _deliver(self, actions: Actions) -> None:
         route = self._route
         if route is None:
             return
         callback, loop = route
+        generation = self._generation
         if loop is None:
-            self._pending.put((callback, actions))
+            self._pending.put((generation, callback, actions))
             return
         try:
-            loop.call_soon_threadsafe(self._enqueue_on_loop, callback, actions)
+            loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, actions)
         except RuntimeError:
             _log.debug("actions arrived after the event loop closed; dropping them")
 
-    def _enqueue_on_loop(self, callback: ActionsCallback, actions: Actions) -> None:
+    def _enqueue_on_loop(
+        self, generation: int, callback: ActionsCallback, actions: Actions
+    ) -> None:
         """On the loop: queue the actions for the one task that runs callbacks
         there, so an `async def` callback finishes before the next one starts."""
-        self._on_loop.append((callback, actions))
+        if generation != self._generation:
+            return
+        self._on_loop.append((generation, callback, actions))
         if self._drain is None or self._drain.done():
             self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
 
     async def _drain_on_loop(self) -> None:
         while self._on_loop:
-            callback, actions = self._on_loop.popleft()
+            generation, callback, actions = self._on_loop.popleft()
+            if generation != self._generation:
+                continue
             try:
                 result = callback(actions)
                 if asyncio.iscoroutine(result):
@@ -568,12 +584,21 @@ class Robot:
         """Disconnect and release the robot. Idempotent.
 
         Blocks while an actions delivery in flight returns, then while the
-        session ends. Captures still open stay usable only to `close()`.
+        session ends. Actions queued for `dispatch()` or an event loop and not
+        run yet never run. Captures still open stay usable only to `close()`.
         """
         with self._lock:
             handle, self._handle = self._handle, None
         if handle is None:
             return
+        # Actions queued for a thread or a loop and not run yet are dropped;
+        # a callback already running finishes.
+        self._generation += 1
+        while True:
+            try:
+                self._pending.get_nowait()
+            except queue.Empty:
+                break
         if self._lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
             # The library may still call it: keep it alive for good.
             _WEDGED.append(self._trampoline)
