@@ -101,7 +101,7 @@ pub use operator::{
     OperatorError, ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE,
     VIEW_SUFFIX,
 };
-pub use pending::{PendingActions, PendingCaptures, PendingError};
+pub use pending::{PendingActions, PendingError};
 pub use results::{
     EpisodeRecord, EpisodeRecording, EpisodeStep, ResultsError, StepFileInfo, StepRecord,
     StepResults, STEP_RESULTS_RETENTION,

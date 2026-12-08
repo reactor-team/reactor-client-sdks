@@ -425,7 +425,7 @@ impl ActionsDelivery {
 
     /// The captures waiting for their actions, for the robot to note each one
     /// it sends.
-    pub fn pending(&self) -> &Arc<PendingCaptures> {
+    pub(crate) fn pending(&self) -> &Arc<PendingCaptures> {
         &self.pending
     }
 

@@ -3,7 +3,11 @@
 //!
 //! The model answers each step with the stamp of the capture the step
 //! observed, so a capture's actions are the first `actions` message that
-//! names its stamp. A [`PendingActions`] waits for that message, as a
+//! names its stamp. The stamp is all that identifies the answer: the model
+//! sends nothing else to tell two captures apart, so captures sent with the
+//! same stamp (a cloned capture, [`Capture::at`](crate::Capture::at) given
+//! one twice, or two reads of a clock that did not move) all get the same
+//! answer. A [`PendingActions`] waits for that message, as a
 //! [`RobotFuture`] does for any network call: awaited, blocked on with
 //! [`PendingActions::result`] and a timeout, or cancelled.
 //!
@@ -71,7 +75,9 @@ pub enum PendingError {
 /// with [`PendingActions::result`].
 ///
 /// Gives the first [`Actions`] whose `capture_time_us` is the capture's, or
-/// a [`PendingError`] telling why there are none. Like every
+/// a [`PendingError`] telling why there are none. Captures are matched by
+/// stamp, not by send: every capture still waiting with the same stamp gets
+/// a clone of the first actions for it. Like every
 /// [`RobotFuture`], it hands out its outcome once, and only resolves while
 /// something drives it; unlike most, its answer is noted as it arrives, so
 /// one that was never driven still finds it when it is. Dropping it, or
@@ -165,7 +171,7 @@ type Outcome = Result<Actions, PendingError>;
 /// The captures of a robot still waiting for their actions, answered by the
 /// thread that reads the policy's messages.
 #[derive(Default)]
-pub struct PendingCaptures {
+pub(crate) struct PendingCaptures {
     inner: Mutex<Inner>,
 }
 
@@ -184,7 +190,7 @@ struct Waiting {
 impl PendingCaptures {
     /// Notes a capture stamped `capture_time_us`, and returns what waits for
     /// its actions.
-    pub fn register(self: &Arc<Self>, capture_time_us: i64) -> PendingActions {
+    pub(crate) fn register(self: &Arc<Self>, capture_time_us: i64) -> PendingActions {
         let (answer, answered) = oneshot::channel();
         let id = {
             let mut inner = self.inner.lock().unwrap();
@@ -220,19 +226,19 @@ impl PendingCaptures {
     }
 
     /// How many captures still wait for their actions.
-    pub fn waiting(&self) -> usize {
+    pub(crate) fn waiting(&self) -> usize {
         self.inner.lock().unwrap().waiting.len()
     }
 
     /// Answers every capture stamped `actions.capture_time_us` with them,
-    /// and tells each older one it was skipped.
-    pub fn answer(&self, actions: &Actions) {
+    /// each with its own clone, and tells each older one it was skipped.
+    pub(crate) fn answer(&self, actions: &Actions) {
         self.settle(actions.capture_time_us, || Ok(actions.clone()));
     }
 
     /// Tells every capture stamped `failed.capture_time_us` that its step
     /// failed, and each older one it was skipped.
-    pub fn fail(&self, failed: &ActionsFailed) {
+    pub(crate) fn fail(&self, failed: &ActionsFailed) {
         self.settle(failed.capture_time_us, || {
             Err(PendingError::Failed(failed.clone()))
         });
@@ -241,7 +247,7 @@ impl PendingCaptures {
     /// Tells every capture stamped `actions.capture_time_us` that its chunk
     /// was dropped as one of another episode, and each older one it was
     /// skipped.
-    pub fn drop_other_episode(&self, actions: &Actions) {
+    pub(crate) fn drop_other_episode(&self, actions: &Actions) {
         let (capture_time_us, episode_id) = (actions.capture_time_us, actions.episode_id);
         self.settle(capture_time_us, || {
             Err(PendingError::OtherEpisode {
@@ -252,7 +258,7 @@ impl PendingCaptures {
     }
 
     /// Ends every capture still waiting with [`PendingError::Disconnected`].
-    pub fn disconnect(&self) {
+    pub(crate) fn disconnect(&self) {
         let waiting = std::mem::take(&mut self.inner.lock().unwrap().waiting);
         for capture in waiting {
             let _ = capture.answer.send(Err(PendingError::Disconnected));
@@ -348,6 +354,22 @@ mod tests {
         );
         assert!(!newer.done());
         assert_eq!(captures.waiting(), 1);
+    }
+
+    #[test]
+    fn captures_with_the_same_stamp_all_get_the_first_actions_for_it() {
+        let captures = Arc::new(PendingCaptures::default());
+        let first = captures.register(10);
+        let second = captures.register(10);
+        captures.answer(&actions(10, Some(1)));
+        captures.answer(&actions(10, Some(2)));
+
+        assert_eq!(first.result(Some(Duration::ZERO)), Ok(actions(10, Some(1))));
+        assert_eq!(
+            second.result(Some(Duration::ZERO)),
+            Ok(actions(10, Some(1)))
+        );
+        assert_eq!(captures.waiting(), 0);
     }
 
     #[test]
