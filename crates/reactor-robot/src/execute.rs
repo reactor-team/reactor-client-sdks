@@ -228,12 +228,13 @@ pub type RowCallback = Arc<dyn Fn(ActionRow) + Send + Sync + 'static>;
 
 /// Plays a [`Playback`] on the robot's [`Clock`], on a thread of its own.
 ///
-/// The thread hands each row to the callback set with [`Executor::set`]
-/// when it is due, one call at a time, in the order of the rows. It holds
-/// that thread while it runs, so a callback that takes longer than `dt_ms`
-/// makes the rows after it late, and they are skipped. Rows due while no
-/// callback is set are played to nothing. A callback that panics loses that
-/// row; the next one plays as usual.
+/// The thread hands each row to the callback, the one it started with or the
+/// one set last with [`Executor::set`], when it is due, one call at a time,
+/// in the order of the rows. It holds that thread while it runs, so a
+/// callback that takes longer than `dt_ms` makes the rows after it late, and
+/// they are skipped. An executor never runs without a callback, so a chunk
+/// offered as soon as it exists has every row that is due handed on. A
+/// callback that panics loses that row; the next one plays as usual.
 ///
 /// The thread stops when the executor is dropped, within the call in
 /// flight.
@@ -250,22 +251,23 @@ struct Shared {
 
 struct State {
     playback: Playback,
-    callback: Option<RowCallback>,
+    callback: RowCallback,
     stopped: bool,
 }
 
 impl Executor {
-    /// Starts the thread, playing on `clock`.
+    /// Starts the thread, playing on `clock` and handing each row to
+    /// `callback`.
     ///
     /// # Panics
     ///
     /// When the operating system cannot start a thread, as
     /// [`std::thread::spawn`] does.
-    pub fn start(clock: Clock) -> Executor {
+    pub fn start(clock: Clock, callback: RowCallback) -> Executor {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 playback: Playback::new(),
-                callback: None,
+                callback,
                 stopped: false,
             }),
             wake: Condvar::new(),
@@ -285,7 +287,7 @@ impl Executor {
 
     /// Sets the callback rows are handed to, replacing the one set before.
     pub fn set(&self, callback: RowCallback) {
-        self.shared.state.lock().unwrap().callback = Some(callback);
+        self.shared.state.lock().unwrap().callback = callback;
     }
 
     /// Offers a chunk to the playback, as [`Playback::offer`].
@@ -333,14 +335,12 @@ fn play(shared: &Shared, clock: Clock) {
         let now_us = clock.now_us();
         match state.playback.next(now_us) {
             Next::Play(row) => {
-                let callback = state.callback.clone();
+                let callback = Arc::clone(&state.callback);
                 drop(state);
-                if let Some(callback) = callback {
-                    let step = row.step();
-                    let index = row.index;
-                    if catch_unwind(AssertUnwindSafe(|| callback(row))).is_err() {
-                        log::warn!("the execute callback panicked on row {index} of step {step}");
-                    }
+                let step = row.step();
+                let index = row.index;
+                if catch_unwind(AssertUnwindSafe(|| callback(row))).is_err() {
+                    log::warn!("the execute callback panicked on row {index} of step {step}");
                 }
                 state = shared.state.lock().unwrap();
             }

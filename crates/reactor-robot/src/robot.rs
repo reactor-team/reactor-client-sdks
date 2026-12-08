@@ -51,7 +51,7 @@ use crate::config::RobotConfig;
 use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
 };
-use crate::execute::{ActionRow, Executor, PlaybackStats};
+use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::pending::{PendingActions, PendingCaptures};
@@ -700,24 +700,28 @@ impl Robot {
     /// whenever the session stops being ready, and the next connection's
     /// steps start afresh.
     pub fn execute(&self, callback: impl Fn(ActionRow) + Send + Sync + 'static) {
+        let callback: RowCallback = Arc::new(callback);
         let mut slot = self.executor.lock().unwrap();
-        let executor = slot.get_or_insert_with(|| {
-            let executor = Arc::new(Executor::start(self.clock));
-            let player = Arc::downgrade(&executor);
-            self.actions.set_player(Arc::new(move |actions| {
-                if let Some(executor) = player.upgrade() {
-                    executor.offer(actions);
-                }
-            }));
-            let stopped = Arc::downgrade(&executor);
-            self.actions.set_stop_player(Arc::new(move || {
-                if let Some(executor) = stopped.upgrade() {
-                    executor.clear();
-                }
-            }));
-            executor
-        });
-        executor.set(Arc::new(callback));
+        if let Some(executor) = slot.as_ref() {
+            executor.set(callback);
+            return;
+        }
+        // Started with its callback before the actions thread can reach it,
+        // so a chunk that arrives while this runs has its due rows handed on.
+        let executor = Arc::new(Executor::start(self.clock, callback));
+        let stopped = Arc::downgrade(&executor);
+        self.actions.set_stop_player(Arc::new(move || {
+            if let Some(executor) = stopped.upgrade() {
+                executor.clear();
+            }
+        }));
+        let player = Arc::downgrade(&executor);
+        self.actions.set_player(Arc::new(move |actions| {
+            if let Some(executor) = player.upgrade() {
+                executor.offer(actions);
+            }
+        }));
+        *slot = Some(executor);
     }
 
     /// What [`Robot::execute`] played so far, or `None` before it was set.

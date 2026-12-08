@@ -260,17 +260,19 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
 #[test]
 fn the_executor_plays_each_row_on_the_robot_clock_in_order_on_its_own_thread() {
     let clock = Clock::new();
-    let executor = Executor::start(clock);
     let played = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&played);
-    executor.set(Arc::new(move |row: ActionRow| {
-        seen.lock().unwrap().push((
-            row.index,
-            row.due_us,
-            clock.now_us(),
-            thread::current().id(),
-        ));
-    }));
+    let executor = Executor::start(
+        clock,
+        Arc::new(move |row: ActionRow| {
+            seen.lock().unwrap().push((
+                row.index,
+                row.due_us,
+                clock.now_us(),
+                thread::current().id(),
+            ));
+        }),
+    );
 
     // Captured 50 ms ahead, so every row is still to come.
     let capture = clock.now_us() + 50_000;
@@ -296,15 +298,17 @@ fn the_executor_plays_each_row_on_the_robot_clock_in_order_on_its_own_thread() {
 #[test]
 fn the_executor_switches_to_a_newer_chunk_and_survives_a_panicking_callback() {
     let clock = Clock::new();
-    let executor = Executor::start(clock);
     let played = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&played);
-    executor.set(Arc::new(move |row: ActionRow| {
-        seen.lock().unwrap().push((row.step(), row.index));
-        if row.step() == 1 && row.index == 0 {
-            panic!("the robot refused the row");
-        }
-    }));
+    let executor = Executor::start(
+        clock,
+        Arc::new(move |row: ActionRow| {
+            seen.lock().unwrap().push((row.step(), row.index));
+            if row.step() == 1 && row.index == 0 {
+                panic!("the robot refused the row");
+            }
+        }),
+    );
 
     // Step 0 starts in 1 s: it never plays, as step 1 replaces it.
     let now = clock.now_us();
@@ -329,4 +333,19 @@ fn the_executor_switches_to_a_newer_chunk_and_survives_a_panicking_callback() {
 
     assert_eq!(executor.clear(), 0);
     drop(executor);
+}
+
+#[test]
+fn a_chunk_offered_as_soon_as_the_executor_starts_has_its_due_row_handed_on() {
+    let clock = Clock::new();
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&played);
+    let executor = Executor::start(
+        clock,
+        Arc::new(move |row: ActionRow| seen.lock().unwrap().push(row.index)),
+    );
+    // Row 0 is due at once and owns a whole second, so it is never late.
+    executor.offer(chunk(0, clock.now_us(), 1, 1000.0));
+    wait_for("row 0", || executor.stats().played == 1);
+    assert_eq!(*played.lock().unwrap(), [0]);
 }
