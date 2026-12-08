@@ -20,7 +20,7 @@ from pathlib import Path
 # The ABI these signatures describe, equal to REACTOR_ABI_VERSION in
 # reactor_ffi.h — the Rust side keeps its own copy pinned to that header with a
 # test, so a release that bumps the ABI bumps all three in one change.
-ABI_VERSION = 4
+ABI_VERSION = 5
 
 
 class AbiMismatchError(RuntimeError):
