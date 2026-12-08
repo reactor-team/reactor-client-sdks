@@ -516,15 +516,22 @@ impl Robot {
     ///
     /// [`STEP_RESULTS_RETENTION`]: crate::results::STEP_RESULTS_RETENTION
     pub fn step_results(&self) -> Option<StepResults> {
-        let session = self.last_session.lock().unwrap();
-        let (session_id, _) = session.as_ref()?;
-        Some(StepResults::new(
+        self.last_session_results().map(|(results, _)| results)
+    }
+
+    /// The step results of the newest session and the cameras the robot
+    /// published to it, taken from one snapshot, so a reconnect that replaces
+    /// the session never pairs one session's results with another's cameras.
+    fn last_session_results(&self) -> Option<(StepResults, Vec<String>)> {
+        let (session_id, cameras) = self.last_session.lock().unwrap().clone()?;
+        let results = StepResults::new(
             Arc::clone(&self.http),
             Arc::clone(&self.auth),
             Arc::clone(&self.platform),
             &self.config.api_url,
             session_id,
-        ))
+        );
+        Some((results, cameras))
     }
 
     /// The steps of episode `id` the model still keeps, in order, each with
@@ -556,14 +563,7 @@ impl Robot {
         id: u64,
         dir: &Path,
     ) -> Result<EpisodeRecording, ResultsError> {
-        let results = self.step_results().ok_or(ResultsError::NoSession)?;
-        let cameras = self
-            .last_session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(_, cameras)| cameras.clone())
-            .unwrap_or_default();
+        let (results, cameras) = self.last_session_results().ok_or(ResultsError::NoSession)?;
         let ended = self.actions.episodes().ended(id);
         results
             .record_episode(id, dir, &cameras, ended.as_ref())
