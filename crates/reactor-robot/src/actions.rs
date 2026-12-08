@@ -365,8 +365,9 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// The thread reads the core client's events in order, parses each `actions`
 /// message and calls the callback with it, so calls follow the order the
 /// messages arrived and never overlap. A malformed `actions` message and every
-/// `actions_failed` are logged and not handed on. The thread ends when the
-/// core client is dropped.
+/// `actions_failed` are logged and not handed on. A callback that panics is
+/// logged and delivery goes on with the next message. The thread ends when
+/// the core client is dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
 }
@@ -395,6 +396,15 @@ impl ActionsDelivery {
     }
 }
 
+/// Calls `callback` with `actions`, logging a panic instead of letting it end
+/// the actions thread, so a later chunk still reaches the callback set then.
+fn call_guarded(callback: &ActionsCallback, actions: Actions) {
+    let call = std::panic::AssertUnwindSafe(|| callback(actions));
+    if std::panic::catch_unwind(call).is_err() {
+        log::error!("the actions callback panicked; delivery goes on with the next chunk");
+    }
+}
+
 /// The actions thread: one event at a time, until the core client is gone.
 fn deliver(mut events: UnboundedReceiver<ReactorEvent>, callback: &Mutex<Option<ActionsCallback>>) {
     while let Some(event) = block_on(events.next()) {
@@ -407,7 +417,7 @@ fn deliver(mut events: UnboundedReceiver<ReactorEvent>, callback: &Mutex<Option<
                 // Taken out of the lock, so the callback may set another.
                 let current = callback.lock().unwrap().clone();
                 if let Some(current) = current {
-                    current(actions);
+                    call_guarded(&current, actions);
                 }
             }
             Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(
@@ -425,6 +435,28 @@ fn deliver(mut events: UnboundedReceiver<ReactorEvent>, callback: &Mutex<Option<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_callback_that_panics_never_stops_delivery() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = Arc::new(ActionsDelivery::start(rx));
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let replace = Arc::clone(&delivery);
+        delivery.set(Arc::new(move |_| {
+            let seen_tx = seen_tx.clone();
+            replace.set(Arc::new(move |actions: Actions| {
+                seen_tx.send(actions.step).unwrap();
+            }));
+            panic!("the first callback panics after setting its replacement");
+        }));
+        tx.unbounded_send(ReactorEvent::Message(actions())).unwrap();
+        let mut second = actions();
+        second["data"]["step"] = json!(8);
+        tx.unbounded_send(ReactorEvent::Message(second)).unwrap();
+
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(seen.recv_timeout(wait).unwrap(), 8);
+    }
 
     fn actions() -> Value {
         json!({"type": "actions", "data": {
