@@ -55,7 +55,7 @@
 //! [`Schedule`], with no clock and no network, and [`play`] sends them at
 //! their time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -118,6 +118,16 @@ pub enum ReplayError {
         spec: String,
         /// What is wrong with it.
         message: String,
+    },
+    /// A stamp or a send time the recording and its faults come to does not
+    /// fit in the `i64` microseconds a replay works in: the recording spans
+    /// more than that, or a shift, a delay or a cut takes it past the end.
+    #[error("{what} comes to {value} us, outside the i64 microseconds a replay can hold")]
+    Range {
+        /// What overflowed: a send time, a stamp, a cut's end.
+        what: &'static str,
+        /// The value it came to.
+        value: i128,
     },
     /// A recorded frame or state was refused by its capture.
     #[error(transparent)]
@@ -371,6 +381,9 @@ pub enum Fault {
     },
     /// One of every `every` items of the track never leaves, counted from the
     /// window's start: the last of each run of `every`. `1` drops them all.
+    /// Only the captures that hold an item of the track count, so a camera
+    /// missing from some captures still loses one in every `every` of its
+    /// frames; with [`ALL_TRACKS`], each track is counted on its own.
     Drop {
         /// A camera, [`STATE_TRACK`] or [`ALL_TRACKS`].
         track: String,
@@ -583,6 +596,17 @@ impl ScheduledSend {
             .unwrap_or(0)
     }
 
+    /// The recording's newest capture among those this send holds an item
+    /// of.
+    pub fn last_capture(&self) -> usize {
+        self.frames
+            .iter()
+            .map(|f| f.capture)
+            .chain(self.state.iter().map(|s| s.capture))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The stamp of the capture it is sent as: the state's when it has one,
     /// otherwise its first frame's.
     pub fn stamp_us(&self) -> i64 {
@@ -639,26 +663,31 @@ struct Item {
 /// # Errors
 ///
 /// [`ReplayError::Fault`] for a fault naming a track the recording does not
-/// have, or a cut at a capture it does not have.
+/// have, or a cut at a capture it does not have; [`ReplayError::Range`] when
+/// a send time, a stamp or a cut's end, measured from the recording's first
+/// stamp, does not fit in an `i64`.
 pub fn schedule(recording: &Recording, faults: &[Fault]) -> Result<Schedule, ReplayError> {
     check_faults(recording, faults)?;
-    let origin = recording.captures[0].capture_time_us;
-    let cuts = merged(
-        faults
-            .iter()
-            .filter_map(|f| match f {
-                Fault::Cut { at, duration_us } => {
-                    let start = recording.captures[*at].capture_time_us - origin;
-                    Some((start, start + duration_us))
-                }
-                _ => None,
-            })
-            .collect(),
-    );
+    let origin = i128::from(recording.captures[0].capture_time_us);
+    let mut cuts = Vec::new();
+    for f in faults {
+        if let Fault::Cut { at, duration_us } = f {
+            let start = i128::from(recording.captures[*at].capture_time_us) - origin;
+            let end = start + i128::from(*duration_us);
+            cuts.push((
+                in_range("a cut's start", start)?,
+                in_range("a cut's end", end)?,
+            ));
+        }
+    }
+    let cuts = merged(cuts);
     let mut injected = Injected::default();
     let mut items: Vec<Item> = Vec::new();
+    // How many items of each track each drop has seen in its window, by the
+    // drop's index among the faults and the track.
+    let mut seen: HashMap<(usize, &str), usize> = HashMap::new();
     for (index, capture) in recording.captures.iter().enumerate() {
-        let sent_at = capture.capture_time_us - origin;
+        let sent_at = in_range("a send time", i128::from(capture.capture_time_us) - origin)?;
         let frames = capture
             .frames
             .iter()
@@ -670,26 +699,40 @@ pub fn schedule(recording: &Recording, faults: &[Fault]) -> Result<Schedule, Rep
             .map(|_| (STATE_TRACK, None, capture.capture_time_us));
         for (track, frame, stamp) in frames.chain(state) {
             let applies = |f: &&Fault| applies_to(f, track, index);
-            if faults.iter().filter(applies).any(|f| drops(f, index)) {
+            // Every drop that applies counts the item, whether or not an
+            // earlier one already dropped it.
+            let mut dropped = false;
+            for (rule, f) in faults.iter().enumerate() {
+                if let Fault::Drop { every, .. } = f {
+                    if applies(&f) {
+                        let position = seen.entry((rule, track)).or_insert(0);
+                        dropped |= *position % *every as usize == *every as usize - 1;
+                        *position += 1;
+                    }
+                }
+            }
+            if dropped {
                 injected.dropped += 1;
                 continue;
             }
-            let mut stamp_us = stamp - origin;
-            let mut at_us = sent_at;
+            let mut stamp_us = i128::from(stamp) - origin;
+            let mut at_us = i128::from(sent_at);
             let (mut shifted, mut delayed) = (false, false);
             for f in faults.iter().filter(applies) {
                 match f {
                     Fault::Shift { shift_us, .. } => {
-                        stamp_us += shift_us;
+                        stamp_us += i128::from(*shift_us);
                         shifted = true;
                     }
                     Fault::Delay { delay_us, .. } => {
-                        at_us += delay_us;
+                        at_us += i128::from(*delay_us);
                         delayed = true;
                     }
                     _ => {}
                 }
             }
+            let stamp_us = in_range("a stamp", stamp_us)?;
+            let mut at_us = in_range("a send time", at_us)?;
             injected.shifted += u64::from(shifted);
             injected.delayed += u64::from(delayed);
             if let Some(&(_, end)) = cuts.iter().find(|(s, e)| (*s..*e).contains(&at_us)) {
@@ -760,14 +803,9 @@ fn applies_to(f: &Fault, track: &str, index: usize) -> bool {
     }
 }
 
-fn drops(f: &Fault, index: usize) -> bool {
-    match f {
-        Fault::Drop { every, window, .. } => {
-            let every = *every as usize;
-            (index - window.from) % every == every - 1
-        }
-        _ => false,
-    }
+/// `value` as an `i64`, or [`ReplayError::Range`] naming `what` it is.
+fn in_range(what: &'static str, value: i128) -> Result<i64, ReplayError> {
+    i64::try_from(value).map_err(|_| ReplayError::Range { what, value })
 }
 
 /// Packs items sorted by send time into sends: those due at the same
@@ -845,6 +883,8 @@ pub struct ReplayReport {
 ///
 /// # Errors
 ///
+/// [`ReplayError::Range`], before anything is sent, when a stamp moved onto
+/// `clock`, or a send's time on it, does not fit in an `i64`;
 /// [`ReplayError::Io`] when a frame file cannot be read,
 /// [`ReplayError::Capture`] for a frame whose file does not match its size,
 /// and [`ReplayError::Send`] when `send` refuses a capture because the robot
@@ -861,18 +901,7 @@ where
     F: FnMut(&ScheduledSend, Capture) -> Result<(), SendError>,
 {
     let start_us = clock.now_us();
-    let lowest = schedule
-        .sends
-        .iter()
-        .flat_map(|s| {
-            s.frames
-                .iter()
-                .map(|f| f.stamp_us)
-                .chain(s.state.iter().map(|st| st.stamp_us))
-        })
-        .min()
-        .unwrap_or(0);
-    let stamp_base = start_us.max(-lowest);
+    let stamp_base = check_bases(schedule, start_us)?;
     let mut report = ReplayReport {
         captures: recording.captures.len(),
         injected: schedule.injected,
@@ -880,6 +909,7 @@ where
     };
     for scheduled in &schedule.sends {
         let capture = build_capture(recording, scheduled, stamp_base)?;
+        // `check_bases` saw that every send's time fits.
         let due_us = start_us + scheduled.at_us;
         let wait_us = due_us - clock.now_us();
         if wait_us > 0 {
@@ -901,6 +931,33 @@ where
     Ok(report)
 }
 
+/// The stamp the recording's first stamp lands on, on a clock that reads
+/// `start_us` as the replay starts: `start_us`, or later as far as it takes
+/// to keep every stamp at zero or above. Checks that every stamp moved by it,
+/// and every send's time from `start_us`, fits in an `i64`.
+fn check_bases(schedule: &Schedule, start_us: i64) -> Result<i64, ReplayError> {
+    let stamps = schedule.sends.iter().flat_map(|s| {
+        s.frames
+            .iter()
+            .map(|f| f.stamp_us)
+            .chain(s.state.iter().map(|st| st.stamp_us))
+    });
+    let (lowest, highest) = stamps.fold((0i64, 0i64), |(lo, hi), stamp| {
+        (lo.min(stamp), hi.max(stamp))
+    });
+    let base = i128::from(start_us).max(-i128::from(lowest));
+    let stamp_base = in_range("the replay's first stamp", base)?;
+    in_range("a stamp moved onto the clock", base + i128::from(highest))?;
+    let last_us = schedule.sends.iter().map(|s| s.at_us).max().unwrap_or(0);
+    in_range(
+        "a send's time on the clock",
+        i128::from(start_us) + i128::from(last_us),
+    )?;
+    Ok(stamp_base)
+}
+
+/// Builds the capture of `scheduled`, its stamps moved by `stamp_base`; the
+/// stamps fit, as [`check_bases`] saw.
 fn build_capture(
     recording: &Recording,
     scheduled: &ScheduledSend,
@@ -1217,6 +1274,47 @@ mod tests {
         assert_eq!(states, [0, 1, 4, 5, 6, 7]);
     }
 
+    #[test]
+    fn a_drop_counts_only_the_captures_that_hold_the_track() {
+        // `scene` is in captures 0, 2 and 4 only; `wrist` in every one.
+        let lines: Vec<String> = (0..5)
+            .map(|i| {
+                let mut frames = serde_json::Map::new();
+                if i % 2 == 0 {
+                    frames.insert(
+                        "scene".into(),
+                        json!({"file": format!("scene/{i}.rgb"), "width": 2, "height": 1}),
+                    );
+                }
+                frames.insert(
+                    "wrist".into(),
+                    json!({"file": format!("wrist/{i}.rgb"), "width": 2, "height": 1}),
+                );
+                json!({"capture_time_us": i * PERIOD_US, "frames": frames}).to_string()
+            })
+            .collect();
+        let rec = Recording::parse(Path::new("/rec"), &lines.join("\n")).unwrap();
+        let kept = |schedule: &Schedule, track: &str| -> Vec<usize> {
+            schedule
+                .sends
+                .iter()
+                .flat_map(|s| s.frames.iter())
+                .filter(|f| track_of(&rec, f) == track)
+                .map(|f| f.capture)
+                .collect()
+        };
+
+        let scene = schedule_all(&rec, "scene=2");
+        assert_eq!(kept(&scene, "scene"), [0, 4], "the second scene frame goes");
+        assert_eq!(scene.injected.dropped, 1);
+
+        // Every track is counted on its own: the second of each goes.
+        let all = schedule_all(&rec, "*=2");
+        assert_eq!(kept(&all, "scene"), [0, 4]);
+        assert_eq!(kept(&all, "wrist"), [0, 2, 4]);
+        assert_eq!(all.injected.dropped, 3);
+    }
+
     fn schedule_all(rec: &Recording, drop: &str) -> Schedule {
         schedule(rec, &[Fault::drop(drop).unwrap()]).unwrap()
     }
@@ -1286,6 +1384,124 @@ mod tests {
             .collect();
         assert_eq!(held, [end, end, end], "captures 1, 2 and 3 are held");
         assert!(got.iter().all(|(at, _)| *at <= PERIOD_US || *at >= end));
+    }
+
+    /// A recording of one capture per stamp, each with a 1x1 `scene` frame
+    /// stamped as `frames` says and a state, so a frame's stamp can lie far
+    /// from its capture's.
+    fn stamped(captures: &[(i64, i64)]) -> Recording {
+        let lines: Vec<String> = captures
+            .iter()
+            .enumerate()
+            .map(|(i, (capture, frame))| {
+                json!({
+                    "capture_time_us": capture,
+                    "state": {"i": i},
+                    "frames": {"scene": {"file": format!("scene/{i}.rgb"), "width": 1, "height": 1,
+                                         "capture_time_us": frame}},
+                })
+                .to_string()
+            })
+            .collect();
+        Recording::parse(Path::new("/rec"), &lines.join("\n")).unwrap()
+    }
+
+    fn range_error(result: Result<Schedule, ReplayError>) -> &'static str {
+        match result {
+            Err(ReplayError::Range { what, .. }) => what,
+            other => panic!("expected a Range error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_recording_or_fault_past_the_i64_range_is_refused_rather_than_wrapped() {
+        let (min, max) = (i64::MIN, i64::MAX);
+        // From the lowest stamp to the highest: the second capture's send
+        // time does not fit.
+        let wide = stamped(&[(min, min), (max, max)]);
+        assert_eq!(range_error(schedule(&wide, &[])), "a send time");
+        // A frame stamped far below or above its capture.
+        let below = stamped(&[(1, min)]);
+        assert_eq!(range_error(schedule(&below, &[])), "a stamp");
+        let above = stamped(&[(0, max - 5)]);
+        assert!(schedule(&above, &[]).is_ok());
+        let shift = Fault::shift("scene=1").unwrap();
+        assert_eq!(range_error(schedule(&above, &[shift])), "a stamp");
+        let shift_back = Fault::shift("scene=-1").unwrap();
+        let low = stamped(&[(0, min + 5)]);
+        assert_eq!(range_error(schedule(&low, &[shift_back])), "a stamp");
+        // A delay or a cut past the last send time that fits.
+        let late = stamped(&[(0, 0), (max - 5, max - 5)]);
+        assert!(schedule(&late, &[]).is_ok());
+        let delay = Fault::delay("*=1@1").unwrap();
+        assert_eq!(range_error(schedule(&late, &[delay])), "a send time");
+        let cut = Fault::cut("1:1").unwrap();
+        assert_eq!(range_error(schedule(&late, &[cut])), "a cut's end");
+    }
+
+    #[test]
+    fn play_refuses_stamps_or_times_it_cannot_move_onto_the_clock_before_sending() {
+        let refused = |rec: &Recording, schedule: &Schedule| {
+            let mut calls = 0;
+            let result = play(rec, schedule, &Clock::new(), |_, _| {
+                calls += 1;
+                Ok(())
+            });
+            assert_eq!(calls, 0, "nothing is sent");
+            match result {
+                Err(ReplayError::Range { what, .. }) => what,
+                other => panic!("expected a Range error, got {other:?}"),
+            }
+        };
+        let unfaulted = |rec: Recording| {
+            let schedule = schedule(&rec, &[]).unwrap();
+            refused(&rec, &schedule)
+        };
+        // The lowest stamp is i64::MIN: lifting it to zero does not fit.
+        assert_eq!(
+            unfaulted(stamped(&[(0, i64::MIN)])),
+            "the replay's first stamp"
+        );
+        // Lifting the lowest stamp to zero takes the highest past the end.
+        assert_eq!(
+            unfaulted(stamped(&[
+                (0, -4_000_000_000_000_000_000),
+                (1, 6_000_000_000_000_000_000)
+            ])),
+            "a stamp moved onto the clock"
+        );
+        // A send due further from now than the clock reaches, its stamps
+        // low enough to fit.
+        let rec = stamped(&[(0, 0)]);
+        let far = Schedule {
+            sends: vec![ScheduledSend {
+                at_us: i64::MAX,
+                frames: Vec::new(),
+                state: Some(ScheduledState {
+                    capture: 0,
+                    stamp_us: 0,
+                }),
+            }],
+            injected: Injected::default(),
+        };
+        assert_eq!(refused(&rec, &far), "a send's time on the clock");
+    }
+
+    #[test]
+    fn the_last_capture_of_a_send_is_its_newest_item() {
+        let rec = recording(4);
+        // Capture 0's wrist frame is due with capture 3's items.
+        let delay = Fault::delay("wrist=99@0..1").unwrap();
+        let schedule = schedule(&rec, &[delay]).unwrap();
+        let mixed = schedule
+            .sends
+            .iter()
+            .find(|s| {
+                s.frames.iter().any(|f| f.capture == 0) && s.frames.iter().any(|f| f.capture == 3)
+            })
+            .expect("a send holds capture 0's delayed frame and capture 3's items");
+        assert_eq!(mixed.first_capture(), 0);
+        assert_eq!(mixed.last_capture(), 3);
     }
 
     #[test]

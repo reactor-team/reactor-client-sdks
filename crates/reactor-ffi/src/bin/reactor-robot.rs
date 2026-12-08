@@ -11,8 +11,8 @@
 //!
 //! - `connected`: the `session_id` and the `cameras` published;
 //! - `status`: each `robot_status` the model sent, with `sent_capture`, the
-//!   recording's index of the newest capture sent by then (`null` before
-//!   the first);
+//!   recording's index of the newest capture the robot had taken an item of
+//!   by then (`null` before the first);
 //! - `done`: the replay's `report`, the `actions` received, and the newest
 //!   `status`, asked for once the replay is over.
 //!
@@ -27,7 +27,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use reactor_ffi::robot::{block_on, connect, ReactorRobot};
-use reactor_robot::replay::{self, Fault, Recording, ReplayReport};
+use reactor_robot::replay::{self, Fault, Recording, ReplayReport, ScheduledSend};
+use reactor_robot::send::SendError;
 use reactor_robot::status::GET_ROBOT_STATUS;
 use reactor_robot::{RobotConfig, RobotStatus};
 use serde_json::{json, Map, Value};
@@ -218,7 +219,8 @@ fn replay_on(
         "cameras": robot.cameras(),
     }));
 
-    // The newest capture sent, plus one; zero before the first.
+    // The newest capture the robot took an item of, plus one; zero before
+    // the first.
     let sent = Arc::new(AtomicUsize::new(0));
     let statuses = Arc::new(Statuses::default());
     let actions = Arc::new(AtomicU64::new(0));
@@ -243,9 +245,7 @@ fn replay_on(
     }
 
     let report = replay::play(recording, schedule, &robot.clock(), |scheduled, capture| {
-        let newest = scheduled.first_capture() + 1;
-        sent.fetch_max(newest, Ordering::Relaxed);
-        robot.send(capture)
+        send_counted(&sent, scheduled, || robot.send(capture))
     })
     .map_err(|error| format!("the replay stopped: {error}"))?;
 
@@ -258,6 +258,21 @@ fn replay_on(
         "status": final_status.as_ref().map(status_json),
     }));
     Ok(())
+}
+
+/// Sends `scheduled` through `send`, and once the robot took it, moves
+/// `sent` up to its newest capture, plus one. A send the robot refused
+/// leaves `sent` as it was.
+fn send_counted(
+    sent: &AtomicUsize,
+    scheduled: &ScheduledSend,
+    send: impl FnOnce() -> Result<(), SendError>,
+) -> Result<(), SendError> {
+    let result = send();
+    if result.is_ok() {
+        sent.fetch_max(scheduled.last_capture() + 1, Ordering::Relaxed);
+    }
+    result
 }
 
 /// Asks the model for a fresh `robot_status` when the robot may, and returns
@@ -389,6 +404,33 @@ mod tests {
         assert!(args.faults.is_empty());
         assert_eq!(args.settle, Duration::from_millis(DEFAULT_SETTLE_MS));
         assert!(parse(&["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_send_counts_its_newest_capture_once_the_robot_took_it() {
+        use replay::{ScheduledFrame, ScheduledState};
+        // Capture 90's delayed frame leaves with capture 102's state.
+        let mixed = ScheduledSend {
+            at_us: 0,
+            frames: vec![ScheduledFrame {
+                capture: 90,
+                frame: 0,
+                stamp_us: 0,
+            }],
+            state: Some(ScheduledState {
+                capture: 102,
+                stamp_us: 0,
+            }),
+        };
+        let sent = AtomicUsize::new(0);
+        assert!(send_counted(&sent, &mixed, || Err(SendError::NotConnected)).is_err());
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "a refused send counts nothing"
+        );
+        send_counted(&sent, &mixed, || Ok(())).unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 103);
     }
 
     #[test]
