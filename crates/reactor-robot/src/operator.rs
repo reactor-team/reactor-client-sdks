@@ -269,9 +269,10 @@ impl Operator {
 
     /// The model's answer to this operator's `join`: its role, and the
     /// commands it may send. `None` until [`Operator::connect`] succeeds, and
-    /// after [`Operator::disconnect`].
+    /// once the session is no longer ready: after [`Operator::disconnect`], or
+    /// when the transport is lost.
     pub fn joined(&self) -> Option<Joined> {
-        self.joined.lock().unwrap().clone()
+        join_role::current(&self.reactor, &self.joined)
     }
 
     /// The commands this operator may send with [`Operator::send_command`],
@@ -288,9 +289,10 @@ impl Operator {
     ///
     /// # Errors
     ///
-    /// [`CommandError::NotConnected`] before [`Operator::connect`] succeeds or
-    /// after [`Operator::disconnect`]; [`CommandError::NotAllowed`] for a
-    /// command the operator's role may not send, and nothing was sent;
+    /// [`CommandError::NotConnected`] before [`Operator::connect`] succeeds,
+    /// after [`Operator::disconnect`], or once the transport is lost;
+    /// [`CommandError::NotAllowed`] for a command the operator's role may not
+    /// send, and nothing was sent;
     /// [`CommandError::Core`] when the request failed or the model refused
     /// the command.
     pub async fn send_command(

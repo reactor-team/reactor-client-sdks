@@ -17,7 +17,10 @@
 //! by the model.
 
 use reactor_core::error::CoreError;
+use std::sync::Mutex;
+
 use reactor_core::reactor::Reactor;
+use reactor_core::state::ReactorStatus;
 use serde_json::{json, Value};
 
 /// The built-in command a client takes its role with.
@@ -120,6 +123,13 @@ pub enum JoinError {
         /// The role the model gave.
         got: String,
     },
+    /// The model let the client join as [`ROBOT_ROLE`] but not step the
+    /// policy: `joined` said `step: false`, so no capture would ever drive it.
+    #[error("joined as {role:?}, but may not step the policy")]
+    CannotStep {
+        /// The role the model gave.
+        role: String,
+    },
 }
 
 /// Why a command was not sent.
@@ -160,7 +170,21 @@ pub(crate) async fn join(reactor: &Reactor, role: &str) -> Result<Joined, JoinEr
             got: joined.role,
         });
     }
+    if role == ROBOT_ROLE && !joined.step {
+        return Err(JoinError::CannotStep { role: joined.role });
+    }
     Ok(joined)
+}
+
+/// The `joined` a client holds in `cached`, while `reactor`'s session is
+/// ready. Once it is not, whether the client disconnected or lost its
+/// transport, the role is forgotten: the session that granted it is gone.
+pub(crate) fn current(reactor: &Reactor, cached: &Mutex<Option<Joined>>) -> Option<Joined> {
+    let mut cached = cached.lock().unwrap();
+    if reactor.status() != ReactorStatus::Ready {
+        cached.take();
+    }
+    cached.clone()
 }
 
 /// Sends `command` with `data` on `reactor`'s session, if `joined` lists it,

@@ -21,7 +21,7 @@ use crate::actions::{Actions, ActionsDelivery};
 use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::config::RobotConfig;
-use crate::join_role::{join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
+use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 
 /// Why a [`Robot`] did not connect.
@@ -210,10 +210,11 @@ impl Robot {
     }
 
     /// The model's answer to this robot's `join`: its role, and the commands
-    /// it may send. `None` until [`Robot::connect`] succeeds, and after
-    /// [`Robot::disconnect`].
+    /// it may send. `None` until [`Robot::connect`] succeeds, and once the
+    /// session is no longer ready: after [`Robot::disconnect`], or when the
+    /// transport is lost.
     pub fn joined(&self) -> Option<Joined> {
-        self.joined.lock().unwrap().clone()
+        join_role::current(&self.reactor, &self.joined)
     }
 
     /// The commands this robot may send with [`Robot::send_command`], as the
@@ -230,9 +231,10 @@ impl Robot {
     ///
     /// # Errors
     ///
-    /// [`CommandError::NotConnected`] before [`Robot::connect`] succeeds or
-    /// after [`Robot::disconnect`]; [`CommandError::NotAllowed`] for a command
-    /// the robot's role may not send, and nothing was sent;
+    /// [`CommandError::NotConnected`] before [`Robot::connect`] succeeds,
+    /// after [`Robot::disconnect`], or once the transport is lost;
+    /// [`CommandError::NotAllowed`] for a command the robot's role may not
+    /// send, and nothing was sent;
     /// [`CommandError::Core`] when the request failed or the model refused
     /// the command.
     pub async fn send_command(
@@ -258,8 +260,9 @@ impl Robot {
     /// fails, including when the runtime started the session in another mode
     /// than [`RobotConfig::mode`], and when the operating system cannot start
     /// a camera's send thread. [`RobotError::Join`] when the model refused the
-    /// robot's role or answered it with something this SDK cannot read, as a
-    /// model that is no robot policy does. [`RobotError::UnknownCamera`] when
+    /// robot's role, gave it without the right to step the policy, or answered
+    /// it with something this SDK cannot read, as a model that is no robot
+    /// policy does. [`RobotError::UnknownCamera`] when
     /// a camera asked for is not a video input of the model. Either way the
     /// robot is disconnected again.
     pub async fn connect(&self) -> Result<(), RobotError> {
@@ -269,6 +272,9 @@ impl Robot {
                 ..Default::default()
             })
             .await?;
+        // A new connection: the role of the one before is not its own. Not
+        // before, so a robot already connected keeps it.
+        self.joined.lock().unwrap().take();
         match self.join_and_publish().await {
             Ok((joined, cameras)) => {
                 let sink = Arc::clone(&self.reactor) as Arc<dyn FrameSink>;

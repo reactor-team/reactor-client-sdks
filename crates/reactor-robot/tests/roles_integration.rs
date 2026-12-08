@@ -56,6 +56,9 @@ enum JoinAnswer {
     Joined,
     /// With `joined` and no command list, as a model that predates it.
     WithoutCommands,
+    /// With `joined` and the role's commands, but `step: false` whatever the
+    /// role.
+    NoStep,
     /// With an error, as a model that is no robot policy.
     Refused,
 }
@@ -176,8 +179,9 @@ impl PeerTransport for Connection {
             }),
             ("join", answer) => {
                 let role = data["role"].as_str().unwrap_or_default();
-                let mut joined = json!({"role": role, "step": role == "robot"});
-                if answer == JoinAnswer::Joined {
+                let step = role == "robot" && answer != JoinAnswer::NoStep;
+                let mut joined = json!({"role": role, "step": step});
+                if answer != JoinAnswer::WithoutCommands {
                     joined["commands"] = json!(commands_of(role));
                 }
                 data_server_message::Payload::Message(ModelMessage {
@@ -431,4 +435,79 @@ async fn a_joined_without_its_commands_leaves_the_client_disconnected() {
         Err(OperatorError::Join(JoinError::Malformed(_)))
     ));
     assert_eq!(operator.reactor().status(), ReactorStatus::Disconnected);
+}
+
+#[tokio::test]
+async fn a_robot_joined_without_the_right_to_step_publishes_nothing_and_is_disconnected() {
+    let (robot, connection) = robot(JoinAnswer::NoStep);
+    match within(robot.connect()).await {
+        Err(RobotError::Join(JoinError::CannotStep { role })) => assert_eq!(role, ROBOT_ROLE),
+        other => panic!("expected CannotStep, got {other:?}"),
+    }
+    assert_eq!(robot.reactor().status(), ReactorStatus::Disconnected);
+    assert!(robot.joined().is_none());
+    assert!(connection.published.lock().unwrap().is_empty());
+
+    // An operator never steps: the same answer lets it join.
+    let (operator, _) = operator(JoinAnswer::NoStep);
+    within(operator.connect()).await.unwrap();
+    assert!(!operator.joined().unwrap().step);
+    operator.disconnect().await;
+}
+
+/// Ends the client's transport, as a network that drops does, and waits until
+/// its session is no longer ready.
+async fn lose_transport(client: &Reactor, connection: &Connection) {
+    connection
+        .events
+        .unbounded_send(PeerEvent::ConnectionStateChanged(
+            PeerConnectionState::Failed,
+        ))
+        .unwrap();
+    within(async {
+        while client.status() == ReactorStatus::Ready {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lost_transport_forgets_the_role_of_a_robot_and_of_an_operator() {
+    let (robot, connection) = robot(JoinAnswer::Joined);
+    within(robot.connect()).await.unwrap();
+    assert!(!robot.commands().is_empty());
+    lose_transport(robot.reactor(), &connection).await;
+
+    assert!(robot.joined().is_none());
+    assert!(robot.commands().is_empty());
+    assert!(matches!(
+        within(robot.send_command("get_robot_status", json!({}))).await,
+        Err(CommandError::NotConnected)
+    ));
+
+    let (operator, connection) = operator(JoinAnswer::Joined);
+    within(operator.connect()).await.unwrap();
+    assert!(!operator.commands().is_empty());
+    lose_transport(operator.reactor(), &connection).await;
+
+    assert!(operator.joined().is_none());
+    assert!(operator.commands().is_empty());
+    assert!(matches!(
+        within(operator.send_command("set_task", json!({}))).await,
+        Err(CommandError::NotConnected)
+    ));
+    // Nothing reached the model after the loss.
+    assert_eq!(connection.commands(), ["join"]);
+}
+
+#[tokio::test]
+async fn connecting_a_robot_already_connected_fails_and_keeps_its_role() {
+    let (robot, _) = robot(JoinAnswer::Joined);
+    within(robot.connect()).await.unwrap();
+
+    assert!(within(robot.connect()).await.is_err());
+    assert_eq!(robot.joined().map(|j| j.role), Some(ROBOT_ROLE.to_string()));
+    assert_eq!(robot.commands(), strings(&commands_of("robot")));
+    robot.disconnect().await;
 }
