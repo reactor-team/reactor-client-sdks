@@ -604,7 +604,7 @@ fn an_episode_runs_through_the_c_abi_until_its_max_steps() {
         assert_eq!(seen.calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             transport.sent.lock().unwrap().last().unwrap(),
-            &json!({"type": "end_episode", "data": {}})
+            &json!({"type": "end_episode", "data": {"episode_id": episode as f64}})
         );
 
         // An episode that is not the newest to run or end is refused.
