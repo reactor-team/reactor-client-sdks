@@ -2173,6 +2173,38 @@ fn a_push_over_the_channel_limit_is_dropped_and_raised() {
     }
 }
 
+/// An error raised while a push holds the step input locks reaches an event
+/// tap only once they are released, so a tap that calls back into the reactor,
+/// here to begin a step, which takes the same locks, does not deadlock.
+#[test]
+fn an_error_tap_may_begin_a_step_after_a_push_failed() {
+    let peer = Arc::new(DataPeer::new(64));
+    let reactor = make_ready_reactor(peer.clone(), GenerationMode::Stepped);
+    report_runtime(&reactor, "3.11.8");
+    let (began_tx, began) = std::sync::mpsc::channel();
+    let tapped = Arc::downgrade(&reactor);
+    let _events = reactor.subscribe_tapped(Box::new(move |event| {
+        if let (ReactorEvent::Error(_), Some(reactor)) = (event, tapped.upgrade()) {
+            let began = reactor.begin_step(Value::Null, Vec::new());
+            let _ = began_tx.send(began.is_ok());
+        }
+    }));
+    let pushing = Arc::clone(&reactor);
+    let (pushed_tx, pushed) = std::sync::mpsc::channel();
+    // On a thread of its own, so a deadlock fails the test instead of hanging it.
+    std::thread::spawn(move || {
+        pushing.push_step_video_frame("cam", &[0; 300], 10, 10, PixelLayout::Rgb, None, None);
+        let _ = pushed_tx.send(());
+    });
+    let wait = Duration::from_secs(5);
+    began
+        .recv_timeout(wait)
+        .expect("the tap never began its step");
+    pushed
+        .recv_timeout(wait)
+        .expect("the push never returned: the tap ran with its locks held");
+}
+
 /// An `input_decode_failed` notification is raised as an error event naming
 /// its track, so the host encoding that track knows which one must start
 /// over at a keyframe.
