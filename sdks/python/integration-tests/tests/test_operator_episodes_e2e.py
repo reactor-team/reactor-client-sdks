@@ -6,7 +6,7 @@ operator starts one too, and follows each with its actions.
 policy with explicit episodes, `reactor/robot-echo-episodes` by default
 (override with `REACTOR_ROBOT_EPISODES_MODEL_NAME`), in a streamed session.
 The model must run its policy only inside an episode a client starts with
-`start_episode`, take `end_episode` with an `outcome` and a `reason` from any
+`start_episode`, take `end_episode` with a `result` and a `detail` from any
 role, and announce each boundary to every client.
 
 The robot streams captures of `scene` plus a state the whole time. Then:
@@ -14,7 +14,7 @@ The robot streams captures of `scene` plus a state the whole time. Then:
 - the robot starts an episode and runs it, with nothing that would end it on
   its own; the operator, which joined the robot's session, gets the episode
   from `Operator.episodes()` with its actions, and ends it as a success. The
-  robot's run returns with that outcome, the operator's reason, and the
+  robot's run returns with that result, the operator's detail, and the
   episode's steps;
 - the operator starts a second episode, gets its actions, and ends it as a
   failure; the robot, which handed on chunks of it, sees that end too;
@@ -136,19 +136,19 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
             assert not run.done(), "nothing but the operator ends the robot's episode"
 
             ended = await asyncio.to_thread(
-                operator.end_episode, "success", reason="cube in the bin"
+                operator.end_episode, "success", detail="cube in the bin"
             )
             assert ended is not None
-            assert (ended.id, ended.outcome, ended.reason) == (
+            assert (ended.id, ended.result, ended.detail) == (
                 first.id,
                 "success",
                 "cube in the bin",
             )
-            result = await asyncio.wait_for(run, timeout=TIMEOUT_S)
-            assert result.episode.id == first.id
-            assert result.outcome == "success", "the robot sees the operator's end"
-            assert not result.reached_max_steps
-            assert result.steps == ended.steps >= WANTED_ACTIONS
+            summary = await asyncio.wait_for(run, timeout=TIMEOUT_S)
+            assert summary.episode.id == first.id
+            assert summary.result == "success", "the robot sees the operator's end"
+            assert not summary.reached_max_steps
+            assert summary.steps == ended.steps >= WANTED_ACTIONS
             taken += await _rest(op_first)
             assert op_first.ended == ended
             assert {a.episode_id for a in taken} == {first.id}
@@ -164,9 +164,9 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
                 lambda: any(a.episode_id == second.id for a in robot_actions), timeout=TIMEOUT_S
             )
             ended = await asyncio.to_thread(operator.end_episode, "failure")
-            assert ended is not None and (ended.id, ended.outcome) == (second.id, "failure")
-            result = await asyncio.to_thread(robot.run_episode, second)
-            assert (result.episode.id, result.outcome) == (second.id, "failure")
+            assert ended is not None and (ended.id, ended.result) == (second.id, "failure")
+            summary = await asyncio.to_thread(robot.run_episode, second)
+            assert (summary.episode.id, summary.result) == (second.id, "failure")
             await _rest(op_second)
             assert op_second.ended == ended
 
@@ -183,7 +183,7 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
         await asyncio.to_thread(robot.close)
 
     heard: list[Any] = [
-        (type(b).__name__, b.id, b.outcome if isinstance(b, EpisodeEnded) else None)
+        (type(b).__name__, b.id, b.result if isinstance(b, EpisodeEnded) else None)
         for b in boundaries
     ]
     assert heard == [

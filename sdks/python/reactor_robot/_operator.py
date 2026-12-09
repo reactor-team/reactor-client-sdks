@@ -39,7 +39,7 @@ OperatorActionsCallback = Callable[["OperatorActions"], Coroutine[Any, Any, None
 EpisodeCallback = Callable[[Episode | EpisodeEnded], Coroutine[Any, Any, None] | None]
 
 #: How an episode turned out, as `Operator.end_episode` declares it.
-Outcome = Literal["success", "failure", "aborted"]
+EpisodeResult = Literal["success", "failure", "aborted"]
 
 #: A callback waiting to run: the generation it was queued in, the callback,
 #: and what it is called with.
@@ -76,9 +76,9 @@ def _boundary(raw: bytes) -> Episode | EpisodeEnded:
 def _ended(data: Mapping[str, Any]) -> EpisodeEnded:
     return EpisodeEnded(
         id=int(data["episode_id"]),
-        outcome=str(data["outcome"]),
-        ended_by=data.get("ended_by"),
+        result=str(data["result"]),
         reason=data.get("reason"),
+        detail=data.get("detail"),
         steps=int(data["steps"]),
         duration_ms=float(data["duration_ms"]),
     )
@@ -195,7 +195,7 @@ class OperatorEpisode:
         async for ep in op.episodes():
             async for a in ep:
                 ...
-            print(ep.ended.outcome)
+            print(ep.ended.result)
 
     It holds up to the `maxsize` of `episodes()` actions not yet taken, and
     drops the oldest when one more arrives.
@@ -319,7 +319,7 @@ class Operator:
 
         op.start_episode(task="pick the cube")
         ...
-        op.end_episode(outcome="success", reason="cube in the bin")
+        op.end_episode(result="success", detail="cube in the bin")
 
     Build one with `Operator.connect`; release it with `close()`, which leaves
     the session without ending it.
@@ -606,27 +606,28 @@ class Operator:
         )
 
     def end_episode(
-        self, outcome: Outcome | None = None, reason: str | None = None
+        self, result: EpisodeResult | None = None, detail: str | None = None
     ) -> EpisodeEnded | None:
         """End the episode running, whichever it is, with how it turned out.
 
         The robot sees the end as it sees any other: its `run_episode` returns
-        with this outcome, and it plays no chunk of the episode after it.
+        with this result, and it plays no chunk of the episode after it.
         Blocks for a round trip to the model; from async code, run it with
         `asyncio.to_thread`.
 
         Args:
-            outcome: ``"success"``, ``"failure"`` or ``"aborted"``; None, the
+            result: ``"success"``, ``"failure"`` or ``"aborted"``; None, the
                 default, declares nothing, and the model records ``aborted``.
-            reason: Why, for a person to read; left out when None.
+            detail: Free text about the result, for a person to read; left
+                out when None.
 
         Returns:
             How the episode ended, as the model announced it; None when no
             episode ran, and nothing ended.
 
         Raises:
-            InvalidArgumentError: An outcome other than the three above, or a
-                reason that is not a string.
+            InvalidArgumentError: A result other than the three above, or a
+                detail that is not a string.
             NotConnectedError: The operator left its session.
             RobotError: The model refused for another reason than no episode
                 running, or the operator's role may not end episodes.
@@ -635,10 +636,10 @@ class Operator:
         """
         self._require_episodes("end_episode()")
         fields: dict[str, Any] = {}
-        if outcome is not None:
-            fields["outcome"] = outcome
-        if reason is not None:
-            fields["reason"] = reason
+        if result is not None:
+            fields["result"] = result
+        if detail is not None:
+            fields["detail"] = detail
         lib = self._lib
         ended = ctypes.c_void_p()
         error = ctypes.c_void_p()
@@ -666,7 +667,7 @@ class Operator:
             async for ep in op.episodes():
                 async for a in ep:  # until the episode ends
                     print(ep.episode.id, a.step)
-                print(ep.ended.outcome)
+                print(ep.ended.result)
 
         Each episode is handed over as it starts; iterating over it gives the
         actions computed in it, in the order they arrived, until its end,

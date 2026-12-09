@@ -11,10 +11,10 @@
 //! {"type": "start_episode",   "data": {"task": "pick the cube", "seed": 7}}
 //! {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
 //!                                      "seed": 7, "metadata": {}}}
-//! {"type": "end_episode",     "data": {"episode_id": 2, "outcome": "success",
-//!                                      "reason": "in the bin"}}
-//! {"type": "episode_ended",   "data": {"episode_id": 2, "outcome": "success",
-//!                                      "ended_by": "end_episode", "reason": "in the bin",
+//! {"type": "end_episode",     "data": {"episode_id": 2, "result": "failure",
+//!                                      "detail": "dropped the cube"}}
+//! {"type": "episode_ended",   "data": {"episode_id": 2, "result": "failure",
+//!                                      "reason": "end_episode", "detail": "dropped the cube",
 //!                                      "steps": 41, "duration_ms": 2050.4}}
 //! ```
 //!
@@ -158,13 +158,14 @@ pub struct EpisodeEnded {
     /// How it turned out: `success`, `failure` or `aborted`, as
     /// `end_episode` declared it or the model decided, or whatever else the
     /// model says.
-    pub outcome: String,
-    /// What ended it: `end_episode`, `reset`, `robot_left`, `session_ended`,
-    /// `max_episode_steps`, or whatever else the model says; `None` from a
-    /// model that does not say.
-    pub ended_by: Option<String>,
-    /// Why, as `end_episode` gave it; `None` when it gave none.
+    pub result: String,
+    /// What ended it, unless it succeeded: `end_episode`, `reset`,
+    /// `robot_left`, `session_ended`, `max_episode_steps`, or whatever else
+    /// the model says; `None` on success.
     pub reason: Option<String>,
+    /// The free text `end_episode` gave with the result; `None` when it gave
+    /// none.
+    pub detail: Option<String>,
     /// How many steps the policy ran in it.
     pub steps: u64,
     /// Milliseconds from its start to its end, on the runtime's clock.
@@ -173,32 +174,32 @@ pub struct EpisodeEnded {
 
 /// How an episode turned out, as `end_episode` declares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EpisodeOutcome {
+pub enum EpisodeResult {
     /// The attempt succeeded.
     Success,
     /// The attempt failed.
     Failure,
-    /// The attempt was given up; what the model records when no outcome is
+    /// The attempt was given up; what the model records when no result is
     /// declared.
     Aborted,
 }
 
-impl EpisodeOutcome {
-    /// The outcome as the wire names it.
+impl EpisodeResult {
+    /// The result as the wire names it.
     pub fn as_str(self) -> &'static str {
         match self {
-            EpisodeOutcome::Success => "success",
-            EpisodeOutcome::Failure => "failure",
-            EpisodeOutcome::Aborted => "aborted",
+            EpisodeResult::Success => "success",
+            EpisodeResult::Failure => "failure",
+            EpisodeResult::Aborted => "aborted",
         }
     }
 
-    /// The outcome the wire names `name`, if it is one.
-    pub fn parse(name: &str) -> Option<EpisodeOutcome> {
+    /// The result the wire names `name`, if it is one.
+    pub fn parse(name: &str) -> Option<EpisodeResult> {
         match name {
-            "success" => Some(EpisodeOutcome::Success),
-            "failure" => Some(EpisodeOutcome::Failure),
-            "aborted" => Some(EpisodeOutcome::Aborted),
+            "success" => Some(EpisodeResult::Success),
+            "failure" => Some(EpisodeResult::Failure),
+            "aborted" => Some(EpisodeResult::Aborted),
             _ => None,
         }
     }
@@ -209,9 +210,9 @@ impl EpisodeOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EpisodeEnd {
     /// How it turned out; the model records `aborted` when `None`.
-    pub outcome: Option<EpisodeOutcome>,
-    /// Why, for a person to read.
-    pub reason: Option<String>,
+    pub result: Option<EpisodeResult>,
+    /// Free text about the result, for a person to read.
+    pub detail: Option<String>,
 }
 
 impl EpisodeEnd {
@@ -220,26 +221,26 @@ impl EpisodeEnd {
         Self::default()
     }
 
-    /// With `outcome`.
-    pub fn with_outcome(mut self, outcome: EpisodeOutcome) -> Self {
-        self.outcome = Some(outcome);
+    /// With `result`.
+    pub fn with_result(mut self, result: EpisodeResult) -> Self {
+        self.result = Some(result);
         self
     }
 
-    /// With `reason`.
-    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
-        self.reason = Some(reason.into());
+    /// With `detail`.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
         self
     }
 
     /// The `data` of `end_episode`: only the fields that are set.
     pub fn data(&self) -> Value {
         let mut data = Map::new();
-        if let Some(outcome) = self.outcome {
-            data.insert("outcome".into(), Value::from(outcome.as_str()));
+        if let Some(result) = self.result {
+            data.insert("result".into(), Value::from(result.as_str()));
         }
-        if let Some(reason) = &self.reason {
-            data.insert("reason".into(), Value::from(reason.clone()));
+        if let Some(detail) = &self.detail {
+            data.insert("detail".into(), Value::from(detail.clone()));
         }
         Value::Object(data)
     }
@@ -435,10 +436,10 @@ fn parse_ended(data: &Value) -> Result<EpisodeEnded, EpisodeError> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         )?,
-        ended_by: optional(message, data, "ended_by", "a string", |v| {
+        reason: optional(message, data, "reason", "a string", |v| {
             v.as_str().map(str::to_owned)
         })?,
-        reason: optional(message, data, "reason", "a string", |v| {
+        detail: optional(message, data, "detail", "a string", |v| {
             v.as_str().map(str::to_owned)
         })?,
         steps: required(
@@ -909,9 +910,9 @@ mod tests {
     fn ended(id: u64) -> EpisodeMessage {
         EpisodeMessage::Ended(EpisodeEnded {
             id,
-            outcome: "success".into(),
-            ended_by: Some("end_episode".into()),
+            result: "success".into(),
             reason: None,
+            detail: None,
             steps: 3,
             duration_ms: 10.0,
         })
@@ -953,16 +954,16 @@ mod tests {
         assert_eq!((episode.task, episode.seed), (None, None));
 
         let message = json!({"type": "episode_ended", "data": {
-            "episode_id": 2, "outcome": "aborted", "ended_by": "reset", "reason": null,
+            "episode_id": 2, "result": "aborted", "reason": "reset", "detail": null,
             "steps": 41, "duration_ms": 2050.4,
         }});
         assert_eq!(
             EpisodeMessage::parse(&message).unwrap().unwrap(),
             EpisodeMessage::Ended(EpisodeEnded {
                 id: 2,
-                outcome: "aborted".into(),
-                ended_by: Some("reset".into()),
-                reason: None,
+                result: "aborted".into(),
+                reason: Some("reset".into()),
+                detail: None,
                 steps: 41,
                 duration_ms: 2050.4,
             })
@@ -981,10 +982,10 @@ mod tests {
             json!({"type": "episode_started", "data": {"episode_id": 1, "metadata": []}}),
             json!({"type": "episode_ended", "data": {"episode_id": 1, "steps": 1,
                 "duration_ms": 1.0}}),
-            json!({"type": "episode_ended", "data": {"episode_id": 1, "outcome": "aborted",
+            json!({"type": "episode_ended", "data": {"episode_id": 1, "result": "aborted",
                 "steps": -1, "duration_ms": 1.0}}),
-            json!({"type": "episode_ended", "data": {"episode_id": 1, "outcome": "aborted",
-                "ended_by": 3, "steps": 1, "duration_ms": 1.0}}),
+            json!({"type": "episode_ended", "data": {"episode_id": 1, "result": "aborted",
+                "reason": 3, "steps": 1, "duration_ms": 1.0}}),
         ] {
             assert!(
                 matches!(
@@ -1001,19 +1002,19 @@ mod tests {
         assert_eq!(EpisodeEnd::new().data(), json!({}));
         assert_eq!(
             EpisodeEnd::new()
-                .with_outcome(EpisodeOutcome::Success)
-                .with_reason("cube in the bin")
+                .with_result(EpisodeResult::Success)
+                .with_detail("cube in the bin")
                 .data(),
-            json!({"outcome": "success", "reason": "cube in the bin"})
+            json!({"result": "success", "detail": "cube in the bin"})
         );
-        for outcome in [
-            EpisodeOutcome::Success,
-            EpisodeOutcome::Failure,
-            EpisodeOutcome::Aborted,
+        for result in [
+            EpisodeResult::Success,
+            EpisodeResult::Failure,
+            EpisodeResult::Aborted,
         ] {
-            assert_eq!(EpisodeOutcome::parse(outcome.as_str()), Some(outcome));
+            assert_eq!(EpisodeResult::parse(result.as_str()), Some(result));
         }
-        assert_eq!(EpisodeOutcome::parse("reset"), None);
+        assert_eq!(EpisodeResult::parse("reset"), None);
     }
 
     #[test]

@@ -71,8 +71,8 @@ pub use clock_offset::{
 };
 pub use config::{Mode, RobotConfig};
 pub use episode::{
-    Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeOutcome, EpisodeResult,
-    EpisodeStart, EpisodeState, EpisodeTracker, Spawner, EPISODE_ANNOUNCE_TIMEOUT,
+    Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
+    EpisodeState, EpisodeSummary, EpisodeTracker, Spawner, EPISODE_ANNOUNCE_TIMEOUT,
 };
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};

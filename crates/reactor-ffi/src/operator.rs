@@ -31,8 +31,8 @@ use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
-    EpisodeEnd, EpisodeEnded, EpisodeMessage, EpisodeOutcome, EpisodeStart, JoinedActions,
-    Operator, OperatorConfig, OperatorError,
+    EpisodeEnd, EpisodeEnded, EpisodeMessage, EpisodeResult, EpisodeStart, JoinedActions, Operator,
+    OperatorConfig, OperatorError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -121,15 +121,15 @@ pub type ReactorOperatorOnActionsFn =
 /// object borrowed for the duration of the call.
 pub type ReactorOperatorOnEpisodeFn = unsafe extern "C" fn(*const c_char, *mut c_void);
 
-/// `ended` as JSON: `type` `episode_ended`, `episode_id`, `outcome`,
-/// `ended_by`, `reason`, `steps` and `duration_ms`.
+/// `ended` as JSON: `type` `episode_ended`, `episode_id`, `result`,
+/// `reason`, `detail`, `steps` and `duration_ms`.
 fn ended_json(ended: &EpisodeEnded) -> serde_json::Value {
     serde_json::json!({
         "type": "episode_ended",
         "episode_id": ended.id,
-        "outcome": ended.outcome,
-        "ended_by": ended.ended_by,
+        "result": ended.result,
         "reason": ended.reason,
+        "detail": ended.detail,
         "steps": ended.steps,
         "duration_ms": ended.duration_ms,
     })
@@ -155,9 +155,9 @@ fn boundary_json(boundary: &EpisodeMessage) -> serde_json::Value {
 #[serde(deny_unknown_fields)]
 struct EndConfig {
     #[serde(default)]
-    outcome: Option<String>,
+    result: Option<String>,
     #[serde(default)]
-    reason: Option<String>,
+    detail: Option<String>,
 }
 
 impl EndConfig {
@@ -169,17 +169,17 @@ impl EndConfig {
         }
         let config: EndConfig =
             serde_json::from_value(value).map_err(|e| format!("episode end is not valid: {e}"))?;
-        let outcome = match config.outcome.as_deref() {
+        let result = match config.result.as_deref() {
             None => None,
-            Some(name) => Some(EpisodeOutcome::parse(name).ok_or_else(|| {
+            Some(name) => Some(EpisodeResult::parse(name).ok_or_else(|| {
                 format!(
-                    "episode end is not valid: outcome must be success, failure or aborted, got {name:?}"
+                    "episode end is not valid: result must be success, failure or aborted, got {name:?}"
                 )
             })?),
         };
         Ok(EpisodeEnd {
-            outcome,
-            reason: config.reason,
+            result,
+            detail: config.detail,
         })
     }
 }
@@ -515,8 +515,8 @@ pub unsafe extern "C" fn reactor_operator_on_actions(
 ///
 /// The callback gets a NUL-terminated JSON object, borrowed for the call: for
 /// a start, `type` `"episode_started"`, `episode_id`, `task`, `seed` and
-/// `metadata`; for an end, `type` `"episode_ended"`, `episode_id`, `outcome`,
-/// `ended_by`, `reason`, `steps` and `duration_ms`. Absent fields are null.
+/// `metadata`; for an end, `type` `"episode_ended"`, `episode_id`, `result`,
+/// `reason`, `detail`, `steps` and `duration_ms`. Absent fields are null.
 ///
 /// It runs on the thread of the actions callback, one call at a time.
 /// Boundaries and actions are delivered in the order received from the model:
@@ -615,8 +615,8 @@ pub unsafe extern "C" fn reactor_operator_start_episode(
 /// how it turned out.
 ///
 /// `end_json` is null, to declare nothing (the model records the episode as
-/// aborted), or a JSON object: `outcome` (`"success"`, `"failure"` or
-/// `"aborted"`) and `reason` (string), each optional. An unknown key is
+/// aborted), or a JSON object: `result` (`"success"`, `"failure"` or
+/// `"aborted"`) and `detail` (string), each optional. An unknown key is
 /// refused. Blocks until the model announced the end; the robot hears it as
 /// it hears any other, and plays no chunk of the episode after it.
 ///
@@ -857,15 +857,15 @@ mod tests {
     fn an_episode_end_takes_a_known_outcome_and_a_reason_and_refuses_the_rest() {
         assert_eq!(EndConfig::parse("{}").unwrap(), EpisodeEnd::new());
         assert_eq!(
-            EndConfig::parse(r#"{"outcome": "failure", "reason": "dropped it"}"#).unwrap(),
+            EndConfig::parse(r#"{"result": "failure", "detail": "dropped it"}"#).unwrap(),
             EpisodeEnd::new()
-                .with_outcome(EpisodeOutcome::Failure)
-                .with_reason("dropped it")
+                .with_result(EpisodeResult::Failure)
+                .with_detail("dropped it")
         );
         for raw in [
-            r#"{"outcome": "reset"}"#,
+            r#"{"result": "reset"}"#,
             r#"{"aborted": true}"#,
-            r#"{"reason": 3}"#,
+            r#"{"detail": 3}"#,
             "[]",
             "nope",
         ] {
@@ -885,14 +885,14 @@ mod tests {
                 "task": "pick the cube", "seed": null, "metadata": {"k": 1}})
         );
         let ended = EpisodeMessage::parse(&serde_json::json!({"type": "episode_ended",
-            "data": {"episode_id": 2, "outcome": "success", "ended_by": "end_episode",
+            "data": {"episode_id": 2, "result": "failure", "reason": "end_episode",
                 "steps": 4, "duration_ms": 10.5}}))
         .unwrap()
         .unwrap();
         assert_eq!(
             boundary_json(&ended),
-            serde_json::json!({"type": "episode_ended", "episode_id": 2, "outcome": "success",
-                "ended_by": "end_episode", "reason": null, "steps": 4, "duration_ms": 10.5})
+            serde_json::json!({"type": "episode_ended", "episode_id": 2, "result": "failure",
+                "reason": "end_episode", "detail": null, "steps": 4, "duration_ms": 10.5})
         );
     }
 

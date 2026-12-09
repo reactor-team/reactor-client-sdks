@@ -499,7 +499,7 @@ impl Operator {
         episode::start(&self.reactor, self.joined(), &self.frames.episodes, start).await
     }
 
-    /// Ends the episode running, with `end`'s outcome and reason, and returns
+    /// Ends the episode running, with `end`'s result and detail, and returns
     /// how the model announced its end.
     ///
     /// Whichever episode runs is ended, whether this operator heard it start
@@ -512,7 +512,7 @@ impl Operator {
     /// [`EpisodeError::Command`] before [`Operator::connect`] succeeds, when
     /// the operator's role may not send `end_episode`, or when the model
     /// refused it for another reason than no episode running, such as an
-    /// outcome it does not know (`invalid_episode`).
+    /// result it does not know (`invalid_episode`).
     /// [`EpisodeError::NotAnnounced`] and [`EpisodeError::Malformed`] as
     /// [`Operator::start_episode`].
     pub async fn end_episode(

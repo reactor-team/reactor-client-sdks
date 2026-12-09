@@ -245,21 +245,21 @@ class EpisodeEnded:
 
     Attributes:
         id: The episode that ended.
-        outcome: How it turned out: ``success``, ``failure`` or ``aborted``,
+        result: How it turned out: ``success``, ``failure`` or ``aborted``,
             as ``end_episode`` declared it or the model decided.
-        ended_by: What ended it: ``end_episode``, ``reset``, ``robot_left``,
-            ``session_ended``, ``max_episode_steps``, or None from a model
-            that does not say.
-        reason: Why, as ``end_episode`` gave it, or None.
+        reason: What ended it, unless it succeeded: ``end_episode``,
+            ``reset``, ``robot_left``, ``session_ended``,
+            ``max_episode_steps``; None on success.
+        detail: The free text ``end_episode`` gave with the result, or None.
         steps: How many steps the policy ran in it, as the model counted them.
         duration_ms: Milliseconds from its start to its end, on the runtime's
             clock.
     """
 
     id: int
-    outcome: str
-    ended_by: str | None
+    result: str
     reason: str | None
+    detail: str | None
     steps: int
     duration_ms: float
 

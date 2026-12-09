@@ -38,7 +38,7 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    Actions, CommandError, EpisodeEnd, EpisodeError, EpisodeMessage, EpisodeOutcome, EpisodeStart,
+    Actions, CommandError, EpisodeEnd, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
     JoinedActions, Operator, OperatorConfig, Robot, RobotConfig,
 };
 use serde_json::{json, Value};
@@ -200,8 +200,8 @@ impl Model {
                     .lock()
                     .unwrap()
                     .push((kind.into(), data.clone()));
-                let outcome = data.get("outcome").cloned().unwrap_or(json!("aborted"));
-                if !["success", "failure", "aborted"].contains(&outcome.as_str().unwrap_or("")) {
+                let result = data.get("result").cloned().unwrap_or(json!("aborted"));
+                if !["success", "failure", "aborted"].contains(&result.as_str().unwrap_or("")) {
                     return refuse("invalid_episode");
                 }
                 let mut running = self.running.lock().unwrap();
@@ -211,9 +211,9 @@ impl Model {
                 *running = false;
                 self.broadcast(json!({"type": "episode_ended", "data": {
                     "episode_id": *self.started.lock().unwrap(),
-                    "outcome": outcome,
-                    "ended_by": "end_episode",
-                    "reason": data.get("reason").cloned().unwrap_or(Value::Null),
+                    "result": result,
+                    "reason": if result == json!("success") { Value::Null } else { json!("end_episode") },
+                    "detail": data.get("detail").cloned().unwrap_or(Value::Null),
                     "steps": 2,
                     "duration_ms": 80.0,
                 }}));
@@ -388,7 +388,7 @@ async fn connected() -> (
     operator.on_episode(move |boundary| {
         sink.lock().unwrap().push(match boundary {
             EpisodeMessage::Started(episode) => Seen::Started(episode.id),
-            EpisodeMessage::Ended(ended) => Seen::Ended(ended.id, ended.outcome),
+            EpisodeMessage::Ended(ended) => Seen::Ended(ended.id, ended.result),
         })
     });
     tokio::time::timeout(Duration::from_secs(5), operator.connect())
@@ -448,21 +448,21 @@ async fn an_operator_ends_the_episode_with_its_outcome_and_the_robot_sees_the_en
     let ended = operator
         .end_episode(
             &EpisodeEnd::new()
-                .with_outcome(EpisodeOutcome::Success)
-                .with_reason("cube in the bin"),
+                .with_result(EpisodeResult::Success)
+                .with_detail("cube in the bin"),
         )
         .await
         .unwrap()
         .expect("an episode ran");
     assert_eq!(ended.id, 1);
-    assert_eq!(ended.outcome, "success");
-    assert_eq!(ended.ended_by.as_deref(), Some("end_episode"));
-    assert_eq!(ended.reason.as_deref(), Some("cube in the bin"));
+    assert_eq!(ended.result, "success");
+    assert_eq!(ended.reason, None, "a success has no reason");
+    assert_eq!(ended.detail.as_deref(), Some("cube in the bin"));
     assert_eq!(
         model.commands().last().unwrap(),
         &(
             "end_episode".to_string(),
-            json!({"outcome": "success", "reason": "cube in the bin"})
+            json!({"result": "success", "detail": "cube in the bin"})
         )
     );
     assert_eq!(operator.running_episode(), None);
@@ -473,7 +473,7 @@ async fn an_operator_ends_the_episode_with_its_outcome_and_the_robot_sees_the_en
     })
     .await;
     let result = robot.run_episode(1, None).await.unwrap();
-    assert_eq!((result.outcome.as_str(), result.steps), ("success", 2));
+    assert_eq!((result.result.as_str(), result.steps), ("success", 2));
     model.broadcast(actions(2, 1));
 
     // The operator's callbacks saw the boundaries and the actions in order.
@@ -510,7 +510,7 @@ async fn an_operator_ends_whichever_episode_runs_and_none_when_none_does() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(ended.outcome, "aborted");
+    assert_eq!(ended.result, "aborted");
     assert_eq!(model.commands().last().unwrap().1, json!({}));
 
     operator.start_episode(&EpisodeStart::new()).await.unwrap();

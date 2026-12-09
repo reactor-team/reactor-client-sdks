@@ -122,13 +122,13 @@ class FakeOperatorLib:
             "metadata": {},
         }
 
-    def ended_json(self, episode_id: int, outcome: str = "aborted") -> dict[str, Any]:
+    def ended_json(self, episode_id: int, result: str = "aborted") -> dict[str, Any]:
         return {
             "type": "episode_ended",
             "episode_id": episode_id,
-            "outcome": outcome,
-            "ended_by": "end_episode",
-            "reason": None,
+            "result": result,
+            "reason": None if result == "success" else "end_episode",
+            "detail": None,
             "steps": 3,
             "duration_ms": 120.5,
         }
@@ -160,8 +160,8 @@ class FakeOperatorLib:
             return self._fail(error_out, self.episode_status)
         if self.running:
             self.running = False
-            ended = self.ended_json(self.started, data.get("outcome", "aborted"))
-            ended["reason"] = data.get("reason")
+            ended = self.ended_json(self.started, data.get("result", "aborted"))
+            ended["detail"] = data.get("detail")
             self._string(ended_out, json.dumps(ended).encode())
         return _ffi.ROBOT_OK
 
@@ -496,18 +496,18 @@ class TestEpisodes:
         episode = operator.start_episode(task="pick the cube", seed=7, metadata={"k": 1})
         assert episode == Episode(id=1, task="pick the cube", seed=7, metadata={"k": 1})
 
-        ended = operator.end_episode("success", reason="cube in the bin")
+        ended = operator.end_episode("success", detail="cube in the bin")
         assert ended == EpisodeEnded(
             id=1,
-            outcome="success",
-            ended_by="end_episode",
-            reason="cube in the bin",
+            result="success",
+            reason=None,
+            detail="cube in the bin",
             steps=3,
             duration_ms=120.5,
         )
         assert lib.episode_commands == [
             ("start_episode", {"task": "pick the cube", "seed": 7, "metadata": {"k": 1}}),
-            ("end_episode", {"outcome": "success", "reason": "cube in the bin"}),
+            ("end_episode", {"result": "success", "detail": "cube in the bin"}),
         ]
         assert len(lib.freed_strings) == 1
 
@@ -550,9 +550,9 @@ class TestEpisodes:
             ("actions", 1, 1),
             EpisodeEnded(
                 id=1,
-                outcome="failure",
-                ended_by="end_episode",
-                reason=None,
+                result="failure",
+                reason="end_episode",
+                detail=None,
                 steps=3,
                 duration_ms=120.5,
             ),
@@ -570,7 +570,7 @@ class TestEpisodes:
                 await asyncio.to_thread(lib.deliver, step, {}, [], 2)
             await asyncio.to_thread(lib.boundary, lib.ended_json(2, "success"))
             # A third episode whose end the operator never hears: the next
-            # start ends it without an outcome.
+            # start ends it without a result.
             await asyncio.to_thread(lib.boundary, lib.started_json(3))
             await asyncio.to_thread(lib.deliver, 3, {}, [], 3)
             await asyncio.to_thread(lib.boundary, lib.started_json(4))
@@ -581,7 +581,7 @@ class TestEpisodes:
             async for ep in stream:
                 assert isinstance(ep, OperatorEpisode)
                 steps = [a.step async for a in ep]
-                got.append((ep.episode.id, steps, ep.ended.outcome if ep.ended else None))
+                got.append((ep.episode.id, steps, ep.ended.result if ep.ended else None))
             return got
 
         assert asyncio.run(run()) == [(2, [1, 2], "success"), (3, [3], None), (4, [4], None)]
@@ -607,7 +607,7 @@ class TestEpisodes:
                 got = []
                 async for ep in stream:
                     steps = [a.step async for a in ep]
-                    got.append((ep.episode.id, steps, ep.ended.outcome if ep.ended else None))
+                    got.append((ep.episode.id, steps, ep.ended.result if ep.ended else None))
                 return got
 
             return await asyncio.wait_for(drain(), timeout=5)

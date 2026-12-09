@@ -1610,8 +1610,8 @@ typedef void (*reactor_operator_on_episode_fn)(const char *boundary_json, void *
  * Set the callback that receives each boundary of an episode the model
  * announces; NULL stops delivery.  boundary_json is a JSON object borrowed
  * for the call: {"type": "episode_started", episode_id, task, seed,
- * metadata} or {"type": "episode_ended", episode_id, outcome, ended_by,
- * reason, steps, duration_ms}; absent fields are null.
+ * metadata} or {"type": "episode_ended", episode_id, result, reason,
+ * detail, steps, duration_ms}; absent fields are null.
  *
  * Runs on the thread of the actions callback, one call at a time.
  * Boundaries and actions are delivered in the order received from the model:
@@ -1635,8 +1635,8 @@ int reactor_operator_start_episode(ReactorOperator *op, const char *start_json, 
 
 /*
  * End the episode running, whichever it is.  end_json is NULL, declaring
- * nothing (the model records it as aborted), or a JSON object with outcome
- * ("success", "failure" or "aborted") and reason (string), each optional.
+ * nothing (the model records it as aborted), or a JSON object with result
+ * ("success", "failure" or "aborted") and detail (string), each optional.
  * Blocks until the model announced the end; the robot hears it as any other
  * end and plays no chunk of the episode after it.
  *

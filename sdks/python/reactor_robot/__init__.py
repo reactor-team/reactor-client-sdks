@@ -51,8 +51,8 @@ episode with its actions::
     async for ep in op.episodes():
         async for a in ep:  # the actions of this episode, until it ends
             if done(a):
-                await asyncio.to_thread(op.end_episode, outcome="success")
-        print(ep.episode.id, ep.ended.outcome)
+                await asyncio.to_thread(op.end_episode, result="success")
+        print(ep.episode.id, ep.ended.result)
 
 Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
 """
@@ -63,7 +63,6 @@ from ._robot import (
     Capture,
     Episode,
     EpisodeEnded,
-    EpisodeResult,
     EpisodeScope,
     EpisodeSummary,
     InvalidArgumentError,
@@ -86,7 +85,7 @@ __all__ = [
     "Actions",
     "Episode",
     "EpisodeEnded",
-    "EpisodeResult",
+    "EpisodeSummary",
     "EpisodeScope",
     "MediaReceived",
     "now_us",
