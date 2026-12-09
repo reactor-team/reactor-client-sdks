@@ -280,9 +280,9 @@ impl PeerTransport for PolicyTransport {
                     return Ok(());
                 }
                 episodes.running = false;
-                let aborted = data.get("outcome").and_then(Value::as_str) == Some("aborted");
-                let outcome = if aborted { "aborted" } else { "end_episode" };
-                self.broadcast(ended(episodes.started, outcome));
+                let aborted = data.get("result").and_then(Value::as_str) == Some("aborted");
+                let result = if aborted { "aborted" } else { "success" };
+                self.broadcast(ended(episodes.started, result));
                 if self.others_between.load(Ordering::SeqCst) {
                     episodes.started += 1;
                     self.broadcast(json!({"type": "episode_started", "data": {
@@ -476,7 +476,7 @@ async fn end_episode_with_aborted_ends_it_as_aborted() {
         transport.commands().last().unwrap(),
         &(
             "end_episode".to_string(),
-            json!({"outcome": "aborted", "episode_id": episode.id as f64})
+            json!({"result": "aborted", "episode_id": episode.id as f64})
         )
     );
     robot.disconnect().await;

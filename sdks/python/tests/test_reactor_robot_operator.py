@@ -520,7 +520,7 @@ class TestEpisodes:
     ) -> None:
         operator.start_episode()
         operator.end_episode("failure", episode_id=1)
-        assert lib.episode_commands[-1] == ("end_episode", {"outcome": "failure", "episode_id": 1})
+        assert lib.episode_commands[-1] == ("end_episode", {"result": "failure", "episode_id": 1})
 
     def test_a_refusal_is_raised_with_the_models_message(
         self, lib: FakeOperatorLib, operator: Operator

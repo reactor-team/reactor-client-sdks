@@ -607,8 +607,8 @@ class Operator:
 
     def end_episode(
         self,
-        outcome: Outcome | None = None,
-        reason: str | None = None,
+        result: EpisodeResult | None = None,
+        detail: str | None = None,
         *,
         episode_id: int | None = None,
     ) -> EpisodeEnded | None:
@@ -622,7 +622,8 @@ class Operator:
         Args:
             result: ``"success"``, ``"failure"`` or ``"aborted"``; None, the
                 default, declares nothing, and the model records ``aborted``.
-            reason: Why, for a person to read; left out when None.
+            detail: Free text about the result, for a person to read; left
+                out when None.
             episode_id: The episode to end: the model ends it only while it
                 is the one running, never another that started since. None,
                 the default, ends whichever runs.
@@ -643,10 +644,10 @@ class Operator:
         """
         self._require_episodes("end_episode()")
         fields: dict[str, Any] = {}
-        if outcome is not None:
-            fields["outcome"] = outcome
-        if reason is not None:
-            fields["reason"] = reason
+        if result is not None:
+            fields["result"] = result
+        if detail is not None:
+            fields["detail"] = detail
         if episode_id is not None:
             fields["episode_id"] = episode_id
         lib = self._lib

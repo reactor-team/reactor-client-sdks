@@ -1992,8 +1992,8 @@ int reactor_operator_start_episode(ReactorOperator *op, const char *start_json, 
 
 /*
  * End the episode running, whichever it is.  end_json is NULL, declaring
- * nothing (the model records it as aborted), or a JSON object with outcome
- * ("success", "failure" or "aborted"), reason (string) and episode_id (the
+ * nothing (the model records it as aborted), or a JSON object with result
+ * ("success", "failure" or "aborted"), detail (string) and episode_id (the
  * episode to end, and no other that started since), each optional.
  * Blocks until the model announced the end; the robot hears it as any other
  * end and plays no chunk of the episode after it.

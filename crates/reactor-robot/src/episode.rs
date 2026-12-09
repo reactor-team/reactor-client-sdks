@@ -11,10 +11,10 @@
 //! {"type": "start_episode",   "data": {"task": "pick the cube", "seed": 7}}
 //! {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
 //!                                      "seed": 7, "metadata": {}}}
-//! {"type": "end_episode",     "data": {"outcome": "success", "reason": "in the bin",
+//! {"type": "end_episode",     "data": {"result": "failure", "detail": "dropped the cube",
 //!                                      "episode_id": 2}}
-//! {"type": "episode_ended",   "data": {"episode_id": 2, "outcome": "success",
-//!                                      "ended_by": "end_episode", "reason": "in the bin",
+//! {"type": "episode_ended",   "data": {"episode_id": 2, "result": "failure",
+//!                                      "reason": "end_episode", "detail": "dropped the cube",
 //!                                      "steps": 41, "duration_ms": 2050.4}}
 //! ```
 //!
@@ -210,9 +210,9 @@ impl EpisodeResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EpisodeEnd {
     /// How it turned out; the model records `aborted` when `None`.
-    pub outcome: Option<EpisodeResult>,
-    /// Why, for a person to read.
-    pub reason: Option<String>,
+    pub result: Option<EpisodeResult>,
+    /// Free text about the result, for a person to read.
+    pub detail: Option<String>,
     /// The episode to end: the model ends it only if it is the one running,
     /// and refuses with `no_episode` otherwise. `None` ends whichever runs.
     pub episode_id: Option<u64>,
@@ -687,7 +687,7 @@ pub(crate) async fn end(
     }
     let mut end = EpisodeEnd::new().with_episode(id);
     if aborted {
-        end = end.with_outcome(EpisodeOutcome::Aborted);
+        end = end.with_result(EpisodeResult::Aborted);
     }
     let data = end.data();
     end_running(reactor, joined, tracker, data, Some(id)).await
