@@ -681,6 +681,8 @@ mod tests {
             stopped.lock().unwrap().push("stop".into())
         }));
 
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Ready))
+            .unwrap();
         tx.unbounded_send(ReactorEvent::Message(actions())).unwrap();
         tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Disconnected))
             .unwrap();
