@@ -195,7 +195,7 @@ class FakeRobotLib:
             self.running_episode = None
         result = {
             "episode_id": episode_id,
-            "outcome": "aborted" if reached else "success",
+            "result": "aborted" if reached else "success",
             "steps": max_steps if reached else 7,
             "duration_ms": 125.5,
             "reached_max_steps": reached,
@@ -821,7 +821,7 @@ class TestRunEpisodes:
 
         assert [r.episode.id for r in results] == [1, 2, 3]
         assert all(r.episode.task == "pick the cube" for r in results)
-        assert [(r.outcome, r.steps, r.reached_max_steps) for r in results] == [
+        assert [(r.result, r.steps, r.reached_max_steps) for r in results] == [
             ("aborted", 20, True)
         ] * 3
         assert all(r.duration_ms == 125.5 for r in results)
@@ -843,7 +843,7 @@ class TestRunEpisodes:
         with robot.episode(task="pick the cube") as ep:
             result = ep.run()
         assert lib.episode_calls[1] == ("run", (1, -1))
-        assert (result.episode, result.outcome, result.steps) == (ep, "success", 7)
+        assert (result.episode, result.result, result.steps) == (ep, "success", 7)
         assert result.reached_max_steps is False
         # The episode had ended: leaving the block sends nothing more.
         assert lib.episode_calls[-1] == ("end", (1, 0))

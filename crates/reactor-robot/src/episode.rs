@@ -26,8 +26,8 @@
 //! (its step limit, a reset), by another client, or by the robot itself once
 //! it handed on a number of chunks of it ([`Robot::run_episode`]). It can
 //! run a number of them in a row, with a hook before each to set the scene,
-//! and gets back how each turned out: its outcome, its steps and its
-//! duration ([`Robot::run_episodes`], [`EpisodeResult`]).
+//! and gets back how each turned out: its result, its steps and its
+//! duration ([`Robot::run_episodes`], [`EpisodeSummary`]).
 //!
 //! [`Robot::run_episode`]: crate::Robot::run_episode
 //! [`Robot::run_episodes`]: crate::Robot::run_episodes
@@ -204,11 +204,11 @@ pub enum EpisodeError {
 /// How an episode a robot ran turned out: one per episode of
 /// [`Robot::run_episodes`](crate::Robot::run_episodes).
 #[derive(Debug, Clone, PartialEq)]
-pub struct EpisodeResult {
+pub struct EpisodeSummary {
     /// The episode, as the model announced its start.
     pub episode: Episode,
     /// How it ended, as the model announced it in `episode_ended`.
-    pub outcome: String,
+    pub result: String,
     /// How many steps the policy ran in it, as the model counted them. May
     /// exceed the `max_steps` the robot ran it for by the steps already on
     /// their way when the robot ended it.
@@ -222,11 +222,11 @@ pub struct EpisodeResult {
     pub reached_max_steps: bool,
 }
 
-impl EpisodeResult {
+impl EpisodeSummary {
     fn new(episode: Episode, ended: EpisodeEnded, reached_max_steps: bool) -> Self {
         Self {
             episode,
-            outcome: ended.outcome,
+            result: ended.result,
             steps: ended.steps,
             duration_ms: ended.duration_ms,
             reached_max_steps,
@@ -608,7 +608,7 @@ pub(crate) async fn run(
     tracker: &EpisodeTracker,
     id: u64,
     max_steps: Option<u64>,
-) -> Result<EpisodeResult, EpisodeError> {
+) -> Result<EpisodeSummary, EpisodeError> {
     // Both subscribed before the first check, so no change between a check
     // and the wait that follows it is missed.
     let mut changes = tracker.watch();
@@ -620,12 +620,12 @@ pub(crate) async fn run(
     loop {
         if let Some(ended) = tracker.ended(id) {
             // Ended by the model, another client or another run.
-            return Ok(EpisodeResult::new(episode, ended, false));
+            return Ok(EpisodeSummary::new(episode, ended, false));
         }
         let Some(steps) = tracker.steps(id) else {
             // It may have ended between the two reads.
             return match tracker.ended(id) {
-                Some(ended) => Ok(EpisodeResult::new(episode, ended, false)),
+                Some(ended) => Ok(EpisodeSummary::new(episode, ended, false)),
                 None => Err(EpisodeError::NotRunning { id }),
             };
         };
@@ -633,7 +633,7 @@ pub(crate) async fn run(
             reached = true;
             if tracker.claim_limit_close(id) {
                 if let Some(ended) = end(reactor, joined.clone(), tracker, id, false).await? {
-                    return Ok(EpisodeResult::new(episode, ended, true));
+                    return Ok(EpisodeSummary::new(episode, ended, true));
                 }
             }
             // Another run closes it, or it ended meanwhile by someone else:

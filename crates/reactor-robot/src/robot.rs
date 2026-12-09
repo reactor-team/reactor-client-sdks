@@ -31,7 +31,7 @@ use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::RobotConfig;
-use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeResult, EpisodeStart};
+use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
@@ -429,7 +429,7 @@ impl Robot {
         &self,
         id: u64,
         max_steps: Option<u64>,
-    ) -> Result<EpisodeResult, EpisodeError> {
+    ) -> Result<EpisodeSummary, EpisodeError> {
         let tracker = self.actions.episodes();
         episode::run(&self.reactor, self.joined(), tracker, id, max_steps).await
     }
@@ -452,7 +452,7 @@ impl Robot {
         count: usize,
         mut before_each: impl FnMut(usize),
         max_steps: Option<u64>,
-    ) -> Result<Vec<EpisodeResult>, EpisodeError> {
+    ) -> Result<Vec<EpisodeSummary>, EpisodeError> {
         let mut results = Vec::with_capacity(count);
         for index in 0..count {
             before_each(index);

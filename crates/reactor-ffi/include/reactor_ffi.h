@@ -1469,7 +1469,7 @@ ReactorEpisodeRun *reactor_robot_episode_run(ReactorRobot *robot, uint64_t episo
 /*
  * Run the episode until it ends, and store how it turned out in
  * *result_json_out, a JSON object to release with reactor_free_string():
- * episode_id, outcome (as the model announced it), steps (as the model
+ * episode_id, result (as the model announced it), steps (as the model
  * counted them), duration_ms and reached_max_steps.  It ends by the model,
  * another client, or the robot: once the actions callback returned from the
  * episode's max_steps-th chunk, the robot ends it with end_episode, not as

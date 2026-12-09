@@ -199,7 +199,7 @@ class Episode:
     metadata: dict[str, Any]
     _robot: Robot | None = field(default=None, repr=False, compare=False)
 
-    def run(self, max_steps: int | None = None) -> EpisodeResult:
+    def run(self, max_steps: int | None = None) -> EpisodeSummary:
         """Run this episode until it ends, and return how it turned out.
 
         The same as ``robot.run_episode(self, max_steps)``.
@@ -213,13 +213,14 @@ class Episode:
 
 
 @dataclass(frozen=True)
-class EpisodeResult:
+class EpisodeSummary:
     """How an episode a robot ran turned out: one per episode of
     `Robot.run_episodes`.
 
     Attributes:
         episode: The episode.
-        outcome: How it ended, as the model announced it.
+        result: How it turned out, as the model announced it: ``success``,
+            ``failure`` or ``aborted``.
         steps: How many steps the policy ran in it, as the model counted them.
             May exceed the ``max_steps`` it ran for by the steps already on
             their way when the robot ended it.
@@ -232,7 +233,7 @@ class EpisodeResult:
     """
 
     episode: Episode
-    outcome: str
+    result: str
     steps: int
     duration_ms: float
     reached_max_steps: bool
@@ -805,7 +806,7 @@ class Robot:
             _robot=self,
         )
 
-    def run_episode(self, episode: Episode, max_steps: int | None = None) -> EpisodeResult:
+    def run_episode(self, episode: Episode, max_steps: int | None = None) -> EpisodeSummary:
         """Run `episode` until it ends, and return how it turned out.
 
         It ends by the model (its step limit, a reset), by another client (an
@@ -868,9 +869,9 @@ class Robot:
             raw = json.loads(ctypes.string_at(result.value).decode())
         finally:
             lib.reactor_free_string(result)
-        return EpisodeResult(
+        return EpisodeSummary(
             episode=episode,
-            outcome=str(raw["outcome"]),
+            result=str(raw["result"]),
             steps=int(raw["steps"]),
             duration_ms=float(raw["duration_ms"]),
             reached_max_steps=bool(raw["reached_max_steps"]),
@@ -882,12 +883,12 @@ class Robot:
         count: int,
         before_each: Callable[[int], object] | None = None,
         max_steps: int | None = None,
-    ) -> list[EpisodeResult]:
+    ) -> list[EpisodeSummary]:
         """Run `count` episodes of `task` in a row, and return how each turned
         out, in order: for an evaluation::
 
             results = robot.run_episodes("pick the cube", 10, reset_scene, max_steps=200)
-            print(sum(r.outcome == "success" for r in results), "of", len(results))
+            print(sum(r.result == "success" for r in results), "of", len(results))
 
         Before each, `before_each` is called with its index, from 0, to set
         the scene; the episode starts once it returns. Each then runs as
@@ -901,7 +902,7 @@ class Robot:
         """
         if count < 0:
             raise ValueError(f"run_episodes(): count must be 0 or more, got {count}")
-        results: list[EpisodeResult] = []
+        results: list[EpisodeSummary] = []
         for index in range(count):
             if before_each is not None:
                 before_each(index)

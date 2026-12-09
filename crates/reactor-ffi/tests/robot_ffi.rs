@@ -598,7 +598,7 @@ fn an_episode_runs_through_the_c_abi_until_its_max_steps() {
         assert_eq!(status, REACTOR_ROBOT_OK, "{result}");
         let result: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(result["episode_id"], json!(episode));
-        assert_eq!(result["outcome"], json!("end_episode"));
+        assert_eq!(result["result"], json!("success"));
         assert_eq!(result["reached_max_steps"], json!(true));
         assert!(result["steps"].is_u64() && result["duration_ms"].is_f64());
         assert_eq!(seen.calls.load(Ordering::SeqCst), 2);

@@ -802,9 +802,9 @@ pub struct ReactorEpisodeRun {
 
 /// What [`reactor_episode_run_wait`] reports of an episode, as JSON.
 #[derive(serde::Serialize)]
-struct EpisodeResultJson<'a> {
+struct EpisodeSummaryJson<'a> {
     episode_id: u64,
-    outcome: &'a str,
+    result: &'a str,
     steps: u64,
     duration_ms: f64,
     reached_max_steps: bool,
@@ -840,7 +840,7 @@ pub unsafe extern "C" fn reactor_robot_episode_run(
 /// Run the episode of `run` until it ends, and store how it turned out in
 /// `*result_json_out`, a JSON object the caller releases with
 /// [`reactor_free_string`](crate::reactor_free_string): `episode_id`,
-/// `outcome` (as the model announced it), `steps` (as the model counted
+/// `result` (as the model announced it), `steps` (as the model counted
 /// them), `duration_ms` and `reached_max_steps`.
 ///
 /// The episode ends by the model, another client, or the robot: once the
@@ -878,9 +878,9 @@ pub unsafe extern "C" fn reactor_episode_run_wait(
         let result = runtime()
             .block_on(run.robot.run_episode(run.episode_id, run.max_steps))
             .map_err(episode_failure)?;
-        let json = serde_json::to_string(&EpisodeResultJson {
+        let json = serde_json::to_string(&EpisodeSummaryJson {
             episode_id: result.episode.id,
-            outcome: &result.outcome,
+            result: &result.result,
             steps: result.steps,
             duration_ms: result.duration_ms,
             reached_max_steps: result.reached_max_steps,

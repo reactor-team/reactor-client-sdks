@@ -1,7 +1,7 @@
 //! A connected [`Robot`] running episodes for an evaluation: `run_episode`
 //! until the episode ends, by the model, another client or the robot's own
 //! `max_steps`, and `run_episodes`, a number of them in a row with a hook
-//! before each, one result per episode with its outcome, steps and duration.
+//! before each, one summary per episode with its result, steps and duration.
 //!
 //! The runtime is played in-process: [`LocalRuntime`] answers the local HTTP
 //! API and the WebRTC signaling, and [`PolicyTransport`] stands in for the
@@ -39,7 +39,7 @@ use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
-use reactor_robot::{EpisodeError, EpisodeResult, EpisodeStart, Robot, RobotConfig};
+use reactor_robot::{EpisodeError, EpisodeStart, EpisodeSummary, Robot, RobotConfig};
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -170,24 +170,24 @@ impl PolicyTransport {
         );
     }
 
-    /// Ends the running episode with `outcome`, by `by`, and tells every
-    /// client.
-    fn finish(&self, policy: &mut Policy, outcome: &str, by: &str) {
+    /// Ends the running episode with `result`, by `by`, and tells every
+    /// client: what ended it is its reason unless it succeeded.
+    fn finish(&self, policy: &mut Policy, result: &str, by: &str) {
         let running = policy.running.take().expect("an episode runs");
         self.broadcast(json!({"type": "episode_ended", "data": {
             "episode_id": running.id,
-            "outcome": outcome,
-            "ended_by": by,
-            "reason": null,
+            "result": result,
+            "reason": if result == "success" { None } else { Some(by) },
+            "detail": null,
             "steps": running.steps,
             "duration_ms": running.started.elapsed().as_secs_f64() * 1000.0,
         }}));
     }
 
-    /// Ends the running episode as another client does, with `outcome`.
-    fn end_by_another_client(&self, outcome: &str) {
+    /// Ends the running episode as another client does, with `result`.
+    fn end_by_another_client(&self, result: &str) {
         let mut policy = self.policy.lock().unwrap();
-        self.finish(&mut policy, outcome, "end_episode");
+        self.finish(&mut policy, result, "end_episode");
     }
 
     /// One step on an observation: a chunk of the running episode, if any.
@@ -302,12 +302,12 @@ impl PeerTransport for PolicyTransport {
                     self.refuse(&id, "no_episode");
                     return Ok(());
                 }
-                let outcome = data
-                    .get("outcome")
+                let result = data
+                    .get("result")
                     .and_then(Value::as_str)
                     .unwrap_or("aborted")
                     .to_owned();
-                self.finish(&mut policy, &outcome, "end_episode");
+                self.finish(&mut policy, &result, "end_episode");
                 self.acknowledge(&id);
             }
             _ => self.acknowledge(&id),
@@ -442,7 +442,7 @@ async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn run_episodes_runs_count_episodes_each_with_its_outcome_steps_and_duration() {
+async fn run_episodes_runs_count_episodes_each_with_its_result_steps_and_duration() {
     let (robot, transport) = connected(None).await;
     let _streaming = Streaming::start(&robot);
     let set_up = Arc::new(Mutex::new(Vec::new()));
@@ -471,7 +471,7 @@ async fn run_episodes_runs_count_episodes_each_with_its_outcome_steps_and_durati
         // Ended by the robot with a plain end_episode, which the model
         // reports as aborted.
         assert!(result.reached_max_steps, "{result:?}");
-        assert_eq!(result.outcome, "aborted");
+        assert_eq!(result.result, "aborted");
         assert!(result.steps >= 4, "{result:?}");
         assert!(result.duration_ms > 0.0, "{result:?}");
     }
@@ -502,9 +502,9 @@ async fn an_episode_the_model_ends_returns_how_it_ended_and_is_not_ended_again()
         .unwrap();
     assert_eq!(
         result,
-        EpisodeResult {
+        EpisodeSummary {
             episode,
-            outcome: "aborted".into(),
+            result: "aborted".into(),
             steps: 3,
             duration_ms: result.duration_ms,
             reached_max_steps: false,
@@ -522,7 +522,7 @@ async fn an_episode_the_model_ends_returns_how_it_ended_and_is_not_ended_again()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_episode_another_client_ends_returns_the_outcome_it_declared() {
+async fn an_episode_another_client_ends_returns_the_result_it_declared() {
     let (robot, transport) = connected(None).await;
     let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
     let running = {
@@ -533,7 +533,7 @@ async fn an_episode_another_client_ends_returns_the_outcome_it_declared() {
     assert!(!running.is_finished());
     transport.end_by_another_client("success");
     let result = within("run_episode()", running).await.unwrap().unwrap();
-    assert_eq!(result.outcome, "success");
+    assert_eq!(result.result, "success");
     assert!(!result.reached_max_steps);
     assert_eq!(result.steps, 0);
 
@@ -626,7 +626,7 @@ fn spawn_run(
     robot: &Arc<Robot>,
     id: u64,
     max_steps: u64,
-) -> tokio::task::JoinHandle<Result<EpisodeResult, EpisodeError>> {
+) -> tokio::task::JoinHandle<Result<EpisodeSummary, EpisodeError>> {
     let robot = Arc::clone(robot);
     tokio::spawn(async move { robot.run_episode(id, Some(max_steps)).await })
 }
@@ -641,7 +641,7 @@ async fn of_concurrent_runs_of_an_episode_only_the_one_that_ended_it_reached_max
         let mut reached = Vec::new();
         for run in runs {
             let result = within("run_episode()", run).await.unwrap().unwrap();
-            assert_eq!(result.outcome, "aborted", "{limits:?}: {result:?}");
+            assert_eq!(result.result, "aborted", "{limits:?}: {result:?}");
             reached.push(result.reached_max_steps);
         }
         assert_eq!(
@@ -667,7 +667,7 @@ async fn a_run_whose_close_another_client_beat_did_not_reach_max_steps() {
     let run = spawn_run(&robot, episode.id, 3);
     let _streaming = Streaming::start(&robot);
     let result = within("run_episode()", run).await.unwrap().unwrap();
-    assert_eq!(result.outcome, "success");
+    assert_eq!(result.result, "success");
     assert!(!result.reached_max_steps, "{result:?}");
     robot.disconnect().await;
 }
