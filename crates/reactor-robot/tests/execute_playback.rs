@@ -346,6 +346,9 @@ fn a_chunk_offered_as_soon_as_the_executor_starts_has_its_due_row_handed_on() {
     );
     // Row 0 is due at once and owns a whole second, so it is never late.
     executor.offer(chunk(0, clock.now_us(), 1, 1000.0));
-    wait_for("row 0", || executor.stats().played == 1);
+    // The row is counted as played before its callback returns, so wait for
+    // what the callback saw rather than for the count.
+    wait_for("row 0", || !played.lock().unwrap().is_empty());
     assert_eq!(*played.lock().unwrap(), [0]);
+    assert_eq!(executor.stats().played, 1);
 }
