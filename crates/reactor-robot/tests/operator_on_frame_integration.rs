@@ -746,6 +746,8 @@ async fn an_operator_refuses_a_session_in_a_mode_it_does_not_know() {
     let connection = Arc::new(Connection {
         events: tx,
         sending: Mutex::default(),
+        fail_resume: Mutex::default(),
+        fail_pause: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(Runtime {
