@@ -15,7 +15,6 @@ import ctypes
 import dataclasses
 import json
 import logging
-import queue
 import threading
 import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
@@ -25,7 +24,9 @@ from typing import Any, Literal
 from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL
 
-from ._robot import _WEDGED, Actions, Episode, EpisodeEnded, RobotError, _check
+from ._actions import Actions, _Dispatcher
+from ._errors import RobotError, _check
+from ._robot import _WEDGED, Episode, EpisodeEnded
 
 _log = logging.getLogger("reactor_robot")
 
@@ -40,10 +41,6 @@ EpisodeCallback = Callable[[Episode | EpisodeEnded], Coroutine[Any, Any, None] |
 
 #: How an episode turned out, as `Operator.end_episode` declares it.
 EpisodeResult = Literal["success", "failure", "aborted"]
-
-#: A callback waiting to run: the generation it was queued in, the callback,
-#: and what it is called with.
-_Call = tuple[int, Callable[[Any], Coroutine[Any, Any, None] | None], Any]
 
 #: How many actions one `Operator.actions()` iterator holds by default before
 #: dropping the oldest.
@@ -335,17 +332,10 @@ class Operator:
         self._watched: tuple[str, ...] = ()
         self._route: tuple[OperatorActionsCallback, asyncio.AbstractEventLoop | None] | None = None
         self._episode_route: tuple[EpisodeCallback, asyncio.AbstractEventLoop | None] | None = None
-        # Each queued call carries the generation it was queued in; close()
-        # moves to the next, so nothing queued before it runs after it.
-        self._generation = 0
-        # The actions and episode callbacks share one queue, so that on one
-        # thread, or one loop, they run in the order the model sent both.
-        self._pending: queue.SimpleQueue[_Call] = queue.SimpleQueue()
-        # Held by the thread running dispatch(), so callbacks run one at a time.
-        self._dispatch_lock = threading.Lock()
-        # Touched only on the loop the callback was set with.
-        self._on_loop: collections.deque[_Call] = collections.deque()
-        self._drain: asyncio.Task[None] | None = None
+        # The actions and episode callbacks share one dispatcher, so that on
+        # one thread, or one loop, they run in the order the model sent both;
+        # close() drops what it still holds.
+        self._calls = _Dispatcher()
         self._streams: weakref.WeakKeyDictionary[_ActionsStream, asyncio.AbstractEventLoop] = (
             weakref.WeakKeyDictionary()
         )
@@ -720,30 +710,7 @@ class Operator:
         Threads calling it at once take turns: the callbacks run one at a time.
         Calls queued before `close()` never run.
         """
-        with self._dispatch_lock:
-            ran = 0
-            try:
-                if timeout == 0:
-                    item = self._pending.get_nowait()
-                else:
-                    item = self._pending.get(timeout=timeout)
-            except queue.Empty:
-                return 0
-            while True:
-                generation, callback, argument = item
-                if generation == self._generation:
-                    try:
-                        result = callback(argument)
-                        if asyncio.iscoroutine(result):
-                            result.close()
-                            _log.error("async callback %r needs an event loop", callback)
-                    except Exception:
-                        _log.exception("error in callback %r", callback)
-                    ran += 1
-                try:
-                    item = self._pending.get_nowait()
-                except queue.Empty:
-                    return ran
+        return self._calls.dispatch(timeout)
 
     def actions(self, *, maxsize: int = DEFAULT_ACTIONS_QUEUE) -> AsyncIterator[OperatorActions]:
         """Iterate over the joined actions on the running event loop::
@@ -812,40 +779,7 @@ class Operator:
         if route is None:
             return
         callback, loop = route
-        generation = self._generation
-        if loop is None:
-            self._pending.put((generation, callback, argument))
-            return
-        try:
-            loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, argument)
-        except RuntimeError:
-            _log.debug("a callback's argument arrived after the event loop closed; dropping it")
-
-    def _enqueue_on_loop(
-        self,
-        generation: int,
-        callback: Callable[[Any], Coroutine[Any, Any, None] | None],
-        argument: Any,
-    ) -> None:
-        """On the loop: queue the call for the one task that runs callbacks
-        there, so an `async def` callback finishes before the next one starts."""
-        if generation != self._generation:
-            return
-        self._on_loop.append((generation, callback, argument))
-        if self._drain is None or self._drain.done():
-            self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
-
-    async def _drain_on_loop(self) -> None:
-        while self._on_loop:
-            generation, callback, argument = self._on_loop.popleft()
-            if generation != self._generation:
-                continue
-            try:
-                result = callback(argument)
-                if asyncio.iscoroutine(result):
-                    await result
-            except Exception:
-                _log.exception("error in callback %r", callback)
+        self._calls.post(callback, argument, loop)
 
     def close(self) -> None:
         """Leave the session and release the operator; the session goes on.
@@ -867,12 +801,7 @@ class Operator:
             return
         # Actions queued for a thread or a loop and not run yet are dropped;
         # a callback already running finishes.
-        self._generation += 1
-        while True:
-            try:
-                self._pending.get_nowait()
-            except queue.Empty:
-                break
+        self._calls.close()
         if self._lib.reactor_operator_destroy(ctypes.c_void_p(handle)) != 0:
             # The library may still call them: keep them alive for good.
             _WEDGED.append(self._trampoline)

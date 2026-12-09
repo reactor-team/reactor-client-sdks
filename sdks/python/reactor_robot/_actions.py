@@ -1,0 +1,242 @@
+"""The policy's actions as the robot gets them, and the one ordered delivery
+`Robot` and `Operator` both hand their callbacks through."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import json
+import logging
+import queue
+import threading
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from typing import Any
+
+from reactor_sdk import _ffi
+
+_log = logging.getLogger("reactor_robot")
+
+#: A callback a `_Dispatcher` runs: a plain function, or an `async def` one
+#: when it runs on an event loop.
+_Callback = Callable[[Any], Coroutine[Any, Any, None] | None]
+
+#: A callback waiting to run: the generation it was queued in, the callback,
+#: and what it is called with.
+_Call = tuple[int, _Callback, Any]
+
+
+@dataclass(frozen=True)
+class Actions:
+    """The actions the policy computed for one step.
+
+    Attributes:
+        step: The step that computed them, counted from 0 in the session.
+        capture_time_us: The stamp of the capture the step observed, exactly
+            as the robot sent it.
+        chunk: The actions, one row per action and one value per column; at
+            least one row and one column.
+        dt_ms: Milliseconds between two consecutive rows; above zero.
+        names: The name of each column, or None when the policy left them
+            unnamed.
+        extra: Anything else the policy returned; empty when nothing.
+        generate_ms: Milliseconds the policy took to compute the chunk.
+        observation_age_ms: Milliseconds from the runtime receiving the capture
+            to sending the chunk.
+        episode_id: The episode the step ran in, numbered from 1 in the
+            session as `Episode.id` is, or None from a model that runs no
+            episodes. The robot never hands on a chunk of an episode other
+            than the one running.
+    """
+
+    step: int
+    capture_time_us: int
+    chunk: tuple[tuple[float, ...], ...]
+    dt_ms: float
+    names: tuple[str, ...] | None
+    extra: dict[str, Any]
+    generate_ms: float
+    observation_age_ms: float
+    episode_id: int | None
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """`(rows, columns)` of the chunk."""
+        return (len(self.chunk), len(self.chunk[0]) if self.chunk else 0)
+
+    @classmethod
+    def _from_native(cls, raw: _ffi.ReactorRobotActions) -> Actions:
+        """Copy the borrowed native actions into Python values."""
+        rows, columns = int(raw.rows), int(raw.columns)
+        flat = raw.chunk[: rows * columns] if raw.chunk else []
+        chunk = tuple(tuple(flat[r * columns : (r + 1) * columns]) for r in range(rows))
+        names = (
+            tuple(raw.names[i].decode("utf-8", "replace") for i in range(columns))
+            if raw.names
+            else None
+        )
+        extra = json.loads(raw.extra_json) if raw.extra_json else {}
+        return cls(
+            step=int(raw.step),
+            capture_time_us=int(raw.capture_time_us),
+            chunk=chunk,
+            dt_ms=float(raw.dt_ms),
+            names=names,
+            extra=extra,
+            generate_ms=float(raw.generate_ms),
+            observation_age_ms=float(raw.observation_age_ms),
+            episode_id=int(raw.episode_id) or None,
+        )
+
+
+@dataclass(frozen=True)
+class ActionRow:
+    """One row of a chunk, handed to `Robot.execute` when it is due.
+
+    Attributes:
+        step: The step of the chunk, counted from 0 in the session.
+        index: The row's index in its chunk, from 0.
+        rows: How many rows the chunk has.
+        values: The row's values, one per column.
+        due_us: When the row is due, in microseconds on the robot's clock
+            (`now_us`): the chunk's `capture_time_us` plus ``index * dt_ms``.
+        capture_time_us: The stamp of the capture the chunk's step observed.
+        dt_ms: Milliseconds between two consecutive rows.
+        episode_id: The episode the step ran in, or None from a model that
+            runs no episodes.
+    """
+
+    step: int
+    index: int
+    rows: int
+    values: tuple[float, ...]
+    due_us: int
+    capture_time_us: int
+    dt_ms: float
+    episode_id: int | None
+
+    @property
+    def last(self) -> bool:
+        """Whether this is the chunk's last row."""
+        return self.index + 1 == self.rows
+
+    @classmethod
+    def _from_native(cls, raw: _ffi.ReactorRobotActionRow) -> ActionRow:
+        columns = int(raw.columns)
+        values = tuple(raw.values[:columns]) if raw.values else ()
+        return cls(
+            step=int(raw.step),
+            index=int(raw.index),
+            rows=int(raw.rows),
+            values=values,
+            due_us=int(raw.due_us),
+            capture_time_us=int(raw.capture_time_us),
+            dt_ms=float(raw.dt_ms),
+            episode_id=int(raw.episode_id) or None,
+        )
+
+
+class _Dispatcher:
+    """Runs a client's callbacks once each, in the order their arguments
+    arrived, one call at a time: on the event loop each callback was set
+    with, or on whichever thread calls `dispatch` for those set without one.
+
+    Each queued call carries the generation it was queued in; `close` moves
+    to the next and drops what waits, so nothing queued before it runs after.
+
+    `what` names the callbacks in what it logs, and `late` is what it logs
+    for an argument that arrives once the loop it was meant for closed.
+    """
+
+    def __init__(
+        self,
+        what: str = "callback",
+        late: str = "a callback's argument arrived after the event loop closed; dropping it",
+    ) -> None:
+        self._what = what
+        self._late = late
+        self._generation = 0
+        self._pending: queue.SimpleQueue[_Call] = queue.SimpleQueue()
+        # Held by the thread running dispatch(), so callbacks run one at a time.
+        self._dispatch_lock = threading.Lock()
+        # Touched only on the loop the calls were posted to.
+        self._on_loop: collections.deque[_Call] = collections.deque()
+        self._drain: asyncio.Task[None] | None = None
+
+    def post(
+        self,
+        callback: _Callback,
+        argument: Any,
+        loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        """Queue `callback(argument)`: on `loop`, behind every call posted to
+        it before, or for `dispatch` without one. From any thread."""
+        generation = self._generation
+        if loop is None:
+            self._pending.put((generation, callback, argument))
+            return
+        try:
+            loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, argument)
+        except RuntimeError:
+            _log.debug(self._late)
+
+    def dispatch(self, timeout: float | None = 0.0) -> int:
+        """Run the calls waiting for a thread, on this one: wait up to
+        `timeout` seconds (None: for ever) for the first, then run every one
+        already waiting, and return how many ran. Threads calling it at once
+        take turns."""
+        with self._dispatch_lock:
+            ran = 0
+            try:
+                if timeout == 0:
+                    item = self._pending.get_nowait()
+                else:
+                    item = self._pending.get(timeout=timeout)
+            except queue.Empty:
+                return 0
+            while True:
+                generation, callback, argument = item
+                if generation == self._generation:
+                    try:
+                        result = callback(argument)
+                        if asyncio.iscoroutine(result):
+                            result.close()
+                            _log.error("async %s %r needs an event loop", self._what, callback)
+                    except Exception:
+                        _log.exception("error in %s %r", self._what, callback)
+                    ran += 1
+                try:
+                    item = self._pending.get_nowait()
+                except queue.Empty:
+                    return ran
+
+    def close(self) -> None:
+        """Drop every call queued and not run yet, for a thread or a loop; a
+        call already running finishes."""
+        self._generation += 1
+        while True:
+            try:
+                self._pending.get_nowait()
+            except queue.Empty:
+                break
+
+    def _enqueue_on_loop(self, generation: int, callback: _Callback, argument: Any) -> None:
+        """On the loop: queue the call for the one task that runs callbacks
+        there, so an `async def` callback finishes before the next one starts."""
+        if generation != self._generation:
+            return
+        self._on_loop.append((generation, callback, argument))
+        if self._drain is None or self._drain.done():
+            self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
+
+    async def _drain_on_loop(self) -> None:
+        while self._on_loop:
+            generation, callback, argument = self._on_loop.popleft()
+            if generation != self._generation:
+                continue
+            try:
+                result = callback(argument)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                _log.exception("error in %s %r", self._what, callback)

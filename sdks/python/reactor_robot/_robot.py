@@ -25,6 +25,21 @@ from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL, fetch_jwt
 from reactor_sdk.client import LOCAL_API_URL
 
+from ._actions import ActionRow, Actions, _Dispatcher
+from ._capture import Capture, _image_bytes
+from ._errors import (
+    CaptureFailedError,
+    CaptureOtherEpisodeError,
+    CaptureSkippedError,
+    InvalidArgumentError,
+    NotConnectedError,
+    RobotError,
+    UnknownCameraError,  # noqa: F401 - re-exported from its old home
+    UnknownTrackError,  # noqa: F401 - re-exported from its old home
+    _check,
+    _lib,
+)
+
 _log = logging.getLogger("reactor_robot")
 
 #: What `on_actions` accepts: a plain function, or an `async def` one when the
@@ -78,122 +93,6 @@ _STOP_SETS: Any = object()
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
-
-
-class RobotError(Exception):
-    """A call into the robot's native library failed.
-
-    Attributes:
-        status: The `REACTOR_ROBOT_*` status the library returned.
-    """
-
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-
-
-class InvalidArgumentError(RobotError, ValueError):
-    """An argument was refused: a configuration, a frame or a state."""
-
-
-class NotConnectedError(RobotError):
-    """The robot's session is no longer ready, so nothing was sent."""
-
-
-class UnknownCameraError(RobotError):
-    """A camera the model does not declare, or that the robot did not publish."""
-
-
-class UnknownTrackError(RobotError, LookupError):
-    """A name to watch is neither a camera of the model with a view nor one of
-    its outputs."""
-
-
-class CaptureSkippedError(Exception):
-    """A capture got no actions: the model answered a newer one first.
-
-    In streamed mode the model steps on the newest observation it has, so a
-    capture it never stepped on is answered by none.
-
-    Attributes:
-        capture_time_us: The stamp of the capture that got no actions.
-        answered_capture_time_us: The stamp of the newer capture answered.
-    """
-
-    def __init__(self, capture_time_us: int, answered_capture_time_us: int) -> None:
-        super().__init__(
-            f"capture {capture_time_us} us was skipped: the model answered capture "
-            f"{answered_capture_time_us} us first"
-        )
-        self.capture_time_us = capture_time_us
-        self.answered_capture_time_us = answered_capture_time_us
-
-
-class CaptureFailedError(Exception):
-    """A capture got no actions: the policy failed on the step that observed
-    it.
-
-    Attributes:
-        step: The step that failed, counted from 0 in the session.
-        capture_time_us: The stamp of the capture.
-        reason: The error the policy raised.
-    """
-
-    def __init__(self, step: int, capture_time_us: int, reason: str) -> None:
-        super().__init__(
-            f"the policy failed on step {step} (capture {capture_time_us} us): {reason}"
-        )
-        self.step = step
-        self.capture_time_us = capture_time_us
-        self.reason = reason
-
-
-class CaptureOtherEpisodeError(Exception):
-    """A capture got no actions: the model answered it in an episode other
-    than the one running, and the chunk was dropped, as every such chunk is.
-
-    Attributes:
-        capture_time_us: The stamp of the capture.
-        episode_id: The episode the chunk was computed in, or None.
-    """
-
-    def __init__(self, capture_time_us: int, episode_id: int | None) -> None:
-        super().__init__(
-            f"the actions of capture {capture_time_us} us belong to episode "
-            f"{episode_id!r}, not the one running"
-        )
-        self.capture_time_us = capture_time_us
-        self.episode_id = episode_id
-
-
-_ERRORS: dict[int, type[RobotError]] = {
-    _ffi.ROBOT_INVALID_ARGUMENT: InvalidArgumentError,
-    _ffi.ROBOT_NOT_CONNECTED: NotConnectedError,
-    _ffi.ROBOT_UNKNOWN_CAMERA: UnknownCameraError,
-    _ffi.ROBOT_UNKNOWN_TRACK: UnknownTrackError,
-}
-
-
-def _lib() -> Any:
-    lib = _ffi.get_lib()
-    if not _ffi.has_robot(lib):
-        raise RuntimeError(
-            "the loaded libreactor_ffi has no robot functions; rebuild it with "
-            "`cargo build -p reactor-ffi --release`"
-        )
-    return lib
-
-
-def _check(lib: Any, status: int, error: ctypes.c_void_p) -> None:
-    """Raise the error `status` stands for, with the message in `error`, and
-    release that message."""
-    message = ""
-    if error.value:
-        message = ctypes.string_at(error.value).decode("utf-8", "replace")
-        lib.reactor_free_string(error)
-    if status == _ffi.ROBOT_OK:
-        return
-    raise _ERRORS.get(status, RobotError)(status, message or f"robot call failed ({status})")
 
 
 def _check_hz(hz: float | None) -> float | None:
@@ -327,116 +226,6 @@ class RobotFuture(Generic[T]):
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Actions:
-    """The actions the policy computed for one step.
-
-    Attributes:
-        step: The step that computed them, counted from 0 in the session.
-        capture_time_us: The stamp of the capture the step observed, exactly
-            as the robot sent it.
-        chunk: The actions, one row per action and one value per column; at
-            least one row and one column.
-        dt_ms: Milliseconds between two consecutive rows; above zero.
-        names: The name of each column, or None when the policy left them
-            unnamed.
-        extra: Anything else the policy returned; empty when nothing.
-        generate_ms: Milliseconds the policy took to compute the chunk.
-        observation_age_ms: Milliseconds from the runtime receiving the capture
-            to sending the chunk.
-        episode_id: The episode the step ran in, numbered from 1 in the
-            session as `Episode.id` is, or None from a model that runs no
-            episodes. The robot never hands on a chunk of an episode other
-            than the one running.
-    """
-
-    step: int
-    capture_time_us: int
-    chunk: tuple[tuple[float, ...], ...]
-    dt_ms: float
-    names: tuple[str, ...] | None
-    extra: dict[str, Any]
-    generate_ms: float
-    observation_age_ms: float
-    episode_id: int | None
-
-    @property
-    def shape(self) -> tuple[int, int]:
-        """`(rows, columns)` of the chunk."""
-        return (len(self.chunk), len(self.chunk[0]) if self.chunk else 0)
-
-    @classmethod
-    def _from_native(cls, raw: _ffi.ReactorRobotActions) -> Actions:
-        """Copy the borrowed native actions into Python values."""
-        rows, columns = int(raw.rows), int(raw.columns)
-        flat = raw.chunk[: rows * columns] if raw.chunk else []
-        chunk = tuple(tuple(flat[r * columns : (r + 1) * columns]) for r in range(rows))
-        names = (
-            tuple(raw.names[i].decode("utf-8", "replace") for i in range(columns))
-            if raw.names
-            else None
-        )
-        extra = json.loads(raw.extra_json) if raw.extra_json else {}
-        return cls(
-            step=int(raw.step),
-            capture_time_us=int(raw.capture_time_us),
-            chunk=chunk,
-            dt_ms=float(raw.dt_ms),
-            names=names,
-            extra=extra,
-            generate_ms=float(raw.generate_ms),
-            observation_age_ms=float(raw.observation_age_ms),
-            episode_id=int(raw.episode_id) or None,
-        )
-
-
-@dataclass(frozen=True)
-class ActionRow:
-    """One row of a chunk, handed to `Robot.execute` when it is due.
-
-    Attributes:
-        step: The step of the chunk, counted from 0 in the session.
-        index: The row's index in its chunk, from 0.
-        rows: How many rows the chunk has.
-        values: The row's values, one per column.
-        due_us: When the row is due, in microseconds on the robot's clock
-            (`now_us`): the chunk's `capture_time_us` plus ``index * dt_ms``.
-        capture_time_us: The stamp of the capture the chunk's step observed.
-        dt_ms: Milliseconds between two consecutive rows.
-        episode_id: The episode the step ran in, or None from a model that
-            runs no episodes.
-    """
-
-    step: int
-    index: int
-    rows: int
-    values: tuple[float, ...]
-    due_us: int
-    capture_time_us: int
-    dt_ms: float
-    episode_id: int | None
-
-    @property
-    def last(self) -> bool:
-        """Whether this is the chunk's last row."""
-        return self.index + 1 == self.rows
-
-    @classmethod
-    def _from_native(cls, raw: _ffi.ReactorRobotActionRow) -> ActionRow:
-        columns = int(raw.columns)
-        values = tuple(raw.values[:columns]) if raw.values else ()
-        return cls(
-            step=int(raw.step),
-            index=int(raw.index),
-            rows=int(raw.rows),
-            values=values,
-            due_us=int(raw.due_us),
-            capture_time_us=int(raw.capture_time_us),
-            dt_ms=float(raw.dt_ms),
-            episode_id=int(raw.episode_id) or None,
-        )
 
 
 def _text(raw: bytes | None) -> str | None:
@@ -916,176 +705,6 @@ async def _finished(future: asyncio.Future[Any]) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Capture
-# ---------------------------------------------------------------------------
-
-
-def _image_bytes(image: Any, width: int | None, height: int | None) -> tuple[Any, int, int, int]:
-    """The pointer argument, length, width and height of an RGB8 image.
-
-    Copies nothing when `image` is `bytes` or a writable buffer; the library
-    copies it once.
-    """
-    view = memoryview(image)
-    if not view.c_contiguous:
-        raise ValueError("frame image must be C-contiguous")
-    if view.itemsize != 1:
-        raise TypeError(f"frame image must hold bytes (uint8), not items of {view.itemsize}")
-    if width is None and height is None:
-        shape = getattr(image, "shape", None)
-        if shape is None or len(shape) != 3 or shape[2] != 3:
-            raise ValueError("pass width and height, or an image of shape (height, width, 3)")
-        height, width = int(shape[0]), int(shape[1])
-    elif width is None or height is None:
-        raise ValueError("pass both width and height, or neither")
-    flat = view.cast("B") if view.ndim != 1 or view.format != "B" else view
-    size = flat.nbytes
-    if size == 0:
-        data: Any = None
-    elif isinstance(image, bytes):
-        data = image
-    elif flat.readonly:
-        data = (ctypes.c_uint8 * size).from_buffer_copy(flat)
-    else:
-        data = (ctypes.c_uint8 * size).from_buffer(flat)
-    return data, size, width, height
-
-
-class Capture:
-    """One observation of the robot, under one stamp.
-
-    Created by `Robot.capture`, which reads the robot's clock once: every frame
-    and the state added carry that stamp, `capture_time_us`. Fill it, then hand
-    it to `Robot.send`, inside or after a ``with`` block::
-
-        with robot.capture() as cap:
-            cap.frame("scene", image)
-            cap.state({"joints": joints})
-            robot.send(cap)
-
-    Leaving the ``with`` block closes the capture to further frames and state;
-    leaving it on an exception, or `close()`, releases one not sent. A capture
-    is not safe to fill from two threads at once.
-    """
-
-    def __init__(self, robot: Robot, ptr: int) -> None:
-        self._robot = robot
-        # The library the capture came from, kept so that releasing it never
-        # depends on which library is loaded by then.
-        self._lib = robot._lib
-        self._ptr: int | None = ptr
-        self._sealed = False
-        self._sent = False
-        self.capture_time_us: int = int(self._lib.reactor_capture_time_us(ctypes.c_void_p(ptr)))
-
-    def __enter__(self) -> Capture:
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if exc_type is not None:
-            self.close()
-        else:
-            self._sealed = True
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
-
-    @property
-    def sent(self) -> bool:
-        """Whether `Robot.send` took this capture."""
-        return self._sent
-
-    def _open(self, what: str) -> int:
-        if self._ptr is None:
-            raise RuntimeError(f"{what}: the capture was already sent or released")
-        if self._sealed:
-            raise RuntimeError(f"{what}: the capture's with block is over")
-        return self._ptr
-
-    def frame(
-        self,
-        track: str,
-        image: Any,
-        *,
-        width: int | None = None,
-        height: int | None = None,
-        capture_time_us: int | None = None,
-    ) -> None:
-        """Add the frame of camera `track`.
-
-        Args:
-            track: The camera's track name, a video input of the model.
-            image: RGB8 pixels: an array of shape ``(height, width, 3)`` of
-                uint8, or any bytes-like object with `width` and `height`.
-                Copied once before this returns, so the buffer may be reused.
-            width: Pixels per row, when `image` carries no shape.
-            height: Rows, when `image` carries no shape.
-            capture_time_us: A hardware stamp on the robot's clock (`now_us`)
-                instead of the capture's.
-
-        Raises:
-            InvalidArgumentError: An empty image, a buffer whose size is not
-                ``width * height * 3``, a negative stamp, or a second frame for
-                the same track. The capture is then unchanged.
-            ValueError: The image is not contiguous, or its size is unknown.
-            RuntimeError: The capture was sent, released or closed.
-        """
-        ptr = self._open("frame()")
-        data, size, w, h = _image_bytes(image, width, height)
-        stamp = ctypes.c_int64(capture_time_us) if capture_time_us is not None else None
-        lib = self._lib
-        error = ctypes.c_void_p()
-        status = lib.reactor_capture_frame(
-            ctypes.c_void_p(ptr),
-            track.encode(),
-            ctypes.c_uint32(_ffi.PIXEL_FORMAT_RGB8),
-            ctypes.c_uint32(w),
-            ctypes.c_uint32(h),
-            data,
-            ctypes.c_size_t(size),
-            ctypes.byref(stamp) if stamp is not None else None,
-            ctypes.byref(error),
-        )
-        _check(lib, status, error)
-
-    def state(self, state: Mapping[str, Any]) -> None:
-        """Set the robot's state, replacing any set before.
-
-        Args:
-            state: A JSON-serializable mapping; it carries the capture's stamp.
-
-        Raises:
-            InvalidArgumentError: The state is not a JSON object.
-            TypeError: The state is not JSON-serializable.
-            RuntimeError: The capture was sent, released or closed.
-        """
-        ptr = self._open("state()")
-        lib = self._lib
-        error = ctypes.c_void_p()
-        status = lib.reactor_capture_state_json(
-            ctypes.c_void_p(ptr), json.dumps(state).encode(), ctypes.byref(error)
-        )
-        _check(lib, status, error)
-
-    def close(self) -> None:
-        """Release the capture if it was not sent. Idempotent."""
-        ptr, self._ptr = self._ptr, None
-        if ptr is not None:
-            self._lib.reactor_capture_free(ctypes.c_void_p(ptr))
-
-    def _take(self) -> int:
-        """Hand the native capture over to a send, which consumes it."""
-        if self._ptr is None:
-            raise RuntimeError("send(): the capture was already sent or released")
-        ptr, self._ptr = self._ptr, None
-        self._sent = True
-        return ptr
-
-
-# ---------------------------------------------------------------------------
 # Robot
 # ---------------------------------------------------------------------------
 
@@ -1404,15 +1023,11 @@ class Robot:
         self._connecting: RobotFuture[Robot] | None = None
         self._lock = threading.Lock()
         self._route: tuple[ActionsCallback, asyncio.AbstractEventLoop | None] | None = None
-        # Each queued action carries the generation it was queued in; close()
-        # moves to the next, so nothing queued before it runs after it.
-        self._generation = 0
-        self._pending: queue.SimpleQueue[tuple[int, ActionsCallback, Actions]] = queue.SimpleQueue()
-        # Held by the thread running dispatch(), so callbacks run one at a time.
-        self._dispatch_lock = threading.Lock()
-        # Touched only on the loop the callback was set with.
-        self._on_loop: collections.deque[tuple[int, ActionsCallback, Actions]] = collections.deque()
-        self._drain: asyncio.Task[None] | None = None
+        # The actions on their way to the callback, on its loop or for
+        # dispatch(); close() drops what it still holds.
+        self._calls = _Dispatcher(
+            "actions callback", "actions arrived after the event loop closed; dropping them"
+        )
         # The captures sent whose outcome the library has not handed back
         # yet, by the key passed to it as user_data. Held weakly: a future
         # nobody keeps is not kept alive for the outcome.
@@ -2706,67 +2321,14 @@ class Robot:
         turns: callbacks never overlap and keep the order the actions arrived
         in. Actions queued before `close()` never run.
         """
-        with self._dispatch_lock:
-            ran = 0
-            try:
-                if timeout == 0:
-                    item = self._pending.get_nowait()
-                else:
-                    item = self._pending.get(timeout=timeout)
-            except queue.Empty:
-                return 0
-            while True:
-                generation, callback, actions = item
-                if generation == self._generation:
-                    try:
-                        result = callback(actions)
-                        if asyncio.iscoroutine(result):
-                            result.close()
-                            _log.error("async actions callback %r needs an event loop", callback)
-                    except Exception:
-                        _log.exception("error in actions callback %r", callback)
-                    ran += 1
-                try:
-                    item = self._pending.get_nowait()
-                except queue.Empty:
-                    return ran
+        return self._calls.dispatch(timeout)
 
     def _deliver(self, actions: Actions) -> None:
         route = self._route
         if route is None:
             return
         callback, loop = route
-        generation = self._generation
-        if loop is None:
-            self._pending.put((generation, callback, actions))
-            return
-        try:
-            loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, actions)
-        except RuntimeError:
-            _log.debug("actions arrived after the event loop closed; dropping them")
-
-    def _enqueue_on_loop(
-        self, generation: int, callback: ActionsCallback, actions: Actions
-    ) -> None:
-        """On the loop: queue the actions for the one task that runs callbacks
-        there, so an `async def` callback finishes before the next one starts."""
-        if generation != self._generation:
-            return
-        self._on_loop.append((generation, callback, actions))
-        if self._drain is None or self._drain.done():
-            self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
-
-    async def _drain_on_loop(self) -> None:
-        while self._on_loop:
-            generation, callback, actions = self._on_loop.popleft()
-            if generation != self._generation:
-                continue
-            try:
-                result = callback(actions)
-                if asyncio.iscoroutine(result):
-                    await result
-            except Exception:
-                _log.exception("error in actions callback %r", callback)
+        self._calls.post(callback, actions, loop)
 
     def close(self) -> None:
         """Disconnect and release the robot, or cancel its connect. Idempotent;
@@ -2791,12 +2353,7 @@ class Robot:
             return
         # Actions queued for a thread or a loop and not run yet are dropped;
         # a callback already running finishes.
-        self._generation += 1
-        while True:
-            try:
-                self._pending.get_nowait()
-            except queue.Empty:
-                break
+        self._calls.close()
         self._release(self._lib, handle)
         self._end_set_worker(worker)
         # The library hands back no outcome once destroyed: the waits still
