@@ -654,8 +654,11 @@ export class Reactor implements Disposable {
    * arrives encoded as JSON); it is absent when the model returned none.
    *
    * Rejects with a `StepRefusedError` when the runtime or the model turns
-   * the step down (the runtime checks a whole request first, so nothing it
-   * carried was applied), `StepNotReadyError` when the session cannot take a
+   * the step down (a request that fails the runtime's check changes nothing;
+   * one the model's `process_input()` turns down keeps its state keys and
+   * commands applied and its frames buffered on the input tracks for the next
+   * step), `StepNotReadyError` when the
+   * session cannot take a
    * step yet (neither ran the step), `StepCommandFailedError` when a state key
    * or command failed (the calls before it stay applied; the step did not
    * run); both name the part at fault in `entry`, and `StepCommandFailedError`
@@ -666,8 +669,10 @@ export class Reactor implements Disposable {
    * (nothing was sent), `InvalidStateError` outside a ready stepped
    * session, or whatever else failed the step (`DisconnectedError`,
    * `RequestTimeoutError`, ...). The frames buffered for a step belong to it:
-   * when its request cannot be sent, they are dropped with it rather than
-   * kept for the next step.
+   * when its request cannot be sent, they are dropped from the SDK's local
+   * buffer with it rather than kept for the next step. That buffer is not the
+   * runtime's input tracks: a step the model refuses was sent, and its frames
+   * stay there.
    *
    * `media` gives the step frames of its own, by input track name, pushed
    * after the ones already pushed to that track: what `pushFrame()` takes,

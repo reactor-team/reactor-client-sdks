@@ -619,8 +619,10 @@ impl ReactorClient {
     /// Every frame still buffered rides this one, and belongs to it: when the
     /// request cannot be sent the step fails and its frames are dropped, not
     /// kept for the next step. Rejects with the core's code:
-    /// `step_refused` (the runtime checks a whole request first, so a refused
-    /// step changed nothing; `entry` names the part at fault),
+    /// `step_refused` (a request that fails the runtime's check changes
+    /// nothing; one the model's `process_input()` turns down keeps its state
+    /// keys and commands applied and its frames buffered on the input tracks
+    /// for the next step; `entry` names the part at fault),
     /// `step_not_ready` (the session cannot take a step yet; the step did not
     /// run), `step_command_failed` (a state key or command failed; the calls
     /// before it stay applied and the step did not run; `entry` names the call

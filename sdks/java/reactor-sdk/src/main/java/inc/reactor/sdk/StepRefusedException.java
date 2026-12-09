@@ -3,8 +3,10 @@ package inc.reactor.sdk;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The runtime refused a step — the request or the model turned it down. The runtime checks the
- * whole request before it applies any of it, so a refused step changed nothing. {@link #entry()}
+ * The runtime refused a step — the request or the model turned it down. A request that fails the
+ * runtime's check changes nothing. When the model's {@code process_input()} turns the step down,
+ * the state keys and commands the step carried stay applied, and its frames stay buffered on the
+ * model's input tracks, where the next step can read them. Don't resend them. {@link #entry()}
  * names the part of the request at fault ({@code "state.<key>"}, {@code "commands[<i>]"}, {@code
  * "media_input[<i>]"}), when one is.
  *

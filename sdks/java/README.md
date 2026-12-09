@@ -133,11 +133,14 @@ A model that supports it can generate one step at a time instead of streaming.
 Ask for it when creating the client, then call `step()`: the runtime applies the
 state (each key as the model's `set_<key>` command), then the commands, then
 any input frames the step carries, generates, and the step
-completes with what the model produced on each output track. The runtime checks
-the whole request before it applies any of it, so a refused step changed nothing
-(`StepRefusedException.entry()` names the part at fault); a step whose call
-failed keeps the calls before it (`StepCommandFailedException.entry()` and
-`commandCode()` name the call and the code its handler raised). Every
+completes with what the model produced on each output track. A request that
+fails the runtime's check changes nothing. When the model's `process_input()`
+turns the step down, the state keys and commands the step carried stay applied,
+and its frames stay buffered on the model's input tracks, where the next step
+can read them. Don't resend them. `StepRefusedException.entry()` names the part
+at fault. A step whose call failed keeps the calls before it
+(`StepCommandFailedException.entry()` and `commandCode()` name the call and the
+code its handler raised). Every
 part is optional: `step()` with no arguments runs on the model's current state,
 and commands sent with `sendCommand` outside a step still change the state the
 next step uses.
@@ -193,8 +196,10 @@ because nothing streams there — the output is in the result.
 
 A step refused before it goes out (outside a connected stepped session, or with
 malformed arguments) keeps the buffered frames for the next step. Past that they
-belong to the step whatever its outcome: one that could not be sent,
-`MessageTooLargeException` included, drops them too, and nothing is resent.
+leave the SDK's local buffer with the step whatever its outcome: one that could
+not be sent, `MessageTooLargeException` included, drops them too, and nothing is
+resent. This is the SDK's buffer, not the runtime's input tracks: a step the
+model refuses still leaves its frames there.
 `clearStepInputs()` drops what is buffered now; frames already sent to the
 runtime are not recalled. The buffer holds at most one data-channel message's
 worth of frame bytes, so pushing faster than steps run drops the oldest frames,

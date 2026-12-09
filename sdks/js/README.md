@@ -190,10 +190,12 @@ await reactor.step();
 
 - `step({ state, commands })` sends `state`, `commands` and any frames still buffered in one
   request. The runtime applies them in order — each `state` key as the
-  model's `set_<key>` command, then `commands`, then the frames — and then generates. The
-  runtime checks the whole request before it applies any of it, so a refused step changes
-  nothing; past that check they are separate calls, and a handler that fails does not undo
-  the ones before it.
+  model's `set_<key>` command, then `commands`, then the frames — and then generates. A
+  request that fails the runtime's check changes nothing. Past that check they are separate
+  calls: a handler that fails does not undo the ones before it, and when the model's
+  `process_input()` turns the step down, the state keys and commands stay applied, and its
+  frames stay buffered on the model's input tracks, where the next step can read them. Don't
+  resend them.
   `sendCommand()` outside a step still works and changes the state the next step uses. A file
   input goes in the way it does for a command: `uploadFile()` it, then put the `FileRef` in a
   command's `data` or a state value.
@@ -229,8 +231,11 @@ await reactor.step();
   ignored there, with a console warning: no RTP is sent, frames go through `pushFrame()`. In
   a streamed session it is still required, and `publishTrack(name)` without one rejects with
   an `InvalidStateError`.
-- Refusals are typed: `StepRefusedError` (`step_refused`: nothing the step carried was
-  applied, and `entry` names the part of the request at fault), `StepNotReadyError`
+- Refusals are typed: `StepRefusedError` (`step_refused`: a request that fails the runtime's
+  check changes nothing, while one the model's `process_input()` turns down keeps its state
+  keys and commands applied and its frames buffered on the input tracks for the next step;
+  `entry` names the part of the request at fault),
+  `StepNotReadyError`
   (`step_not_ready`: the session cannot take a step yet, and the step did not run),
   `StepCommandFailedError` (`step_command_failed`: a state key or command failed, the calls
   before it stay applied, and the step did not run; `entry` names the call and
@@ -239,7 +244,8 @@ await reactor.step();
   `StepResultTooLargeError` (`step_result_too_large`), `UnsupportedFrameEncodingError`, and
   `MessageTooLargeError` when the request is too large to send. The frames buffered for a step
   belong to it: when its request cannot be sent, the step rejects and its frames are dropped
-  with it, not kept for the next step.
+  from the SDK's local buffer with it, not kept for the next step. That buffer is not the
+  runtime's input tracks: a step the model refuses was sent, and its frames stay there.
 - A step's result travels in one data-channel message, whose limit is the smaller of the
   client's `maxMessageSize` option (default 64 MiB) and the runtime's, which is 64 MiB unless
   the model raises it in its `reactor.yaml` (`runtime.webrtc.max_message_size`). Raise

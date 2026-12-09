@@ -111,7 +111,10 @@ describes the files the model kept with the step (`name`, `contentType`,
 `size`); their bytes are served over HTTP from the session's step results.
 `error` is set when the step ran and the model reported a failure — such a
 step still resolves. A step that did not run rejects with `step_refused`
-(nothing it carried was applied), `step_not_ready` (the session cannot take a
+(a request that fails the runtime's check changes nothing; one the model's
+`process_input()` turns down keeps its state keys and commands applied and its
+frames buffered on the input tracks for the next step, so don't resend them),
+`step_not_ready` (the session cannot take a
 step yet) or `step_command_failed` (a state key or command failed; the calls
 before it stay applied). Both of those carry `entry`, the part of the request
 at fault, and `step_command_failed` also `command_code`, its handler's code. One whose result was too large for a message

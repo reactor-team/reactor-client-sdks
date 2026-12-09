@@ -156,11 +156,13 @@ A model that supports it can generate one step at a time instead of streaming.
 Ask for it in the options, then call `step()`: the runtime applies the state
 (each key as the model's `set_<key>` command), then the commands, then any
 input frames the step carries, generates, and the step returns what
-the model produced on each output track. The runtime checks the whole request
-before it applies any of it, so a refused step changed nothing
-(`StepRefusedException.entry` names the part at fault); a step whose call failed
-keeps the calls before it (`StepCommandFailedException.entry` and `commandCode`
-name the call and the code its handler raised). Every part is optional: `step()`
+the model produced on each output track. A request that fails the runtime's
+check changes nothing. When the model's `process_input()` turns the step down,
+the state keys and commands the step carried stay applied, and its frames stay
+buffered on the model's input tracks, where the next step can read them. Don't
+resend them. `StepRefusedException.entry` names the part at fault. A step whose
+call failed keeps the calls before it (`StepCommandFailedException.entry` and
+`commandCode` name the call and the code its handler raised). Every part is optional: `step()`
 with no arguments runs on the model's current state, and commands sent with
 `sendCommand` outside a step still change the state the next step uses.
 

@@ -457,8 +457,11 @@ class Reactor {
   /// Fails with `InvalidStateError` on a streamed client or a session that is
   /// not `Ready`; `BadRequestError` for a state or command data that is not an
   /// object, or a command with no name; `StepRefusedError` when the runtime
-  /// refuses the step (it checks the whole request first, so a refused step
-  /// changed nothing); `StepNotReadyError` when the session cannot take a step
+  /// refuses the step (a request that fails the runtime's check changes
+  /// nothing; one the model's `process_input()` turns down keeps its state
+  /// keys and commands applied and its frames buffered on the input tracks
+  /// for the next step);
+  /// `StepNotReadyError` when the session cannot take a step
   /// yet (the step did not run); `StepCommandFailedError` when the handler of
   /// one of its state keys or commands fails (the calls before it stay applied,
   /// the step did not run); `StepSessionEndedError` when the session ends before

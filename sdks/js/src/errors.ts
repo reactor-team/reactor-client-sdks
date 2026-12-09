@@ -216,8 +216,10 @@ export class DataChannelChunkingRequiredError extends ReactorError {
 }
 
 /** The runtime refused a `step()` — the request or the model turned it down.
- *  The runtime checks the whole request before it applies any of it, so a
- *  refused step changed nothing. The code is the runtime's own, passed
+ *  A request that fails the runtime's check changes nothing. When the model's
+ *  `process_input()` turns the step down, the state keys and commands the step
+ *  carried stay applied, and its frames stay buffered on the model's input
+ *  tracks, where the next step can read them. Don't resend them. The code is the runtime's own, passed
  *  through, hence lowercase. */
 export class StepRefusedError extends ReactorError {
   static override readonly code = 'step_refused';

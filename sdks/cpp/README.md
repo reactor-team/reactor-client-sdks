@@ -389,8 +389,10 @@ sent to the runtime are not recalled. Audio comes back as
 `(channels, samples)` `int16`, and each output track's `rate` is what the runtime
 reported: frames per second for video, samples per second for audio, 0 when it
 did not say. A step the runtime refuses throws
-`StepRefusedError` (the runtime checks the whole request first, so it changed
-nothing; `entry()` names the part at fault); one the session cannot take yet
+`StepRefusedError` (a request that fails the runtime's check changes nothing;
+one the model's `process_input()` turns down keeps its state keys and commands
+applied and its frames buffered on the input tracks for the next step, so don't
+resend them; `entry()` names the part at fault); one the session cannot take yet
 throws `StepNotReadyError` (neither ran); one whose state key or command handler
 fails throws `StepCommandFailedError` (the calls before it stay applied, the step
 did not run; `entry()` names the call and `command_code()` the code its handler
