@@ -309,7 +309,7 @@ class Track:
         What `data` may be, and what else is needed, follows from the track's kind —
         which is why there is one method and not two.
 
-        **Video.** Either an RGB ``numpy`` array of shape ``(height, width, 3)``,
+        **Video.** Either an RGB ``uint8`` ``numpy`` array of shape ``(height, width, 3)``,
         which is exactly what :meth:`on_frame` delivers and needs nothing else::
 
             camera.push_frame(frame)
@@ -420,6 +420,8 @@ class Track:
                     f"is the clock. Only video frames can be stamped."
                 )
             _validate_audio_format(sample_rate, num_channels)
+            if _is_array(data):
+                _require_dtype(data, "int16", self._name, "an audio")
             pcm = data.tobytes() if _is_array(data) else bytes(data)
             if samples_per_channel is None:
                 # i16 samples, interleaved across channels: two bytes each.
@@ -849,6 +851,23 @@ class Track:
         )
 
 
+def _require_dtype(data: Any, wanted: str, name: str, kind: str) -> None:
+    """Refuse an array whose elements are not the wire's.
+
+    `push_frame` sends an audio or BGRA array's bytes as they are and casts an RGB
+    array's values straight into a uint8 buffer, so any other dtype is reinterpreted
+    or truncated rather than converted: float32 PCM arrives as twice the samples of
+    noise, and a float RGB image in [0, 1] becomes a black frame. `str(dtype)` is
+    the native-order name, so a byte-swapped int16 is refused too.
+    """
+    if str(data.dtype) != wanted:
+        raise TypeError(
+            f"push_frame(): track {name!r} takes {kind} array of dtype {wanted}; got "
+            f"{data.dtype}. push_frame() does not rescale values, so convert the "
+            f"array first (for example with .astype(numpy.{wanted}) after scaling)."
+        )
+
+
 def _as_bgra(data: Any, width: int | None, height: int | None, name: str) -> tuple[bytes, int, int]:
     """Coerce whatever `push_frame` was given into BGRA bytes and its dimensions."""
     if _is_array(data):
@@ -859,6 +878,7 @@ def _as_bgra(data: Any, width: int | None, height: int | None, name: str) -> tup
                 f"(height, width, 3) for RGB or (height, width, 4) for BGRA; got "
                 f"{shape}"
             )
+        _require_dtype(data, "uint8", name, "a video")
         height, width = shape[0], shape[1]
         return (
             data.tobytes() if shape[2] == 4 else _rgb_array_to_bgra(data),
