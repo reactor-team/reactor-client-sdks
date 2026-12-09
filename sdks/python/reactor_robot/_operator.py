@@ -10,22 +10,25 @@ on import.
 from __future__ import annotations
 
 import asyncio
-import collections
 import ctypes
-import dataclasses
 import json
 import logging
 import threading
 import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
-from dataclasses import dataclass
 from typing import Any, Literal
 
 from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL
 
-from ._actions import Actions, _Dispatcher
+from ._actions import _Dispatcher
 from ._errors import RobotError, _check
+from ._operator_episode import OperatorEpisode, _boundary, _ended, _EpisodesStream
+from ._operator_stream import (
+    OperatorActions,
+    ViewFrame,  # noqa: F401 - re-exported from its old home
+    _ActionsStream,
+)
 from ._robot import _WEDGED, Episode, EpisodeEnded
 
 _log = logging.getLogger("reactor_robot")
@@ -55,237 +58,6 @@ def _lib() -> Any:
             "`cargo build -p reactor-ffi --release`"
         )
     return lib
-
-
-def _boundary(raw: bytes) -> Episode | EpisodeEnded:
-    """The episode boundary the library hands over as JSON."""
-    data = json.loads(raw)
-    if data["type"] == "episode_started":
-        return Episode(
-            id=int(data["episode_id"]),
-            task=data.get("task"),
-            seed=None if data.get("seed") is None else int(data["seed"]),
-            metadata=dict(data.get("metadata") or {}),
-        )
-    return _ended(data)
-
-
-def _ended(data: Mapping[str, Any]) -> EpisodeEnded:
-    return EpisodeEnded(
-        id=int(data["episode_id"]),
-        result=str(data["result"]),
-        reason=data.get("reason"),
-        detail=data.get("detail"),
-        steps=int(data["steps"]),
-        duration_ms=float(data["duration_ms"]),
-    )
-
-
-@dataclass(frozen=True)
-class ViewFrame:
-    """A frame of a watched camera's view.
-
-    Attributes:
-        width: Width in pixels.
-        height: Height in pixels.
-        data: The pixels as the transport decoded them: BGRA, four bytes per
-            pixel, rows top to bottom with no padding.
-        capture_time_us: The stamp of the capture the frame shows, on the
-            robot's clock.
-    """
-
-    width: int
-    height: int
-    data: bytes
-    capture_time_us: int
-
-
-@dataclass(frozen=True)
-class OperatorActions(Actions):
-    """A step's actions, as an operator receives them: joined to the frames of
-    the capture the step observed.
-
-    Every field of `Actions`, plus:
-
-    Attributes:
-        frames: The frame of each watched camera stamped with the
-            observation's `capture_time_us`, by camera name.
-        missing: The watched cameras with no frame of the observation, by
-            name: its frame never arrived, was lost, or was older than the
-            operator's frame window. Empty when every watched camera has its
-            frame.
-    """
-
-    frames: dict[str, ViewFrame]
-    missing: tuple[str, ...]
-
-    @classmethod
-    def _from_joined(cls, raw: _ffi.ReactorOperatorActions) -> OperatorActions:
-        """Copy the borrowed native joined actions into Python values."""
-        base = Actions._from_native(raw.actions)
-        frames: dict[str, ViewFrame] = {}
-        for i in range(int(raw.frame_count) if raw.frames else 0):
-            f = raw.frames[i]
-            size = int(f.len)
-            frames[f.track.decode("utf-8", "replace")] = ViewFrame(
-                width=int(f.width),
-                height=int(f.height),
-                data=ctypes.string_at(f.data, size) if size else b"",
-                capture_time_us=int(f.capture_time_us),
-            )
-        missing = tuple(
-            raw.missing[i].decode("utf-8", "replace")
-            for i in range(int(raw.missing_count) if raw.missing else 0)
-        )
-        fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(Actions)}
-        return cls(**fields, frames=frames, missing=missing)
-
-
-class _ActionsStream:
-    """The async iterator `Operator.actions()` returns.
-
-    Fed on its event loop, in the order the actions arrived; holds up to
-    `maxsize` of them and drops the oldest when one more arrives.
-    """
-
-    def __init__(self, maxsize: int, detach: Callable[[_ActionsStream], None]) -> None:
-        self._items: collections.deque[OperatorActions] = collections.deque(maxlen=maxsize)
-        self._ready = asyncio.Event()
-        self._closed = False
-        self._detach = detach
-
-    def _put(self, actions: OperatorActions) -> None:
-        if not self._closed:
-            self._items.append(actions)
-            self._ready.set()
-
-    def _close(self) -> None:
-        self._closed = True
-        self._ready.set()
-
-    def __aiter__(self) -> _ActionsStream:
-        return self
-
-    async def __anext__(self) -> OperatorActions:
-        while not self._items:
-            if self._closed:
-                raise StopAsyncIteration
-            self._ready.clear()
-            await self._ready.wait()
-        return self._items.popleft()
-
-    async def aclose(self) -> None:
-        """Stop receiving actions; those held are dropped."""
-        self._detach(self)
-        self._items.clear()
-        self._close()
-
-
-class OperatorEpisode:
-    """One episode, as `Operator.episodes()` hands it over, with its actions.
-
-    Iterate over it on the event loop of `episodes()` to get the actions of
-    this episode, in the order they arrived; the iteration ends once the
-    episode ended, with the actions that arrived before its end. Actions of
-    the episode that arrive after its end are left out::
-
-        async for ep in op.episodes():
-            async for a in ep:
-                ...
-            print(ep.ended.result)
-
-    It holds up to the `maxsize` of `episodes()` actions not yet taken, and
-    drops the oldest when one more arrives.
-
-    Attributes:
-        episode: The episode, as the model announced its start.
-    """
-
-    def __init__(self, episode: Episode, maxsize: int) -> None:
-        self.episode = episode
-        self._ended: EpisodeEnded | None = None
-        self._actions = _ActionsStream(maxsize, lambda _stream: None)
-
-    @property
-    def ended(self) -> EpisodeEnded | None:
-        """How it ended, once the model announced it; None until then, and
-        when the operator closed or the next episode started before its end
-        was heard."""
-        return self._ended
-
-    def _end(self, ended: EpisodeEnded | None) -> None:
-        self._ended = ended
-        self._actions._close()
-
-    def __aiter__(self) -> OperatorEpisode:
-        return self
-
-    async def __anext__(self) -> OperatorActions:
-        return await self._actions.__anext__()
-
-    def __repr__(self) -> str:
-        return f"OperatorEpisode(episode={self.episode!r}, ended={self._ended!r})"
-
-
-class _EpisodesStream:
-    """The async iterator `Operator.episodes()` returns.
-
-    Fed on its event loop, in the order the model sent boundaries and actions:
-    each start makes an `OperatorEpisode`, the actions of the episode running
-    go to it, and its end closes it.
-    """
-
-    def __init__(self, maxsize: int, detach: Callable[[_EpisodesStream], None]) -> None:
-        self._maxsize = maxsize
-        self._started: collections.deque[OperatorEpisode] = collections.deque()
-        self._current: OperatorEpisode | None = None
-        self._ready = asyncio.Event()
-        self._closed = False
-        self._detach = detach
-
-    def _boundary(self, boundary: Episode | EpisodeEnded) -> None:
-        if self._closed:
-            return
-        current = self._current
-        if isinstance(boundary, Episode):
-            if current is not None:
-                current._end(None)
-            self._current = OperatorEpisode(boundary, self._maxsize)
-            self._started.append(self._current)
-            self._ready.set()
-        elif current is not None and current.episode.id == boundary.id:
-            current._end(boundary)
-            self._current = None
-
-    def _put(self, actions: OperatorActions) -> None:
-        current = self._current
-        if current is not None and actions.episode_id == current.episode.id:
-            current._actions._put(actions)
-
-    def _close(self) -> None:
-        self._closed = True
-        if self._current is not None:
-            self._current._end(None)
-            self._current = None
-        self._ready.set()
-
-    def __aiter__(self) -> _EpisodesStream:
-        return self
-
-    async def __anext__(self) -> OperatorEpisode:
-        while not self._started:
-            if self._closed:
-                raise StopAsyncIteration
-            self._ready.clear()
-            await self._ready.wait()
-        return self._started.popleft()
-
-    async def aclose(self) -> None:
-        """Stop receiving episodes; the episode running stops receiving
-        actions, and those not taken are dropped."""
-        self._detach(self)
-        self._started.clear()
-        self._close()
 
 
 class Operator:

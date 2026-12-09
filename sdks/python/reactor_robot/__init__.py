@@ -123,6 +123,7 @@ from ._errors import (
     UnknownCameraError,
     UnknownTrackError,
 )
+from ._future import RobotFuture
 from ._operator import Operator, OperatorActions, OperatorEpisode, ViewFrame
 from ._robot import (
     ConnectionEvent,
@@ -135,7 +136,6 @@ from ._robot import (
     MediaReceived,
     ReaderStats,
     Robot,
-    RobotFuture,
     RunStats,
     StepFile,
     now_us,
