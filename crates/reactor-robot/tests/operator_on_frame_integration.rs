@@ -104,6 +104,9 @@ struct Connection {
     events: mpsc::UnboundedSender<PeerEvent>,
     /// The outputs the runtime sends media on, once resumed.
     sending: Mutex<Vec<String>>,
+    /// Outputs whose resume, or pause, the control channel refuses.
+    fail_resume: Mutex<Vec<String>>,
+    fail_pause: Mutex<Vec<String>>,
 }
 
 impl Connection {
@@ -159,6 +162,19 @@ impl PeerTransport for Connection {
     fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
         let message = ControlClientMessage::decode(payload).expect("a control message");
         match message.payload {
+            Some(control_client_message::Payload::ResumeTrack(resume))
+                if self.fail_resume.lock().unwrap().contains(&resume.name) =>
+            {
+                return Err(CoreError::Peer(format!(
+                    "refused to resume {}",
+                    resume.name
+                )));
+            }
+            Some(control_client_message::Payload::PauseTrack(pause))
+                if self.fail_pause.lock().unwrap().contains(&pause.name) =>
+            {
+                return Err(CoreError::Peer(format!("refused to pause {}", pause.name)));
+            }
             Some(control_client_message::Payload::ResumeTrack(resume)) => {
                 let mut sending = self.sending.lock().unwrap();
                 if !sending.contains(&resume.name) {
@@ -212,6 +228,8 @@ async fn joined() -> (Operator, Arc<Connection>, Received) {
     let connection = Arc::new(Connection {
         events: tx,
         sending: Mutex::default(),
+        fail_resume: Mutex::default(),
+        fail_pause: Mutex::default(),
     });
     let deps = ReactorDeps {
         http: Arc::new(Runtime) as SharedHttp,
@@ -447,6 +465,62 @@ async fn a_view_that_is_no_longer_watched_delivers_nothing_and_the_new_one_its_s
     );
     settle().await;
     assert_eq!(received.lock().unwrap().len(), 7);
+
+    operator.disconnect().await;
+}
+
+/// The tracks of frames that reached the callback, in order.
+fn tracks_received(received: &Received) -> Vec<String> {
+    received
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(track, _)| track.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_that_fails_keeps_delivering_the_output_still_watched() {
+    let (operator, connection, received) = joined().await;
+    operator.watch(["main_video"]).await.unwrap();
+    connection
+        .fail_pause
+        .lock()
+        .unwrap()
+        .push("main_video".into());
+
+    // Pausing main_video fails first, so nothing else is resumed.
+    assert!(operator.watch(["scene"]).await.is_err());
+    assert_eq!(operator.watched().await, ["main_video"]);
+
+    // What watched() lists is what is delivered: main_video, not the view.
+    operator.receive_frame("main_video", 2, 2, vec![7; 12]);
+    operator.receive_frame("scene_view", 2, 2, vec![7; 12]);
+    wait_for(&received, 1).await;
+    settle().await;
+    assert_eq!(tracks_received(&received), ["main_video"]);
+
+    operator.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_that_fails_delivers_nothing_of_the_output_it_could_not_resume() {
+    let (operator, connection, received) = joined().await;
+    operator.watch(["scene"]).await.unwrap();
+    connection
+        .fail_resume
+        .lock()
+        .unwrap()
+        .push("main_video".into());
+
+    // scene_view stays resumed; main_video is refused.
+    assert!(operator.watch(["main_video", "scene"]).await.is_err());
+    assert_eq!(operator.watched().await, ["scene_view"]);
+
+    // main_video was asked for but never resumed: none of it is delivered.
+    operator.receive_frame("main_video", 2, 2, vec![7; 12]);
+    settle().await;
+    assert!(tracks_received(&received).is_empty());
 
     operator.disconnect().await;
 }
