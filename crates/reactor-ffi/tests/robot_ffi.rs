@@ -133,8 +133,8 @@ impl HttpClient for LocalRuntime {
             })),
             (Method::Get, "/sessions/minted/steps/1/episode.json") => ok(json!({
                 "episode_id": 1, "task": "pick", "seed": null, "metadata": {}, "steps": 1,
-                "duration_ms": 30.0, "outcome": "success", "ended_by": "end_episode",
-                "reason": null,
+                "duration_ms": 30.0, "result": "success", "reason": null,
+                "detail": null,
             })),
             _ => Err(CoreError::Http(format!(
                 "local runtime: no route for {:?} {}",
@@ -886,7 +886,7 @@ fn an_episodes_step_results_are_read_and_recorded_through_the_c_abi() {
         assert_eq!(session_id.len(), 36, "{session_id}");
         assert_eq!(recording["cameras"], json!(["scene"]));
         assert_eq!(recording["steps"], json!([1]));
-        assert_eq!(recording["episode"]["outcome"], "success");
+        assert_eq!(recording["episode"]["result"], "success");
         assert!(dir.join("steps/00000001/step.json").is_file());
 
         // Into a directory that holds anything, nothing is written.

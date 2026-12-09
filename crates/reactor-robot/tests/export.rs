@@ -196,11 +196,11 @@ fn step_json(step: u64, episode_id: u64, episode_step: u64, missing: &[&str]) ->
     .into_bytes()
 }
 
-fn episode_json(episode_id: u64, steps: u64, outcome: Option<&str>) -> Vec<u8> {
+fn episode_json(episode_id: u64, steps: u64, result: Option<&str>) -> Vec<u8> {
     json!({
         "episode_id": episode_id, "task": "pick the cube", "seed": 7, "metadata": {"rig": "a"},
-        "steps": steps, "duration_ms": steps as f64 * 50.0, "outcome": outcome,
-        "ended_by": null, "reason": null,
+        "steps": steps, "duration_ms": steps as f64 * 50.0, "result": result,
+        "reason": null, "detail": null,
     })
     .to_string()
     .into_bytes()
@@ -279,9 +279,9 @@ fn cameras() -> Vec<String> {
 fn ended() -> EpisodeEnded {
     EpisodeEnded {
         id: 2,
-        outcome: "success".into(),
-        ended_by: Some("end_episode".into()),
-        reason: Some("in the bin".into()),
+        result: "success".into(),
+        reason: None,
+        detail: Some("in the bin".into()),
         steps: 3,
         duration_ms: 160.0,
     }
@@ -400,8 +400,8 @@ fn a_recorded_episode_reads_back_with_its_end() {
     assert_eq!(steps(&loaded), steps(&recorded));
     assert_eq!(loaded.session_id, SESSION);
     assert_eq!(loaded.cameras, CAMERAS);
-    assert_eq!(loaded.episode.outcome.as_deref(), Some("success"));
-    assert_eq!(loaded.episode.reason.as_deref(), Some("in the bin"));
+    assert_eq!(loaded.episode.result.as_deref(), Some("success"));
+    assert_eq!(loaded.episode.detail.as_deref(), Some("in the bin"));
     assert_eq!(loaded.episode.seed, Some(7));
     let step = &loaded.steps[0];
     assert_eq!(
@@ -641,7 +641,7 @@ fn a_recorded_episode_exports_to_an_mcap_file() {
         ])
     );
     let (time, episode) = &topics["/episode"][0];
-    assert_eq!(episode["outcome"], "success");
+    assert_eq!(episode["result"], "success");
     assert_eq!(episode["session_id"], SESSION);
     assert_eq!(*time, (1_000_000 + 4 * PERIOD_US) as u64 * 1_000);
     let steps: Vec<u64> = topics["/step"]

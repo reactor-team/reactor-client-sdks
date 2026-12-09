@@ -92,7 +92,9 @@ const EPISODE_SCHEMA: &str = r#"{
     "session_id": {"type": "string"},
     "episode_id": {"type": "integer"},
     "task": {"type": ["string", "null"]},
-    "outcome": {"type": ["string", "null"]},
+    "result": {"type": ["string", "null"]},
+    "reason": {"type": ["string", "null"]},
+    "detail": {"type": ["string", "null"]},
     "steps": {"type": "integer"},
     "duration_ms": {"type": "number"}
   }

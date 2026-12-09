@@ -198,7 +198,7 @@ async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> 
         assert recording.cameras == [CAMERA]
         assert recording.episode["episode_id"] == episode.id
         assert recording.episode["task"] == TASK and recording.episode["seed"] == 7
-        assert recording.episode["outcome"] is not None, "the recording knows how it ended"
+        assert recording.episode["result"] is not None, "the recording knows how it ended"
     finally:
         await asyncio.to_thread(robot.close)
 

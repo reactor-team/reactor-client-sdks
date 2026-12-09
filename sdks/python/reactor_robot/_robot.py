@@ -349,7 +349,7 @@ class EpisodeRecording:
         path: The directory.
         session_id: The session the episode ran in.
         episode: Its ``episode.json``: task, seed, metadata, steps,
-            duration_ms, and outcome, ended_by and reason once it ended.
+            duration_ms, and result, reason and detail once it ended.
         cameras: The cameras of its observations, in the order the model
             declares them.
         steps: The steps recorded, by their number in the step results, which

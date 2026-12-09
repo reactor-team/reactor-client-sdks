@@ -254,7 +254,7 @@ class FakeRobotLib:
         recording = {
             "path": path.decode(),
             "session_id": "sess_1",
-            "episode": {"episode_id": _value(episode_id), "outcome": "success"},
+            "episode": {"episode_id": _value(episode_id), "result": "success"},
             "cameras": ["scene"],
             "steps": [4, 5],
         }
@@ -976,7 +976,7 @@ class TestEpisodeResults:
         assert lib.recorded == [(episode.id, str(tmp_path / "ep"))]
         assert recording.path == tmp_path / "ep"
         assert recording.session_id == "sess_1"
-        assert recording.episode["outcome"] == "success"
+        assert recording.episode["result"] == "success"
         assert (recording.cameras, recording.steps) == (["scene"], [4, 5])
         # By its id as well as by the episode.
         robot.record_episode(7, "elsewhere")

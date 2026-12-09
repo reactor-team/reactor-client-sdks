@@ -315,11 +315,11 @@ pub struct EpisodeRecord {
     pub duration_ms: f64,
     /// How it turned out: `success`, `failure` or `aborted`; `None` while
     /// it runs, and on the last step of one ended between two steps.
-    pub outcome: Option<String>,
-    /// What ended it, when it ended.
-    pub ended_by: Option<String>,
-    /// Why, as `end_episode` gave it.
+    pub result: Option<String>,
+    /// What ended it, when it ended and did not succeed.
     pub reason: Option<String>,
+    /// The free text `end_episode` gave with the result.
+    pub detail: Option<String>,
 }
 
 impl EpisodeRecord {
@@ -354,9 +354,9 @@ impl EpisodeRecord {
             duration_ms: field(data, "duration_ms")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| malformed(what, "duration_ms must be a number"))?,
-            outcome: text("outcome"),
-            ended_by: text("ended_by"),
+            result: text("result"),
             reason: text("reason"),
+            detail: text("detail"),
         })
     }
 
@@ -369,22 +369,22 @@ impl EpisodeRecord {
             "metadata": self.metadata,
             "steps": self.steps,
             "duration_ms": self.duration_ms,
-            "outcome": self.outcome,
-            "ended_by": self.ended_by,
+            "result": self.result,
             "reason": self.reason,
+            "detail": self.detail,
         })
     }
 
     /// Takes in how the episode ended, as the model announced it, when the
     /// record does not say: an episode ended between two steps keeps no
-    /// outcome on its last step.
+    /// result on its last step.
     pub fn end_with(&mut self, ended: &EpisodeEnded) {
-        if ended.id != self.episode_id || self.outcome.is_some() {
+        if ended.id != self.episode_id || self.result.is_some() {
             return;
         }
-        self.outcome = Some(ended.outcome.clone());
-        self.ended_by = ended.ended_by.clone();
+        self.result = Some(ended.result.clone());
         self.reason = ended.reason.clone();
+        self.detail = ended.detail.clone();
         self.steps = ended.steps;
         self.duration_ms = ended.duration_ms;
     }
@@ -935,15 +935,15 @@ mod tests {
     fn an_episode_ended_between_steps_takes_its_end_from_the_announcement() {
         let mut record = EpisodeRecord::parse(&json!({
             "episode_id": 2, "task": "pick", "seed": 7, "metadata": {"k": 1},
-            "steps": 4, "duration_ms": 150.2, "outcome": null,
-            "ended_by": null, "reason": null,
+            "steps": 4, "duration_ms": 150.2, "result": null,
+            "reason": null, "detail": null,
         }))
         .unwrap();
         let ended = EpisodeEnded {
             id: 2,
-            outcome: "success".into(),
-            ended_by: Some("end_episode".into()),
-            reason: Some("in the bin".into()),
+            result: "success".into(),
+            reason: None,
+            detail: Some("in the bin".into()),
             steps: 5,
             duration_ms: 180.0,
         };
@@ -952,11 +952,11 @@ mod tests {
             ..ended.clone()
         });
         assert!(
-            record.outcome.is_none(),
+            record.result.is_none(),
             "another episode's end changes nothing"
         );
         record.end_with(&ended);
-        assert_eq!(record.outcome.as_deref(), Some("success"));
+        assert_eq!(record.result.as_deref(), Some("success"));
         assert_eq!((record.steps, record.duration_ms), (5, 180.0));
         assert_eq!(EpisodeRecord::parse(&record.to_json()).unwrap(), record);
     }
