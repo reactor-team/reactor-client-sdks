@@ -27,7 +27,6 @@ pub mod config;
 pub mod operator;
 pub mod robot;
 pub mod send;
-pub mod view_stamps;
 
 pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
@@ -35,7 +34,7 @@ pub use clock::Clock;
 pub use config::{Mode, RobotConfig};
 pub use operator::{
     view_of, FrameCallback, Operator, OperatorConfig, OperatorError, ViewFrame,
-    FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
+    FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE, VIEW_STAMP_KEY, VIEW_SUFFIX,
 };
 pub use robot::{Robot, RobotError};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};

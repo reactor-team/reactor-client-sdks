@@ -12,32 +12,32 @@
 //!
 //! The frames of what it watches reach the operator's callback, set with
 //! [`Operator::on_frame`], under the robot's name for the camera and with the
-//! stamp of the capture each one shows, matched as
-//! [`view_stamps`](crate::view_stamps) describes.
+//! stamp of the capture each one shows, which the model sends in each view
+//! frame's metadata, `{"capture_time_us": ...}`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex as SyncMutex};
 use std::thread;
 
-use futures::channel::mpsc::UnboundedReceiver;
-use futures::executor::block_on;
 use futures::lock::Mutex;
-use futures::StreamExt;
 use reactor_core::error::CoreError;
-use reactor_core::events::ReactorEvent;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps, ReactorOptions};
 use reactor_core::state::ReactorStatus;
+use serde_json::Value;
 
-use crate::view_stamps::{ViewMatcher, ViewStampsMessage, MAX_HELD_BYTES, MAX_HELD_FRAMES};
+use crate::actions::as_integer;
 
-/// How many matched frames wait for the operator's callback. When one more is
-/// matched, the oldest waiting is dropped.
-pub const FRAME_DELIVERY_QUEUE: usize = MAX_HELD_FRAMES;
+/// How many frames wait for the operator's callback. When one more arrives,
+/// the oldest waiting is dropped.
+pub const FRAME_DELIVERY_QUEUE: usize = 64;
 
 /// The most bytes of frames that wait for [`Operator::on_frame`]'s callback;
 /// past it, the oldest is dropped, as past [`FRAME_DELIVERY_QUEUE`].
-pub const FRAME_DELIVERY_BYTES: usize = MAX_HELD_BYTES;
+pub const FRAME_DELIVERY_BYTES: usize = 128 * 1024 * 1024;
+
+/// The key of the capture stamp in the metadata of a view frame.
+pub const VIEW_STAMP_KEY: &str = "capture_time_us";
 
 /// The suffix of the output on which a model shows one of its cameras.
 pub const VIEW_SUFFIX: &str = "_view";
@@ -86,9 +86,9 @@ pub struct ViewFrame {
     /// [`Operator::receive_frame`].
     pub data: Vec<u8>,
     /// For a camera's view, the stamp of the capture the frame shows,
-    /// microseconds on the robot's clock. `None` for any other output, for a
-    /// frame the robot sent without a stamp, and for one whose stamp no
-    /// message listed.
+    /// microseconds on the robot's clock, as the frame's metadata carries it.
+    /// `None` for any other output, and for a frame whose metadata carries no
+    /// stamp, as one the robot sent unstamped.
     pub capture_time_us: Option<i64>,
 }
 
@@ -166,7 +166,7 @@ impl Operator {
     /// [`std::thread::spawn`] does.
     pub fn new(deps: ReactorDeps, config: OperatorConfig) -> Self {
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
-        let frames = Frames::start(reactor.subscribe());
+        let frames = Frames::start();
         Self {
             reactor,
             config,
@@ -281,19 +281,16 @@ impl Operator {
     /// output, the output's name, and no stamp. An output not watched delivers
     /// nothing.
     ///
-    /// A view frame carries no stamp of its own, so its stamp comes from the
-    /// `actions` and `robot_status` messages, by the order the frames arrive
-    /// in ([`view_stamps`](crate::view_stamps)); each frame waits for the next
-    /// such message, and the stamps of one track keep increasing. Up to
-    /// [`MAX_HELD_FRAMES`] frames of a view, and [`MAX_HELD_BYTES`] of them,
-    /// wait; beyond either, the oldest is dropped.
+    /// A view frame carries its stamp in its own metadata, so it is handed on
+    /// as soon as it arrives, whatever frames were lost before it and
+    /// whenever the operator joined.
     ///
     /// The callback runs on one thread of the SDK, never the caller's, in the
-    /// order the frames were matched, one call at a time. Up to
+    /// order the frames arrived, one call at a time. Up to
     /// [`FRAME_DELIVERY_QUEUE`] frames, and [`FRAME_DELIVERY_BYTES`] of them,
-    /// wait for it, and a frame matched past either drops the oldest, so a
-    /// slow callback sees fewer frames, not older ones. Frames matched while
-    /// no callback is set are dropped. A callback that panics is logged, and
+    /// wait for it, and a frame that arrives past either drops the oldest, so
+    /// a slow callback sees fewer frames, not older ones. Frames that arrive
+    /// while no callback is set are dropped. A callback that panics is logged, and
     /// the next frame still reaches it.
     ///
     /// The callback may be set before [`Operator::connect`], and stays set
@@ -306,9 +303,19 @@ impl Operator {
     /// `output`, in the order the frames of that output arrive.
     ///
     /// The host calls it for every decoded frame of the session's outputs, as
-    /// it feeds the transport's events to [`Operator::reactor`]. A frame of an
-    /// output that is not watched is dropped.
-    pub fn receive_frame(&self, output: &str, width: u32, height: u32, data: Vec<u8>) {
+    /// it feeds the transport's events to [`Operator::reactor`], with the
+    /// metadata the frame carried, empty when it carried none. A frame of an
+    /// output that is not watched is dropped. A camera view's frame takes its
+    /// stamp from its metadata's `capture_time_us`; metadata that is not a
+    /// JSON object holding an integer there gives it no stamp.
+    pub fn receive_frame(
+        &self,
+        output: &str,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+        metadata: &[u8],
+    ) {
         self.frames.receive(
             output,
             ViewFrame {
@@ -317,6 +324,7 @@ impl Operator {
                 data,
                 capture_time_us: None,
             },
+            metadata,
         );
     }
 
@@ -341,8 +349,7 @@ impl Drop for Operator {
     }
 }
 
-/// The frames of an operator's watched outputs: matched to their stamps, then
-/// queued for the callback.
+/// The frames of an operator's watched outputs, queued for the callback.
 struct Frames {
     watching: SyncMutex<Watching>,
     delivery: Arc<FrameDelivery>,
@@ -351,91 +358,64 @@ struct Frames {
 /// What the operator watches, as the frames see it.
 #[derive(Default)]
 struct Watching {
-    /// Each watched view by its output, with its camera and its matcher.
-    views: HashMap<String, (String, ViewMatcher<ViewFrame>)>,
+    /// Each watched view's camera, by the view's output.
+    views: HashMap<String, String>,
     /// The watched outputs that are no camera's view.
     outputs: Vec<String>,
 }
 
 impl Frames {
-    /// Starts the thread that reads the view stamps from `events`, a
-    /// subscription to the core client, and the one that calls the callback.
-    fn start(events: UnboundedReceiver<ReactorEvent>) -> Arc<Frames> {
-        let frames = Arc::new(Frames {
+    /// Starts the thread that calls the callback.
+    fn start() -> Arc<Frames> {
+        Arc::new(Frames {
             watching: SyncMutex::default(),
             delivery: FrameDelivery::start(),
-        });
-        let reader = Arc::clone(&frames);
-        thread::Builder::new()
-            .name("reactor-operator-view-stamps".into())
-            .spawn(move || reader.read_stamps(events))
-            .expect("failed to start the operator's view stamps thread");
-        frames
+        })
     }
 
-    /// Matches the frames of `watched`, out of the model's `tracks`, from now
-    /// on. A view watched before keeps its matcher; any other starts anew.
-    /// Frames already queued for an output no longer watched are dropped.
+    /// Delivers the frames of `watched`, out of the model's `tracks`, from now
+    /// on. Frames already queued for an output no longer watched are dropped.
     fn watch(&self, tracks: &[TrackCapability], watched: &[String]) {
         let mut watching = self.watching.lock().unwrap();
-        let mut views = std::mem::take(&mut watching.views);
-        let mut outputs = Vec::new();
+        watching.views.clear();
+        watching.outputs.clear();
         for output in watched {
             match camera_of_view(tracks, output) {
                 Some(camera) => {
-                    let view = views
-                        .remove(output)
-                        .unwrap_or_else(|| (camera, view_matcher()));
-                    watching.views.insert(output.clone(), view);
+                    watching.views.insert(output.clone(), camera);
                 }
-                None => outputs.push(output.clone()),
+                None => watching.outputs.push(output.clone()),
             }
         }
-        watching.outputs = outputs;
         let delivered: Vec<&str> = watching
             .views
             .values()
-            .map(|(camera, _)| camera.as_str())
+            .map(String::as_str)
             .chain(watching.outputs.iter().map(String::as_str))
             .collect();
         self.delivery.retain(&delivered);
     }
 
-    /// A frame of `output`, as the transport decoded it.
-    fn receive(&self, output: &str, frame: ViewFrame) {
-        let mut watching = self.watching.lock().unwrap();
-        if let Some((camera, matcher)) = watching.views.get_mut(output) {
-            let matched = matcher.frame(frame);
-            self.delivery.push_matched(camera, matched);
+    /// A frame of `output`, as the transport decoded it, with its metadata.
+    fn receive(&self, output: &str, mut frame: ViewFrame, metadata: &[u8]) {
+        let watching = self.watching.lock().unwrap();
+        if let Some(camera) = watching.views.get(output) {
+            frame.capture_time_us = view_stamp(metadata);
+            self.delivery.push(camera.clone(), frame);
         } else if watching.outputs.iter().any(|o| o == output) {
             self.delivery.push(output.to_string(), frame);
         }
     }
+}
 
-    /// The view stamps thread: one event at a time, until the core client is
-    /// gone.
-    fn read_stamps(&self, mut events: UnboundedReceiver<ReactorEvent>) {
-        while let Some(event) = block_on(events.next()) {
-            let ReactorEvent::Message(message) = event else {
-                continue;
-            };
-            match ViewStampsMessage::parse(&message) {
-                None => {}
-                Some(Ok(message)) => self.stamps(&message),
-                Some(Err(error)) => log::warn!("ignored the view stamps of a message: {error}"),
-            }
-        }
+/// The capture stamp a view frame's metadata carries, if it is a JSON object
+/// with an integer `capture_time_us`.
+fn view_stamp(metadata: &[u8]) -> Option<i64> {
+    if metadata.is_empty() {
+        return None;
     }
-
-    fn stamps(&self, message: &ViewStampsMessage) {
-        let mut watching = self.watching.lock().unwrap();
-        for (camera, matcher) in watching.views.values_mut() {
-            if let Some(view) = message.views.get(camera.as_str()) {
-                let matched = matcher.stamps(view, message.observation_us);
-                self.delivery.push_matched(camera, matched);
-            }
-        }
-    }
+    let value: Value = serde_json::from_slice(metadata).ok()?;
+    value.get(VIEW_STAMP_KEY).and_then(as_integer)
 }
 
 /// The camera whose view `output` is, if it is one: `<camera>_view` for a
@@ -452,12 +432,7 @@ fn camera_of_view(tracks: &[TrackCapability], output: &str) -> Option<String> {
         .then(|| camera.to_string())
 }
 
-/// A matcher for one view, holding at most [`MAX_HELD_BYTES`] of its frames.
-fn view_matcher() -> ViewMatcher<ViewFrame> {
-    ViewMatcher::with_byte_budget(MAX_HELD_BYTES, |frame| frame.data.len())
-}
-
-/// Hands matched frames to the operator's callback, on one thread.
+/// Hands frames to the operator's callback, on one thread.
 struct FrameDelivery {
     queue: SyncMutex<DeliveryQueue>,
     ready: Condvar,
@@ -487,15 +462,8 @@ impl FrameDelivery {
         delivery
     }
 
-    fn push_matched(&self, track: &str, matched: Vec<(ViewFrame, Option<i64>)>) {
-        for (mut frame, capture_time_us) in matched {
-            frame.capture_time_us = capture_time_us;
-            self.push(track.to_string(), frame);
-        }
-    }
-
     fn push(&self, track: String, frame: ViewFrame) {
-        // Matched while no callback is set: dropped, not kept for one set later.
+        // Arrived while no callback is set: dropped, not kept for one set later.
         if self.callback.lock().unwrap().is_none() {
             return;
         }

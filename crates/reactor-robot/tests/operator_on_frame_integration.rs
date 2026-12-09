@@ -5,11 +5,9 @@
 //! WebRTC signaling for one session, and [`Connection`] stands in for the
 //! operator's peer connection. Like the runtime, it starts every output paused
 //! and sends media on an output only once the operator resumes it. The test
-//! plays the model: it emits the robot's frames on each camera's view, with no
-//! stamp on them, and lists the stamps of the frames it emitted in its
-//! `actions` and `robot_status`, as the runtime does.
+//! plays the model: it emits the robot's frames on each camera's view, each
+//! with its capture stamp in its frame metadata, as the runtime does.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,11 +19,7 @@ use reactor_core::http::{HttpClient, HttpRequest, HttpResponse, Method, StaticAu
 use reactor_core::peer::{PeerConnectionState, PeerEvent, PeerTransport, PreparedOffer};
 use reactor_core::protocol::session::TrackCapability;
 use reactor_core::protocol::webrtc::IceServer;
-use reactor_core::protocol::wire::struct_convert::value_to_struct;
-use reactor_core::protocol::wire::v1::common::MessageKind;
 use reactor_core::protocol::wire::v1::control::{control_client_message, ControlClientMessage};
-use reactor_core::protocol::wire::v1::data::{data_server_message, DataServerMessage};
-use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::reactor::{Reactor, ReactorDeps};
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
@@ -34,9 +28,6 @@ use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
 const SESSION: &str = "sess_1";
-
-/// How many stamps of each view a message lists, as the runtime does.
-const VIEW_STAMPS: usize = 64;
 
 /// The model's tracks: two cameras in, each shown on its view, plus a picture
 /// out.
@@ -112,22 +103,6 @@ struct Connection {
 impl Connection {
     fn sends(&self, output: &str) -> bool {
         self.sending.lock().unwrap().iter().any(|o| o == output)
-    }
-
-    /// Sends `message` from the model, as the runtime broadcasts it.
-    fn broadcast(&self, message: Value) {
-        let encoded = DataServerMessage {
-            request_id: String::new(),
-            kind: MessageKind::Notification as i32,
-            payload: Some(data_server_message::Payload::Message(ModelMessage {
-                r#type: message["type"].as_str().unwrap().into(),
-                data: value_to_struct(message["data"].clone()),
-            })),
-        }
-        .encode_to_vec();
-        self.events
-            .unbounded_send(PeerEvent::DataChannelMessage(encoded))
-            .unwrap();
     }
 }
 
@@ -262,75 +237,48 @@ async fn joined() -> (Operator, Arc<Connection>, Received) {
     (operator, connection, received)
 }
 
-/// The model's side: the frames it emitted on each view, and those on their
-/// way to the operator.
+/// The model's side: the frames on their way to the operator.
 #[derive(Default)]
 struct Model {
-    /// The stamp of every frame emitted on each camera's view, by camera.
-    emitted: BTreeMap<&'static str, Vec<i64>>,
     /// Frames emitted on a view the operator watches and not delivered yet,
     /// oldest first.
     in_flight: Vec<(&'static str, i64)>,
 }
 
+/// The metadata the model sends with a view frame stamped `stamp`.
+fn stamped(stamp: i64) -> Vec<u8> {
+    json!({"capture_time_us": stamp}).to_string().into_bytes()
+}
+
 impl Model {
     /// Emits a frame of `camera`, stamped `stamp`, on its view.
     fn emit(&mut self, connection: &Connection, camera: &'static str, stamp: i64) {
-        self.emitted.entry(camera).or_default().push(stamp);
         if connection.sends(&format!("{camera}_view")) {
             self.in_flight.push((camera, stamp));
         }
     }
 
-    /// Delivers the oldest `count` frames in flight to the operator. Returns
-    /// their stamps.
+    /// Delivers the oldest `count` frames in flight to the operator, each with
+    /// its stamp in its metadata. Returns their stamps.
     fn arrive(&mut self, operator: &Operator, count: usize) -> Vec<i64> {
         self.in_flight
             .drain(..count)
             .map(|(camera, stamp)| {
-                operator.receive_frame(&format!("{camera}_view"), 2, 2, vec![7; 12]);
+                operator.receive_frame(
+                    &format!("{camera}_view"),
+                    2,
+                    2,
+                    vec![7; 12],
+                    &stamped(stamp),
+                );
                 stamp
             })
             .collect()
     }
 
-    /// The view stamps every message carries.
-    fn view_stamps(&self) -> (Value, Value) {
-        let mut emitted = serde_json::Map::new();
-        let mut stamps = serde_json::Map::new();
-        for camera in ["scene", "wrist"] {
-            let all = self.emitted.get(camera).cloned().unwrap_or_default();
-            emitted.insert(camera.into(), json!(all.len()));
-            stamps.insert(
-                camera.into(),
-                json!(all[all.len().saturating_sub(VIEW_STAMPS)..]),
-            );
-        }
-        (Value::Object(emitted), Value::Object(stamps))
-    }
-
-    fn actions(&self, step: u64, capture_time_us: i64) -> Value {
-        let (emitted, stamps) = self.view_stamps();
-        json!({"type": "actions", "data": {
-            "step": step,
-            "capture_time_us": capture_time_us,
-            "chunk": [[0.0]],
-            "dt_ms": 20.0,
-            "names": null,
-            "generate_ms": 1.0,
-            "observation_age_ms": 2.0,
-            "view_emitted": emitted,
-            "view_stamps": stamps,
-        }})
-    }
-
-    fn status(&self) -> Value {
-        let (emitted, stamps) = self.view_stamps();
-        json!({"type": "robot_status", "data": {
-            "steps": 0,
-            "view_emitted": emitted,
-            "view_stamps": stamps,
-        }})
+    /// Loses the oldest `count` frames in flight on their way.
+    fn lose(&mut self, count: usize) {
+        self.in_flight.drain(..count);
     }
 }
 
@@ -379,25 +327,17 @@ async fn frames_of_a_watched_view_arrive_with_their_stamps_and_unwatched_tracks_
     let mut arrived = Vec::new();
     let mut other_output = 0;
     for step in 0..20 {
-        // Three frames of each camera per step. The step runs on the second
-        // scene frame, which has arrived; the third is still on its way when
-        // the actions are sent.
+        // Three frames of each camera per step, every one stamped.
         let first = 100 + 3 * step;
         for n in first..first + 3 {
             model.emit(&connection, "scene", stamp(1_000_000, n));
             model.emit(&connection, "wrist", stamp(2_000_000, n));
         }
         let in_flight = model.in_flight.len();
-        arrived.extend(model.arrive(&operator, in_flight - 1));
-        operator.receive_frame("main_video", 2, 2, vec![7; 12]);
+        arrived.extend(model.arrive(&operator, in_flight));
+        operator.receive_frame("main_video", 2, 2, vec![7; 12], &[]);
         other_output += 1;
-        let observed = stamp(1_000_000, first + 1);
-        connection.broadcast(model.actions(step as u64, observed));
-        settle().await;
     }
-    arrived.extend(model.arrive(&operator, 1));
-    connection.broadcast(model.status());
-    settle().await;
 
     let got = wait_for(&received, arrived.len() + other_output).await;
     let scene: Vec<Option<i64>> = got
@@ -418,7 +358,7 @@ async fn frames_of_a_watched_view_arrive_with_their_stamps_and_unwatched_tracks_
     assert_eq!(main_video.len(), other_output);
     assert!(main_video.iter().all(|s| s.is_none()));
     // The wrist is not watched: nothing of it, even a stray frame.
-    operator.receive_frame("wrist_view", 2, 2, vec![7; 12]);
+    operator.receive_frame("wrist_view", 2, 2, vec![7; 12], &stamped(9));
     settle().await;
     let got = received.lock().unwrap().clone();
     assert!(got
@@ -439,21 +379,17 @@ async fn a_view_that_is_no_longer_watched_delivers_nothing_and_the_new_one_its_s
         model.emit(&connection, "scene", stamp(1_000_000, n));
     }
     model.arrive(&operator, 4);
-    connection.broadcast(model.status());
-    settle().await;
     assert_eq!(wait_for(&received, 4).await.len(), 4);
 
     // Swapping the scene for the wrist: frames of the scene's view still on
     // their way are dropped.
     operator.watch(["wrist"]).await.unwrap();
-    operator.receive_frame("scene_view", 2, 2, vec![7; 12]);
+    operator.receive_frame("scene_view", 2, 2, vec![7; 12], &stamped(9));
     for n in 0..3 {
         model.emit(&connection, "scene", stamp(1_000_000, 4 + n));
         model.emit(&connection, "wrist", stamp(2_000_000, n));
     }
     let wrist = model.arrive(&operator, 3);
-    connection.broadcast(model.status());
-    settle().await;
 
     let got = wait_for(&received, 7).await;
     assert_eq!(
@@ -494,8 +430,8 @@ async fn a_pause_that_fails_keeps_delivering_the_output_still_watched() {
     assert_eq!(operator.watched().await, ["main_video"]);
 
     // What watched() lists is what is delivered: main_video, not the view.
-    operator.receive_frame("main_video", 2, 2, vec![7; 12]);
-    operator.receive_frame("scene_view", 2, 2, vec![7; 12]);
+    operator.receive_frame("main_video", 2, 2, vec![7; 12], &[]);
+    operator.receive_frame("scene_view", 2, 2, vec![7; 12], &stamped(9));
     wait_for(&received, 1).await;
     settle().await;
     assert_eq!(tracks_received(&received), ["main_video"]);
@@ -518,9 +454,65 @@ async fn a_resume_that_fails_delivers_nothing_of_the_output_it_could_not_resume(
     assert_eq!(operator.watched().await, ["scene_view"]);
 
     // main_video was asked for but never resumed: none of it is delivered.
-    operator.receive_frame("main_video", 2, 2, vec![7; 12]);
+    operator.receive_frame("main_video", 2, 2, vec![7; 12], &[]);
     settle().await;
     assert!(tracks_received(&received).is_empty());
+
+    operator.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_keeps_its_own_stamp_whatever_frames_were_lost_before_it() {
+    let (operator, connection, received) = joined().await;
+    let mut model = Model::default();
+    operator.watch(["scene"]).await.unwrap();
+
+    for n in 0..6 {
+        model.emit(&connection, "scene", stamp(1_000_000, n));
+    }
+    let mut arrived = model.arrive(&operator, 2);
+    model.lose(2);
+    arrived.extend(model.arrive(&operator, 2));
+
+    let got = wait_for(&received, 4).await;
+    assert_eq!(
+        got,
+        arrived
+            .iter()
+            .map(|s| ("scene".to_string(), Some(*s)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        arrived,
+        [
+            stamp(1_000_000, 0),
+            stamp(1_000_000, 1),
+            stamp(1_000_000, 4),
+            stamp(1_000_000, 5)
+        ]
+    );
+
+    operator.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_frame_with_no_stamp_in_its_metadata_arrives_without_one() {
+    let (operator, _connection, received) = joined().await;
+    operator.watch(["scene"]).await.unwrap();
+
+    for metadata in [
+        &b""[..],
+        b"not json",
+        br#"{"capture_time_us": "soon"}"#,
+        br#"{"seq": 3}"#,
+    ] {
+        operator.receive_frame("scene_view", 2, 2, vec![7; 12], metadata);
+    }
+    operator.receive_frame("scene_view", 2, 2, vec![7; 12], &stamped(5_000));
+
+    let got = wait_for(&received, 5).await;
+    let stamps: Vec<Option<i64>> = got.iter().map(|(_, stamp)| *stamp).collect();
+    assert_eq!(stamps, [None, None, None, None, Some(5_000)]);
 
     operator.disconnect().await;
 }
