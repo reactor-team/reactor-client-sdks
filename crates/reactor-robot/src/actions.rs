@@ -458,11 +458,21 @@ fn deliver(
     episodes: &EpisodeTracker,
     pending: &PendingCaptures,
 ) {
+    // Whether this thread saw the session ready and not lost since.
+    let mut ready = false;
     while let Some(event) = block_on(events.next()) {
         let message = match event {
             ReactorEvent::Message(message) => message,
-            ReactorEvent::StatusChanged(status) if status != ReactorStatus::Ready => {
-                pending.disconnect();
+            ReactorEvent::StatusChanged(ReactorStatus::Ready) => {
+                ready = true;
+                continue;
+            }
+            ReactorEvent::StatusChanged(_) => {
+                // Only the loss of a session that was ready ends the captures
+                // sent on it: a status of its connect, read late, ends none.
+                if std::mem::take(&mut ready) {
+                    pending.disconnect();
+                }
                 continue;
             }
             _ => continue,
