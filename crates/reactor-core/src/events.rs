@@ -33,10 +33,19 @@ pub enum ReactorEvent {
     CapabilitiesReceived(Capabilities),
 }
 
+/// Called with each event as it is dispatched, before it reaches its subscriber.
+pub type EventTap = Box<dyn Fn(&ReactorEvent) + Send + Sync>;
+
+/// One subscriber: where its events go, and the tap it sees each one through.
+struct Subscriber {
+    sender: mpsc::UnboundedSender<ReactorEvent>,
+    tap: Option<EventTap>,
+}
+
 /// Fan-out dispatcher.
 #[derive(Default)]
 pub struct Dispatcher {
-    senders: Mutex<Vec<mpsc::UnboundedSender<ReactorEvent>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
 }
 
 impl Dispatcher {
@@ -47,15 +56,38 @@ impl Dispatcher {
     /// Register a new subscriber. Events dispatched after this call are
     /// delivered to the returned receiver.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<ReactorEvent> {
-        let (tx, rx) = mpsc::unbounded();
-        self.senders.lock().unwrap().push(tx);
+        self.add(None)
+    }
+
+    /// Register a subscriber whose `tap` sees each event on the dispatching
+    /// thread, before the event is queued for the returned receiver. A
+    /// subscriber that reads its events later can note, in the tap, what
+    /// stood when each one happened.
+    pub fn subscribe_tapped(&self, tap: EventTap) -> mpsc::UnboundedReceiver<ReactorEvent> {
+        self.add(Some(tap))
+    }
+
+    fn add(&self, tap: Option<EventTap>) -> mpsc::UnboundedReceiver<ReactorEvent> {
+        let (sender, rx) = mpsc::unbounded();
+        self.subscribers
+            .lock()
+            .unwrap()
+            .push(Subscriber { sender, tap });
         rx
     }
 
     /// Deliver `event` to all live subscribers, pruning closed ones.
     pub fn dispatch(&self, event: ReactorEvent) {
-        let mut senders = self.senders.lock().unwrap();
-        senders.retain(|tx| tx.unbounded_send(event.clone()).is_ok());
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| {
+            if subscriber.sender.is_closed() {
+                return false;
+            }
+            if let Some(tap) = &subscriber.tap {
+                tap(&event);
+            }
+            subscriber.sender.unbounded_send(event.clone()).is_ok()
+        });
     }
 }
 
@@ -75,10 +107,31 @@ mod tests {
         ));
         drop(b);
         d.dispatch(ReactorEvent::StatusChanged(ReactorStatus::Ready));
-        assert_eq!(d.senders.lock().unwrap().len(), 1);
+        assert_eq!(d.subscribers.lock().unwrap().len(), 1);
         assert!(matches!(
             a.try_recv().unwrap(),
             ReactorEvent::StatusChanged(ReactorStatus::Ready)
         ));
+    }
+
+    #[test]
+    fn a_tap_sees_each_event_before_its_subscriber_can_read_it() {
+        use std::sync::{Arc, Mutex};
+        let d = Dispatcher::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let tap_seen = Arc::clone(&seen);
+        let mut rx = d.subscribe_tapped(Box::new(move |event| {
+            tap_seen.lock().unwrap().push(format!("{event:?}"));
+        }));
+        d.dispatch(ReactorEvent::StatusChanged(ReactorStatus::Ready));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(rx.try_recv().is_ok());
+        drop(rx);
+        d.dispatch(ReactorEvent::StatusChanged(ReactorStatus::Disconnected));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a closed subscriber's tap is not called"
+        );
     }
 }

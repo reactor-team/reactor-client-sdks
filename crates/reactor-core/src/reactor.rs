@@ -492,6 +492,15 @@ impl Reactor {
         self.dispatcher.subscribe()
     }
 
+    /// [`Reactor::subscribe`], with `tap` called with each event on the
+    /// thread that dispatches it, before it is queued for the receiver.
+    pub fn subscribe_tapped(
+        &self,
+        tap: crate::events::EventTap,
+    ) -> futures::channel::mpsc::UnboundedReceiver<ReactorEvent> {
+        self.dispatcher.subscribe_tapped(tap)
+    }
+
     // ------------------------------------------------------------------
     // Connection lifecycle
     // ------------------------------------------------------------------
