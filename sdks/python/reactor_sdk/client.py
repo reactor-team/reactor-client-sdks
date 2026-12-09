@@ -1327,8 +1327,9 @@ class Reactor:
 
         A step that ran but that the model reported as failed returns its result
         with `StepResult.error` set. Raises `StepRefusedError` when the runtime
-        refuses the step (it checks the whole request first, so nothing it carried
-        was applied),
+        refuses the step (a request that fails the runtime's check changes
+        nothing; when the model's `process_input()` turns the step down, the
+        state keys, commands and frames it carried stay applied),
         `StepNotReadyError` when the session cannot take a step yet (the step
         did not run), `StepCommandFailedError` when the handler of one of its
         state keys or commands fails (the calls before it stay applied, the step

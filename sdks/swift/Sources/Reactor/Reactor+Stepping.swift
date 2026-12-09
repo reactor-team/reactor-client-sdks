@@ -13,10 +13,11 @@ extension Reactor {
     /// ``Track/pushFrame(_:width:height:userData:captureTimeUs:)`` sends a frame
     /// to the runtime at once, ahead of the next step, once the session is ready
     /// and the runtime takes pushed frames, and buffers it for the next step
-    /// otherwise. The runtime checks the whole request before it applies
-    /// any of it, so a refused step changes nothing. Past that check each part
-    /// is its own call into the model: a handler that fails stops the step, and
-    /// the calls before it stay applied.
+    /// otherwise. A request that fails the runtime's check changes nothing.
+    /// Past that check each part is its own call into the model: a handler
+    /// that fails stops the step, and the calls before it stay applied. When
+    /// the model's `process_input()` turns the step down, the state keys,
+    /// commands and frames the step carried stay applied.
     ///
     /// Every argument is optional. `step()` with nothing set and nothing pushed
     /// runs on the model's current state — which commands sent outside a step,
@@ -76,7 +77,9 @@ extension Reactor {
     ///
     /// - Throws: ``ReactorError``:
     ///   - ``ReactorError/Code/stepRefused`` — the runtime or the model turned
-    ///     the step down; nothing it carried was applied.
+    ///     the step down. A request that fails the runtime's check changes
+    ///     nothing; when the model's `process_input()` turns the step down, the
+    ///     state keys, commands and frames it carried stay applied.
     ///     ``ReactorError/entry`` names the part at fault, when one is.
     ///   - ``ReactorError/Code/stepNotReady`` — the session cannot take a step
     ///     yet. The step did not run.

@@ -317,10 +317,11 @@ public final class Reactor implements AutoCloseable {
      * command), then {@code commands}, then any input frames the step carries, and then generates.
      * In a stepped session {@link Track#pushFrame(byte[], int, int)} sends a frame to the runtime
      * at once, ahead of the next step, once the session is ready and the runtime takes pushed
-     * frames, and buffers it for the next step otherwise. The runtime checks the whole request before it applies any of
-     * it, so a step it refuses changed nothing; past that check these are separate calls, so a call
-     * whose handler fails leaves the calls before it applied. Every part is optional; {@link #step()} with nothing
-     * runs on the model's current state. Commands sent with {@link #sendCommand} outside a step
+     * frames, and buffers it for the next step otherwise. A request that fails the runtime's check
+     * changes nothing. Past that check these are separate calls: a call whose handler fails leaves
+     * the calls before it applied, and when the model's {@code process_input()} turns the step down,
+     * the state keys, commands and frames the step carried stay applied. Every part is optional;
+     * {@link #step()} with nothing runs on the model's current state. Commands sent with {@link #sendCommand} outside a step
      * still work in a stepped session and change the state the next step uses.
      *
      * <p>A file input is an upload reference, as for any command: {@link #uploadFile upload} it
@@ -347,7 +348,9 @@ public final class Reactor implements AutoCloseable {
      *
      * <p>A step that ran but that the model reported as failed still completes normally, with
      * {@link StepResult#error()} saying why. The future fails with {@link StepRefusedException}
-     * when the runtime turns the step down (nothing it carried was applied), {@link
+     * when the runtime turns the step down (a request that fails the runtime's check changes
+     * nothing; when the model's {@code process_input()} turns it down, the state keys, commands and
+     * frames it carried stay applied), {@link
      * StepNotReadyException} when the session cannot take a step yet (the step did not run), {@link
      * StepCommandFailedException} when one of its state keys or commands failed (the step did not
      * run; the calls before it stay applied), {@link StepSessionEndedException} when the session

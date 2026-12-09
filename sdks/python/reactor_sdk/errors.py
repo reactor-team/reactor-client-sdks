@@ -285,9 +285,10 @@ class UnsupportedFrameEncodingError(ReactorError):
 class StepRefusedError(ReactorError):
     """The runtime refused a step — the request or the model turned it down.
 
-    The runtime checks the whole request before it applies any of it, so a
-    refused step changed nothing; its input frames are gone with it. Lowercase
-    because it is the runtime's own code, passed through.
+    A request that fails the runtime's check changes nothing. When the model's
+    `process_input()` turns the step down, the state keys, commands and frames
+    the step carried stay applied. Lowercase because it is the runtime's own
+    code, passed through.
     """
 
     code = "step_refused"

@@ -315,8 +315,10 @@ public class UnsupportedFrameEncodingException internal constructor(
 ) : ReactorException(code, message, status, operation, retryAfterMs, cause, wireRecoverable)
 
 /**
- * The runtime refused a step: the request or the model turned it down, and nothing in it was
- * applied. [entry] names the part of the request at fault (`"state.<key>"`, `"commands[<i>]"`,
+ * The runtime refused a step: the request or the model turned it down. A request that fails the
+ * runtime's check changes nothing. When the model's `process_input()` turns the step down, the
+ * state keys, commands and frames the step carried stay applied. [entry] names the part of the
+ * request at fault (`"state.<key>"`, `"commands[<i>]"`,
  * `"media_input[<i>]"`), when one is. Code `step_refused`, lowercase because it is the runtime's
  * own code.
  */

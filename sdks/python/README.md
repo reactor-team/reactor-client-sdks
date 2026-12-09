@@ -362,8 +362,9 @@ their bytes are fetched over HTTP from the session's step results
 answers 202 while they are still being stored). A step the runtime refuses raises
 `StepRefusedError`; one the session cannot take yet raises `StepNotReadyError`;
 one whose state key or command failed raises `StepCommandFailedError` (none of
-these three ran; a refused step changed nothing, since the runtime checks the
-whole request first, while a failed call keeps the calls before it applied;
+these three ran; a request that fails the runtime's check changes nothing,
+while a step the model's `process_input()` turns down keeps its state keys,
+commands and frames applied, and a failed call keeps the calls before it applied;
 both name the part at fault in `entry`, and `StepCommandFailedError` the
 handler's own code in `command_code`); one whose output
 does not fit in a message raises `StepResultTooLargeError`. A message's limit is

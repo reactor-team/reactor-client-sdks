@@ -654,8 +654,10 @@ export class Reactor implements Disposable {
    * arrives encoded as JSON); it is absent when the model returned none.
    *
    * Rejects with a `StepRefusedError` when the runtime or the model turns
-   * the step down (the runtime checks a whole request first, so nothing it
-   * carried was applied), `StepNotReadyError` when the session cannot take a
+   * the step down (a request that fails the runtime's check changes nothing;
+   * when the model's `process_input()` turns it down, the state keys,
+   * commands and frames it carried stay applied), `StepNotReadyError` when the
+   * session cannot take a
    * step yet (neither ran the step), `StepCommandFailedError` when a state key
    * or command failed (the calls before it stay applied; the step did not
    * run); both name the part at fault in `entry`, and `StepCommandFailedError`
