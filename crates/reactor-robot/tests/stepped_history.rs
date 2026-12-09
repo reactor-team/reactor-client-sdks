@@ -117,6 +117,22 @@ fn drive(stepper: &Stepper, sink: Arc<HeldSteps>) -> mpsc::UnboundedReceiver<i64
     done_rx
 }
 
+/// Waits for the stepper to count `count` earlier frames: it counts those of
+/// a request once the sink took it, so after the test may have read it.
+async fn earlier_frames_reach(stepper: &Stepper, count: u64) {
+    let reached = tokio::time::timeout(Duration::from_secs(5), async {
+        while stepper.stats().earlier_frames != count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "earlier_frames is {}, not {count}",
+        stepper.stats().earlier_frames
+    );
+}
+
 async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -177,7 +193,7 @@ async fn the_request_carries_the_frames_since_the_last_one_in_order() {
             frames: scene(&[100, 190, 310, 400]),
         }
     );
-    assert_eq!(stepper.stats().earlier_frames, 3);
+    earlier_frames_reach(&stepper, 3).await;
 
     // The next request carries only frames since this one: the instant at
     // 510 takes 520, and the one at 410 is nearer the 400 already sent than
@@ -194,7 +210,7 @@ async fn the_request_carries_the_frames_since_the_last_one_in_order() {
             frames: scene(&[520, 610]),
         }
     );
-    assert_eq!(stepper.stats().earlier_frames, 4);
+    earlier_frames_reach(&stepper, 4).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -364,5 +380,5 @@ async fn a_step_refused_before_sending_keeps_the_frames_for_the_next_request() {
             frames: scene(&[190, 310, 370, 500]),
         }
     );
-    assert_eq!(stepper.stats().earlier_frames, 3);
+    earlier_frames_reach(&stepper, 3).await;
 }
