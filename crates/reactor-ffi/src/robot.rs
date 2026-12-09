@@ -89,7 +89,9 @@ pub const REACTOR_ROBOT_CANCELLED: c_int = 7;
 pub const REACTOR_PENDING_ACTIONS: c_int = 0;
 /// The model answered a newer capture first, so this one gets no actions.
 pub const REACTOR_PENDING_SKIPPED: c_int = 1;
-/// The policy failed on the step that observed the capture.
+/// The policy failed on the step that observed the capture; in stepped mode
+/// also a step whose request or result failed, or whose result held no
+/// actions, with no step number.
 pub const REACTOR_PENDING_FAILED: c_int = 2;
 /// The capture was answered in an episode other than the one running, and
 /// its chunk was dropped.
@@ -1338,6 +1340,13 @@ unsafe fn call_pending(
                 PendingError::Failed(failed) => {
                     raw.outcome = REACTOR_PENDING_FAILED;
                     raw.step = failed.step;
+                }
+                // A stepped step that failed as a request: no step number,
+                // the reason in the message.
+                PendingError::NoActions { .. }
+                | PendingError::InvalidResponse { .. }
+                | PendingError::RequestFailed { .. } => {
+                    raw.outcome = REACTOR_PENDING_FAILED;
                 }
                 PendingError::OtherEpisode { episode_id, .. } => {
                     raw.outcome = REACTOR_PENDING_OTHER_EPISODE;
