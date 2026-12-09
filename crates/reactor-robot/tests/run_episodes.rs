@@ -281,13 +281,15 @@ impl PeerTransport for PolicyTransport {
                     steps: 0,
                     started: Instant::now(),
                 });
-                self.broadcast(json!({"type": "episode_started", "data": {
+                let started = json!({
                     "episode_id": policy.started,
                     "task": data.get("task").cloned().unwrap_or(Value::Null),
                     "seed": data.get("seed").cloned().unwrap_or(Value::Null),
                     "metadata": data.get("metadata").cloned().unwrap_or(json!({})),
-                }}));
-                self.acknowledge(&id);
+                });
+                // Announced to every client, and the sender's reply.
+                self.broadcast(json!({"type": "episode_started", "data": started.clone()}));
+                support::reply(&self.events, &id, "episode_started", started);
             }
             "end_episode" => {
                 self.commands
