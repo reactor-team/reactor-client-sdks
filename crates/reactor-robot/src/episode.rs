@@ -156,8 +156,9 @@ pub enum EpisodeError {
     /// (`invalid_episode`).
     #[error(transparent)]
     Command(#[from] CommandError),
-    /// The model accepted the command but announced no boundary within
-    /// [`EPISODE_ANNOUNCE_TIMEOUT`].
+    /// The model accepted the command but gave no boundary: `start_episode`
+    /// answered with no `episode_started`, or `end_episode` with no
+    /// `episode_ended` announced within [`EPISODE_ANNOUNCE_TIMEOUT`].
     #[error("{command} was accepted, but the model announced no {expected}")]
     NotAnnounced {
         /// The command sent.
@@ -382,25 +383,25 @@ impl EpisodeTracker {
 }
 
 /// Sends `start_episode` with `start`, and returns the episode the model
-/// announced for it, telling `tracker`.
+/// answered it with, telling `tracker`.
+///
+/// The model answers the command with the `episode_started` of the episode it
+/// started, besides announcing it to every client, so the episode returned is
+/// this command's own, never one another client started at the same time.
 pub(crate) async fn start(
     reactor: &Reactor,
     joined: Option<Joined>,
     tracker: &EpisodeTracker,
     start: &EpisodeStart,
 ) -> Result<Episode, EpisodeError> {
-    // Subscribed before the command leaves, so the announcement, which the
-    // model sends before its reply, is already waiting once the reply is in.
-    let mut events = reactor.subscribe();
-    send_allowed(reactor, joined, START_EPISODE, start.data()).await?;
-    match announced(&mut events, EPISODE_STARTED, None).await {
+    let reply = send_allowed(reactor, joined, START_EPISODE, start.data()).await?;
+    match reply.as_ref().and_then(EpisodeMessage::parse) {
         Some(Ok(EpisodeMessage::Started(episode))) => {
             tracker.observe(&EpisodeMessage::Started(episode.clone()));
             Ok(episode)
         }
-        Some(Ok(EpisodeMessage::Ended(_))) => unreachable!("announced() filters by type"),
         Some(Err(error)) => Err(error),
-        None => Err(EpisodeError::NotAnnounced {
+        Some(Ok(EpisodeMessage::Ended(_))) | None => Err(EpisodeError::NotAnnounced {
             command: START_EPISODE,
             expected: EPISODE_STARTED,
         }),

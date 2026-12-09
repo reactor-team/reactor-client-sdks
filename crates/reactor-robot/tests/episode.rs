@@ -239,13 +239,25 @@ impl PeerTransport for PolicyTransport {
                 }
                 episodes.started += 1;
                 episodes.running = true;
-                self.broadcast(json!({"type": "episode_started", "data": {
+                let started = json!({
                     "episode_id": episodes.started,
                     "task": data.get("task").cloned().unwrap_or(Value::Null),
                     "seed": data.get("seed").cloned().unwrap_or(Value::Null),
                     "metadata": data.get("metadata").cloned().unwrap_or(json!({})),
-                }}));
-                self.acknowledge(&id);
+                });
+                // Announced to every client, and the sender's reply.
+                self.broadcast(json!({"type": "episode_started", "data": started.clone()}));
+                if self.others_between.load(Ordering::SeqCst) {
+                    // Another client ends it and starts the next before the
+                    // reply leaves.
+                    self.broadcast(ended(episodes.started, "aborted"));
+                    episodes.started += 1;
+                    self.broadcast(json!({"type": "episode_started", "data": {
+                        "episode_id": episodes.started, "task": null, "seed": null,
+                        "metadata": {},
+                    }}));
+                }
+                support::reply(&self.events, &id, "episode_started", started);
             }
             "end_episode" => {
                 self.commands
@@ -471,6 +483,20 @@ async fn end_episode_returns_the_end_of_its_own_episode_when_others_interleave()
     transport.others_between.store(true, Ordering::SeqCst);
     let ended = robot.end_episode(episode.id, true).await.unwrap().unwrap();
     assert_eq!((ended.id, ended.result.as_str()), (episode.id, "aborted"));
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_episode_returns_its_own_episode_when_others_interleave() {
+    let (robot, transport, _) = connected().await;
+    // Another client ends the robot's episode and starts the next one before
+    // the reply arrives: the newest start announced is not the robot's.
+    transport.others_between.store(true, Ordering::SeqCst);
+    let episode = robot
+        .start_episode(&EpisodeStart::new().with_task("pick"))
+        .await
+        .unwrap();
+    assert_eq!((episode.id, episode.task.as_deref()), (1, Some("pick")));
     robot.disconnect().await;
 }
 

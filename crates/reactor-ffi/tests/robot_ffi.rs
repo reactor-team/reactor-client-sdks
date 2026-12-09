@@ -128,19 +128,39 @@ impl PolicyTransport {
             .unbounded_send(PeerEvent::DataChannelMessage(encoded));
     }
 
+    /// Answers the request `request_id` with `message`.
+    fn answer(&self, request_id: &str, message: &Value) {
+        let encoded = DataServerMessage {
+            request_id: request_id.into(),
+            kind: MessageKind::Response as i32,
+            payload: Some(data_server_message::Payload::Message(ModelMessage {
+                r#type: message["type"].as_str().unwrap().into(),
+                data: value_to_struct(message["data"].clone()),
+            })),
+        }
+        .encode_to_vec();
+        let _ = self
+            .events
+            .unbounded_send(PeerEvent::DataChannelMessage(encoded));
+    }
+
     /// Runs an episode command as a robot policy does: it announces the
-    /// boundary to every client, then replies.
+    /// boundary to every client, then replies, a start with the episode it
+    /// started.
     fn episode_command(&self, request_id: &str, command: &str, data: &Value) {
         let mut episodes = self.episodes.lock().unwrap();
         if command == "start_episode" {
             episodes.0 += 1;
             episodes.1 = true;
-            self.broadcast(json!({"type": "episode_started", "data": {
+            let started = json!({"type": "episode_started", "data": {
                 "episode_id": episodes.0,
                 "task": data.get("task").cloned().unwrap_or(Value::Null),
                 "seed": data.get("seed").cloned().unwrap_or(Value::Null),
                 "metadata": data.get("metadata").cloned().unwrap_or(json!({})),
-            }}));
+            }});
+            self.broadcast(started.clone());
+            self.answer(request_id, &started);
+            return;
         } else {
             episodes.1 = false;
             let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
