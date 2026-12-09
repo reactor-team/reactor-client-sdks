@@ -12,7 +12,7 @@
 //! {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
 //!                                      "seed": 7, "metadata": {}}}
 //! {"type": "end_episode",     "data": {"episode_id": 2, "aborted": true}}
-//! {"type": "episode_ended",   "data": {"episode_id": 2, "outcome": "aborted",
+//! {"type": "episode_ended",   "data": {"episode_id": 2, "result": "aborted",
 //!                                      "steps": 41, "duration_ms": 2050.4}}
 //! ```
 //!
@@ -129,9 +129,9 @@ pub struct Episode {
 pub struct EpisodeEnded {
     /// The episode that ended.
     pub id: u64,
-    /// What ended it: `end_episode`, `aborted`, `reset`, `robot_left`,
-    /// `session_ended`, `max_episode_steps`, or whatever else the model says.
-    pub outcome: String,
+    /// How it turned out: `success`, `failure` or `aborted`, or whatever
+    /// else the model says.
+    pub result: String,
     /// How many steps the policy ran in it.
     pub steps: u64,
     /// Milliseconds from its start to its end, on the runtime's clock.
@@ -273,11 +273,11 @@ fn parse_ended(data: &Value) -> Result<EpisodeEnded, EpisodeError> {
     let data = object(message, data)?;
     Ok(EpisodeEnded {
         id: episode_id(message, data)?,
-        outcome: required(
+        result: required(
             message,
-            "outcome",
+            "result",
             "a string",
-            data.get("outcome")
+            data.get("result")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         )?,
@@ -526,7 +526,7 @@ mod tests {
     fn ended(id: u64) -> EpisodeMessage {
         EpisodeMessage::Ended(EpisodeEnded {
             id,
-            outcome: "end_episode".into(),
+            result: "success".into(),
             steps: 3,
             duration_ms: 10.0,
         })
@@ -568,13 +568,13 @@ mod tests {
         assert_eq!((episode.task, episode.seed), (None, None));
 
         let message = json!({"type": "episode_ended", "data": {
-            "episode_id": 2, "outcome": "aborted", "steps": 41, "duration_ms": 2050.4,
+            "episode_id": 2, "result": "aborted", "steps": 41, "duration_ms": 2050.4,
         }});
         assert_eq!(
             EpisodeMessage::parse(&message).unwrap().unwrap(),
             EpisodeMessage::Ended(EpisodeEnded {
                 id: 2,
-                outcome: "aborted".into(),
+                result: "aborted".into(),
                 steps: 41,
                 duration_ms: 2050.4,
             })
@@ -593,7 +593,7 @@ mod tests {
             json!({"type": "episode_started", "data": {"episode_id": 1, "metadata": []}}),
             json!({"type": "episode_ended", "data": {"episode_id": 1, "steps": 1,
                 "duration_ms": 1.0}}),
-            json!({"type": "episode_ended", "data": {"episode_id": 1, "outcome": "reset",
+            json!({"type": "episode_ended", "data": {"episode_id": 1, "result": "aborted",
                 "steps": -1, "duration_ms": 1.0}}),
         ] {
             assert!(

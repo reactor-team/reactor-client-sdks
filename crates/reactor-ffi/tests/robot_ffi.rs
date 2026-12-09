@@ -146,7 +146,7 @@ impl PolicyTransport {
             let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
             self.broadcast(json!({"type": "episode_ended", "data": {
                 "episode_id": episodes.0,
-                "outcome": if aborted { "aborted" } else { "end_episode" },
+                "result": if aborted { "aborted" } else { "success" },
                 "steps": 1, "duration_ms": 10.0,
             }}));
         }

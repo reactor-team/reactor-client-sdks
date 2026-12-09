@@ -179,9 +179,9 @@ impl PolicyTransport {
     }
 }
 
-fn ended(id: u64, outcome: &str) -> Value {
+fn ended(id: u64, result: &str) -> Value {
     json!({"type": "episode_ended", "data": {
-        "episode_id": id, "outcome": outcome, "steps": 3, "duration_ms": 150.0,
+        "episode_id": id, "result": result, "steps": 3, "duration_ms": 150.0,
     }})
 }
 
@@ -261,8 +261,8 @@ impl PeerTransport for PolicyTransport {
                 }
                 episodes.running = false;
                 let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
-                let outcome = if aborted { "aborted" } else { "end_episode" };
-                self.broadcast(ended(episodes.started, outcome));
+                let result = if aborted { "aborted" } else { "success" };
+                self.broadcast(ended(episodes.started, result));
                 if self.others_between.load(Ordering::SeqCst) {
                     episodes.started += 1;
                     self.broadcast(json!({"type": "episode_started", "data": {
@@ -436,7 +436,7 @@ async fn start_episode_sends_its_fields_and_returns_the_episode_the_model_announ
     }
 
     let ended = robot.end_episode(1, false).await.unwrap().unwrap();
-    assert_eq!((ended.id, ended.outcome.as_str()), (1, "end_episode"));
+    assert_eq!((ended.id, ended.result.as_str()), (1, "success"));
     assert_eq!(robot.running_episode(), None);
 
     // An episode with nothing asked of it sends no field at all.
@@ -451,7 +451,7 @@ async fn end_episode_with_aborted_ends_it_as_aborted() {
     let (robot, transport, _) = connected().await;
     let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
     let ended = robot.end_episode(episode.id, true).await.unwrap().unwrap();
-    assert_eq!(ended.outcome, "aborted");
+    assert_eq!(ended.result, "aborted");
     assert_eq!(
         transport.commands().last().unwrap(),
         &(
@@ -470,7 +470,7 @@ async fn end_episode_returns_the_end_of_its_own_episode_when_others_interleave()
     // announcements: its end is the newest one waiting.
     transport.others_between.store(true, Ordering::SeqCst);
     let ended = robot.end_episode(episode.id, true).await.unwrap().unwrap();
-    assert_eq!((ended.id, ended.outcome.as_str()), (episode.id, "aborted"));
+    assert_eq!((ended.id, ended.result.as_str()), (episode.id, "aborted"));
     robot.disconnect().await;
 }
 
