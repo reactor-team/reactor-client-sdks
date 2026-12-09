@@ -156,8 +156,8 @@ impl HttpClient for LocalRuntime {
             })),
             (Method::Get, "/sessions/minted/steps/1/episode.json") => ok(json!({
                 "episode_id": 1, "task": "pick", "seed": null, "metadata": {}, "steps": 1,
-                "duration_ms": 30.0, "outcome": "success", "ended_by": "end_episode",
-                "reason": null,
+                "duration_ms": 30.0, "result": "success", "reason": null,
+                "detail": null,
             })),
             _ => Err(CoreError::Http(format!(
                 "local runtime: no route for {:?} {}",
@@ -215,10 +215,10 @@ impl PolicyTransport {
             }}));
         } else {
             episodes.1 = false;
-            let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
+            let aborted = data.get("result").and_then(Value::as_str) == Some("aborted");
             self.broadcast(json!({"type": "episode_ended", "data": {
                 "episode_id": episodes.0,
-                "outcome": if aborted { "aborted" } else { "end_episode" },
+                "result": if aborted { "aborted" } else { "success" },
                 "steps": 1, "duration_ms": 10.0,
             }}));
         }

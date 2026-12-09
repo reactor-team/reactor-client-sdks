@@ -281,7 +281,7 @@ class FakeRobotLib:
             self.running_episode = None
         result = {
             "episode_id": episode_id,
-            "outcome": "aborted" if reached else "success",
+            "result": "aborted" if reached else "success",
             "steps": max_steps if reached else 7,
             "duration_ms": 125.5,
             "reached_max_steps": reached,
@@ -338,7 +338,7 @@ class FakeRobotLib:
         recording = {
             "path": path.decode(),
             "session_id": "sess_1",
-            "episode": {"episode_id": _value(episode_id), "outcome": "success"},
+            "episode": {"episode_id": _value(episode_id), "result": "success"},
             "cameras": ["scene"],
             "steps": [4, 5],
         }

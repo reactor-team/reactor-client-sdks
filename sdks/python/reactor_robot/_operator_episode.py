@@ -30,9 +30,9 @@ def _boundary(raw: bytes) -> Episode | EpisodeEnded:
 def _ended(data: Mapping[str, Any]) -> EpisodeEnded:
     return EpisodeEnded(
         id=int(data["episode_id"]),
-        outcome=str(data["outcome"]),
-        ended_by=data.get("ended_by"),
+        result=str(data["result"]),
         reason=data.get("reason"),
+        detail=data.get("detail"),
         steps=int(data["steps"]),
         duration_ms=float(data["duration_ms"]),
     )
@@ -49,7 +49,7 @@ class OperatorEpisode:
         async for ep in op.episodes():
             async for a in ep:
                 ...
-            print(ep.ended.outcome)
+            print(ep.ended.result)
 
     It holds up to the `maxsize` of `episodes()` actions not yet taken, and
     drops the oldest when one more arrives.
