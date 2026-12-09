@@ -187,13 +187,15 @@ impl Model {
                 *running = true;
                 let mut started = self.started.lock().unwrap();
                 *started += 1;
-                self.broadcast(json!({"type": "episode_started", "data": {
+                let episode = json!({
                     "episode_id": *started,
                     "task": data.get("task").cloned().unwrap_or(Value::Null),
                     "seed": data.get("seed").cloned().unwrap_or(Value::Null),
                     "metadata": data.get("metadata").cloned().unwrap_or(json!({})),
-                }}));
-                acknowledge();
+                });
+                // Announced to every client, and the sender's reply.
+                self.broadcast(json!({"type": "episode_started", "data": episode.clone()}));
+                support::reply(client, id, "episode_started", episode);
             }
             "end_episode" => {
                 self.commands
