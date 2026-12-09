@@ -31,6 +31,11 @@ pub(super) struct Frames {
     pub(super) callbacks: Arc<PolicyCallbacks>,
     /// The episodes, as the operator heard them.
     pub(super) episodes: EpisodeTracker,
+    /// The newest episode whose start, and the newest whose end, was handed
+    /// to the callbacks: an operator that starts an episode hears its
+    /// `episode_started` twice, as the reply and as the announcement, and
+    /// the callbacks get it once.
+    pub(super) handed: SyncMutex<(u64, u64)>,
 }
 
 /// What the operator hands to [`Operator::on_actions`] and
@@ -122,6 +127,7 @@ impl Frames {
             actions,
             callbacks,
             episodes: EpisodeTracker::default(),
+            handed: SyncMutex::new((0, 0)),
         });
         let reader = Arc::clone(&frames);
         thread::Builder::new()
@@ -183,7 +189,9 @@ impl Frames {
                 None => {}
                 Some(Ok(boundary)) => {
                     self.episodes.observe(&boundary);
-                    self.actions.push(PolicyEvent::Episode(boundary));
+                    if self.first_heard(&boundary) {
+                        self.actions.push(PolicyEvent::Episode(boundary));
+                    }
                 }
                 Some(Err(error)) => {
                     log::warn!("refused an episode boundary from the policy: {error}")
@@ -204,6 +212,21 @@ impl Frames {
                 Some(Err(error)) => log::warn!("refused a message from the policy: {error}"),
             }
         }
+    }
+
+    /// Whether `boundary` was not handed to the callbacks yet, noting it as
+    /// handed.
+    fn first_heard(&self, boundary: &EpisodeMessage) -> bool {
+        let mut handed = self.handed.lock().unwrap();
+        let newest = match boundary {
+            EpisodeMessage::Started(_) => &mut handed.0,
+            EpisodeMessage::Ended(_) => &mut handed.1,
+        };
+        if boundary.id() <= *newest {
+            return false;
+        }
+        *newest = boundary.id();
+        true
     }
 
     /// `actions`, with the frames of its observation out of each watched
