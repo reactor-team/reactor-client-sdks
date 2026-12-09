@@ -487,7 +487,7 @@ async fn run_episodes_runs_count_episodes_each_with_its_outcome_steps_and_durati
             "end_episode"
         ]
     );
-    assert_eq!(transport.commands()[1].1, json!({}));
+    assert_eq!(transport.commands()[1].1, json!({"episode_id": 1.0}));
     assert_eq!(robot.running_episode(), None);
     robot.disconnect().await;
 }
