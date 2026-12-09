@@ -24,6 +24,8 @@ use reactor_core::reactor::Reactor;
 use reactor_core::state::ReactorStatus;
 use serde_json::{json, Value};
 
+use crate::actions::as_integer;
+
 /// The built-in command a client takes its role with.
 pub const JOIN: &str = "join";
 
@@ -103,10 +105,11 @@ impl Joined {
             .map(|c| c.as_str().map(str::to_string))
             .collect::<Option<Vec<String>>>()
             .ok_or_else(|| malformed("joined commands must all be strings".into()))?;
+        // Whole numbers may arrive as JSON floats (`1.0`): the reply crosses
+        // the wire as a protobuf Struct, whose numbers are all doubles.
         let history = match data.get("history") {
             None => 1,
-            Some(history) => history
-                .as_u64()
+            Some(history) => as_integer(history)
                 .filter(|h| *h >= 1)
                 .and_then(|h| usize::try_from(h).ok())
                 .ok_or_else(|| {
@@ -115,7 +118,7 @@ impl Joined {
         };
         let period_us = match data.get("period_us") {
             None | Some(Value::Null) => None,
-            Some(period) => Some(period.as_i64().filter(|p| *p > 0).ok_or_else(|| {
+            Some(period) => Some(as_integer(period).filter(|p| *p > 0).ok_or_else(|| {
                 malformed(format!(
                     "joined period_us must be null or above 0, not {period}"
                 ))
@@ -290,6 +293,20 @@ mod tests {
         }))))
         .unwrap();
         assert_eq!((no_fps.history, no_fps.period_us), (1, None));
+    }
+
+    #[test]
+    fn reads_a_history_and_period_that_arrive_as_whole_floats() {
+        // As a runtime's reply arrives: every number a double.
+        let joined = Joined::parse(Some(&reply(json!({
+            "role": "robot",
+            "step": true,
+            "commands": [],
+            "history": 4.0,
+            "period_us": 66_667.0,
+        }))))
+        .unwrap();
+        assert_eq!((joined.history, joined.period_us), (4, Some(66_667)));
     }
 
     #[test]
