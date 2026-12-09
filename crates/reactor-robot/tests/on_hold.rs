@@ -468,7 +468,7 @@ async fn each_reason_from_the_model_calls_on_hold_once_until_the_next_chunk() {
     step += 1;
     transport.broadcast(actions(&robot, step, Some(1)));
     transport.broadcast(json!({"type": "episode_ended", "data": {
-        "episode_id": 1, "outcome": "success", "steps": 1, "duration_ms": 30.0,
+        "episode_id": 1, "result": "success", "steps": 1, "duration_ms": 30.0,
     }}));
     step += 1;
     transport.broadcast(actions(&robot, step, Some(1)));

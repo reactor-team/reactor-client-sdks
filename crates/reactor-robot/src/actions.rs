@@ -613,7 +613,7 @@ fn deliver(
                 // another started holds nothing up.
                 if let EpisodeMessage::Ended(ended) = &boundary {
                     if episodes.state() == EpisodeState::Ended(ended.id) {
-                        let detail = format!("episode {} ended as {}", ended.id, ended.outcome);
+                        let detail = format!("episode {} ended as {}", ended.id, ended.result);
                         slots.hold(HoldReason::EpisodeEnded, Some(detail));
                     }
                 }
