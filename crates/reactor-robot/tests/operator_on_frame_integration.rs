@@ -250,3 +250,59 @@ async fn an_operator_refuses_a_session_in_a_mode_it_does_not_know() {
         "the operator requested no mode: {message}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_keeps_its_own_stamp_whatever_frames_were_lost_before_it() {
+    let (operator, connection, received) = joined().await;
+    let mut model = Model::default();
+    operator.watch(["scene"]).await.unwrap();
+
+    for n in 0..6 {
+        model.emit(&connection, "scene", stamp(1_000_000, n));
+    }
+    let mut arrived = model.arrive(&operator, 2);
+    model.lose(2);
+    arrived.extend(model.arrive(&operator, 2));
+
+    let got = wait_for(&received, 4).await;
+    assert_eq!(
+        got,
+        arrived
+            .iter()
+            .map(|s| ("scene".to_string(), Some(*s)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        arrived,
+        [
+            stamp(1_000_000, 0),
+            stamp(1_000_000, 1),
+            stamp(1_000_000, 4),
+            stamp(1_000_000, 5)
+        ]
+    );
+
+    operator.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_frame_with_no_stamp_in_its_metadata_arrives_without_one() {
+    let (operator, _connection, received) = joined().await;
+    operator.watch(["scene"]).await.unwrap();
+
+    for metadata in [
+        &b""[..],
+        b"not json",
+        br#"{"capture_time_us": "soon"}"#,
+        br#"{"seq": 3}"#,
+    ] {
+        operator.receive_frame("scene_view", 2, 2, vec![7; 12], metadata);
+    }
+    operator.receive_frame("scene_view", 2, 2, vec![7; 12], &stamped(5_000));
+
+    let got = wait_for(&received, 5).await;
+    let stamps: Vec<Option<i64>> = got.iter().map(|(_, stamp)| *stamp).collect();
+    assert_eq!(stamps, [None, None, None, None, Some(5_000)]);
+
+    operator.disconnect().await;
+}

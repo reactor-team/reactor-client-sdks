@@ -1,6 +1,7 @@
-//! The frames of an operator's watched outputs: each view's frames matched to
-//! their stamps and kept for the actions they join, and the threads that hand
-//! frames, actions and episode boundaries to the operator's callbacks.
+//! The frames of an operator's watched outputs: each view's frames, stamped as
+//! their metadata says and kept for the actions they join, and the threads
+//! that hand frames, actions and episode boundaries to the operator's
+//! callbacks.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex as SyncMutex};
@@ -11,12 +12,10 @@ use futures::executor::block_on;
 use futures::StreamExt;
 use reactor_core::events::ReactorEvent;
 use reactor_core::protocol::session::TrackCapability;
-use reactor_core::reactor::Reactor;
 
 use super::*;
-use crate::actions::PolicyMessage;
+use crate::actions::{as_integer, PolicyMessage};
 use crate::join::{join, FrameRing, JoinedActions};
-use crate::view_stamps::{ViewMatcher, ViewStampsMessage, MAX_HELD_BYTES};
 
 /// The frames of an operator's watched outputs: matched to their stamps, then
 /// queued for the callback.
@@ -32,10 +31,6 @@ pub(super) struct Frames {
     pub(super) callbacks: Arc<PolicyCallbacks>,
     /// The episodes, as the operator heard them.
     pub(super) episodes: EpisodeTracker,
-    /// For each view stamps message dispatched and not read yet, in order,
-    /// the frames each watched view had received when it arrived, by the
-    /// view's generation ([`View::generation`]).
-    arrivals: SyncMutex<VecDeque<HashMap<u64, u64>>>,
 }
 
 /// What the operator hands to [`Operator::on_actions`] and
@@ -79,67 +74,32 @@ pub(super) struct Watching {
     views: HashMap<String, View>,
     /// The watched outputs that are no camera's view.
     outputs: Vec<String>,
-    /// The generation the next view watched anew takes.
-    next_generation: u64,
+    /// The step of the newest actions joined, to tell a session that started
+    /// over, whose steps count from 0 again.
+    last_step: Option<u64>,
 }
 
-/// One watched camera's view: the stamps of its frames, and its recent frames.
+/// One watched camera's view, and its recent frames.
 pub(super) struct View {
     camera: String,
-    /// Which watch of the camera this view is, unique among the operator's
-    /// views: a view watched anew, a camera watched again after it was
-    /// unwatched among them, takes a new one, as its matcher counts its
-    /// frames from zero.
-    generation: u64,
-    matcher: ViewMatcher<ViewFrame>,
     ring: FrameRing<ViewFrame>,
 }
 
 impl View {
-    /// Stamps the frames `matched`, keeps those with a stamp in the ring, and
-    /// hands each, with the camera, to `delivery`.
-    fn matched(
-        &mut self,
-        matched: Vec<(ViewFrame, Option<i64>)>,
-        delivery: &Delivery<(String, ViewFrame)>,
-    ) {
-        for (mut frame, capture_time_us) in matched {
-            frame.capture_time_us = capture_time_us;
-            if let Some(stamp) = capture_time_us {
-                self.ring.push(stamp, frame.clone());
-            }
-            delivery.push((self.camera.clone(), frame));
+    /// Keeps `frame` in the ring when it has a stamp, and hands it, with the
+    /// camera, to `delivery`.
+    fn arrived(&mut self, frame: ViewFrame, delivery: &Delivery<(String, ViewFrame)>) {
+        if let Some(stamp) = frame.capture_time_us {
+            self.ring.push(stamp, frame.clone());
         }
+        delivery.push((self.camera.clone(), frame));
     }
 }
 
 impl Frames {
-    /// Starts the thread that reads the view stamps from `events`, a
-    /// subscription to the core client, and the one that calls the callback.
-    ///
-    /// Each view stamps message is matched against the frames its views had
-    /// received when the core client dispatched it, as the subscription's tap
-    /// notes them, not when this thread reads it: frames that arrive in
-    /// between never shift the stamps.
-    pub(super) fn start(reactor: &Reactor, window_us: i64) -> Arc<Frames> {
-        let frames = Frames::new(window_us);
-        let tapped = Arc::downgrade(&frames);
-        let events = reactor.subscribe_tapped(Box::new(move |event| {
-            if let Some(frames) = tapped.upgrade() {
-                frames.note_arrival(event);
-            }
-        }));
-        let reader = Arc::clone(&frames);
-        thread::Builder::new()
-            .name("reactor-operator-view-stamps".into())
-            .spawn(move || reader.read_stamps(events))
-            .expect("failed to start the operator's view stamps thread");
-        frames
-    }
-
-    /// The frames, with the threads that call the callbacks, and no view
-    /// watched.
-    fn new(window_us: i64) -> Arc<Frames> {
+    /// Starts the thread that reads the model's actions from `events`, a
+    /// subscription to the core client, and the ones that call the callbacks.
+    pub(super) fn start(events: UnboundedReceiver<ReactorEvent>, window_us: i64) -> Arc<Frames> {
         let callbacks = Arc::new(PolicyCallbacks::default());
         let actions = Delivery::start_keeping(
             "reactor-operator-actions",
@@ -150,7 +110,7 @@ impl Frames {
         );
         let target = Arc::clone(&callbacks);
         actions.set(Arc::new(move |event| target.call(event)));
-        Arc::new(Frames {
+        let frames = Arc::new(Frames {
             watching: SyncMutex::default(),
             window_us,
             delivery: Delivery::start(
@@ -162,14 +122,18 @@ impl Frames {
             actions,
             callbacks,
             episodes: EpisodeTracker::default(),
-            arrivals: SyncMutex::default(),
-        })
+        });
+        let reader = Arc::clone(&frames);
+        thread::Builder::new()
+            .name("reactor-operator-messages".into())
+            .spawn(move || reader.read_messages(events))
+            .expect("failed to start the operator's messages thread");
+        frames
     }
 
-    /// Matches the frames of `watched`, out of the model's `tracks`, from now
-    /// on. A view watched before keeps its matcher and its frames; any other
-    /// starts anew, with a generation of its own. Frames already queued for
-    /// an output no longer watched are dropped.
+    /// Delivers the frames of `watched`, out of the model's `tracks`, from now
+    /// on. A view watched before keeps its frames; any other starts anew. Frames already queued for an output no longer watched are
+    /// dropped.
     pub(super) fn watch(&self, tracks: &[TrackCapability], watched: &[String]) {
         let mut watching = self.watching.lock().unwrap();
         let mut views = std::mem::take(&mut watching.views);
@@ -177,15 +141,9 @@ impl Frames {
         for output in watched {
             match camera_of_view(tracks, output) {
                 Some(camera) => {
-                    let view = views.remove(output).unwrap_or_else(|| {
-                        let generation = watching.next_generation;
-                        watching.next_generation += 1;
-                        View {
-                            camera,
-                            generation,
-                            matcher: view_matcher(),
-                            ring: FrameRing::new(self.window_us),
-                        }
+                    let view = views.remove(output).unwrap_or_else(|| View {
+                        camera,
+                        ring: FrameRing::new(self.window_us),
                     });
                     watching.views.insert(output.clone(), view);
                 }
@@ -203,32 +161,24 @@ impl Frames {
             .retain(|(track, _)| delivered.contains(&track.as_str()));
     }
 
-    /// A frame of `output`, as the transport decoded it.
-    pub(super) fn receive(&self, output: &str, frame: ViewFrame) {
+    /// A frame of `output`, as the transport decoded it, with its metadata.
+    pub(super) fn receive(&self, output: &str, mut frame: ViewFrame, metadata: &[u8]) {
         let mut watching = self.watching.lock().unwrap();
         if let Some(view) = watching.views.get_mut(output) {
-            let matched = view.matcher.frame(frame);
-            view.matched(matched, &self.delivery);
+            frame.capture_time_us = view_stamp(metadata);
+            view.arrived(frame, &self.delivery);
         } else if watching.outputs.iter().any(|o| o == output) {
             self.delivery.push((output.to_string(), frame));
         }
     }
 
-    /// The view stamps thread: one event at a time, until the core client is
+    /// The messages thread: one event at a time, until the core client is
     /// gone.
-    ///
-    /// The view stamps a message carries are taken first, so the frames they
-    /// match are in the rings before the same message's actions are joined.
-    fn read_stamps(&self, mut events: UnboundedReceiver<ReactorEvent>) {
+    fn read_messages(&self, mut events: UnboundedReceiver<ReactorEvent>) {
         while let Some(event) = block_on(events.next()) {
             let ReactorEvent::Message(message) = event else {
                 continue;
             };
-            match ViewStampsMessage::parse(&message) {
-                None => {}
-                Some(Ok(message)) => self.stamps(&message),
-                Some(Err(error)) => log::warn!("ignored the view stamps of a message: {error}"),
-            }
             match EpisodeMessage::parse(&message) {
                 None => {}
                 Some(Ok(boundary)) => {
@@ -256,55 +206,21 @@ impl Frames {
         }
     }
 
-    /// The tap: for a view stamps message, notes what each view had received
-    /// as it is dispatched, by the view's generation.
-    fn note_arrival(&self, event: &ReactorEvent) {
-        let ReactorEvent::Message(message) = event else {
-            return;
-        };
-        if !matches!(ViewStampsMessage::parse(message), Some(Ok(_))) {
-            return;
-        }
-        let received = self
-            .watching
-            .lock()
-            .unwrap()
-            .views
-            .values()
-            .map(|view| (view.generation, view.matcher.received()))
-            .collect();
-        self.arrivals.lock().unwrap().push_back(received);
-    }
-
-    fn stamps(&self, message: &ViewStampsMessage) {
-        // Noted by the tap for this message, which the reader takes in the
-        // order they were dispatched.
-        let arrived = self.arrivals.lock().unwrap().pop_front();
-        let mut watching = self.watching.lock().unwrap();
-        for view in watching.views.values_mut() {
-            if let Some(stamps) = message.views.get(view.camera.as_str()) {
-                // A session that started over stamps its captures anew: the
-                // frames of the one before must join none of its actions.
-                if view.matcher.starts_over(stamps) {
-                    view.ring.clear();
-                }
-                // A view watched since the message arrived had received
-                // none of its frames then: all came after it.
-                let received = arrived
-                    .as_ref()
-                    .map(|a| a.get(&view.generation).copied().unwrap_or(0));
-                let matched = view
-                    .matcher
-                    .stamps_as_of(stamps, message.observation_us, received);
-                view.matched(matched, &self.delivery);
-            }
-        }
-    }
-
     /// `actions`, with the frames of its observation out of each watched
     /// view's ring.
+    ///
+    /// A session that started over numbers its steps from 0 again and stamps
+    /// its captures anew: actions whose step is not past the newest joined
+    /// drop every view's frames first, so none of the session before joins
+    /// them.
     fn join(&self, actions: crate::actions::Actions) -> JoinedActions {
-        let watching = self.watching.lock().unwrap();
+        let mut watching = self.watching.lock().unwrap();
+        if watching.last_step.is_some_and(|last| actions.step <= last) {
+            for view in watching.views.values_mut() {
+                view.ring.clear();
+            }
+        }
+        watching.last_step = Some(actions.step);
         let (frames, missing) = join(
             actions.capture_time_us,
             watching
@@ -334,9 +250,14 @@ pub(super) fn camera_of_view(tracks: &[TrackCapability], output: &str) -> Option
         .then(|| camera.to_string())
 }
 
-/// A matcher for one view, holding at most [`MAX_HELD_BYTES`] of its frames.
-pub(super) fn view_matcher() -> ViewMatcher<ViewFrame> {
-    ViewMatcher::with_byte_budget(MAX_HELD_BYTES, |frame| frame.data.len())
+/// The capture stamp a view frame's metadata carries, if it is a JSON object
+/// with an integer `capture_time_us`.
+fn view_stamp(metadata: &[u8]) -> Option<i64> {
+    if metadata.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(metadata).ok()?;
+    value.get(VIEW_STAMP_KEY).and_then(as_integer)
 }
 
 /// A callback a [`Delivery`] hands its items to.
@@ -499,7 +420,6 @@ impl<T: Send + 'static> Delivery<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operator::tests::track;
 
     fn frame() -> ViewFrame {
         ViewFrame {
@@ -515,16 +435,20 @@ mod tests {
     }
 
     #[test]
-    fn a_matched_frame_shares_its_pixels_between_the_ring_and_the_delivery() {
+    fn an_arrived_frame_shares_its_pixels_between_the_ring_and_the_delivery() {
         let delivery = frame_delivery();
         delivery.set(Arc::new(|_| {}));
         let mut view = View {
             camera: "scene".into(),
-            generation: 0,
-            matcher: ViewMatcher::new(),
             ring: FrameRing::new(DEFAULT_FRAME_WINDOW_US),
         };
-        view.matched(vec![(frame(), Some(1_000))], &delivery);
+        view.arrived(
+            ViewFrame {
+                capture_time_us: Some(1_000),
+                ..frame()
+            },
+            &delivery,
+        );
 
         let kept = view.ring.get(1_000).expect("the stamped frame is kept");
         let queue = delivery.queue.lock().unwrap();
@@ -550,71 +474,8 @@ mod tests {
 
     /// A `robot_status` listing `emitted` frames on the `scene` view, the
     /// newest two stamped 1000 and 1100, as dispatched and as read.
-    fn scene_status(emitted: u64) -> (ReactorEvent, ViewStampsMessage) {
-        let message = serde_json::json!({"type": "robot_status", "data": {
-            "view_emitted": {"scene": emitted},
-            "view_stamps": {"scene": [1000, 1100]},
-        }});
-        let read = ViewStampsMessage::parse(&message).unwrap().unwrap();
-        (ReactorEvent::Message(message), read)
-    }
-
-    fn scene_tracks() -> Vec<TrackCapability> {
-        vec![
-            track("scene", TrackKind::Video, TrackDirection::Sendonly),
-            track("scene_view", TrackKind::Video, TrackDirection::Recvonly),
-        ]
-    }
-
-    /// The stamps the `scene` view's ring holds a frame for, out of those
-    /// the status lists.
-    fn stamped(frames: &Frames) -> Vec<i64> {
-        let watching = frames.watching.lock().unwrap();
-        let ring = &watching.views["scene_view"].ring;
-        [1000, 1100]
-            .into_iter()
-            .filter(|stamp| ring.get(*stamp).is_some())
-            .collect()
-    }
-
     #[test]
-    fn a_view_first_watched_after_a_status_arrived_stamps_none_of_its_frames_by_it() {
-        let frames = Frames::new(i64::MAX / 4);
-        let (event, status) = scene_status(12);
-        frames.note_arrival(&event);
-        // Watched, and two frames received, before the status is read: they
-        // are frames 12 and 13, not the 10 and 11 the status stamps.
-        frames.watch(&scene_tracks(), &["scene_view".into()]);
-        frames.receive("scene_view", frame());
-        frames.receive("scene_view", frame());
-        frames.stamps(&status);
-
-        assert_eq!(stamped(&frames), Vec::<i64>::new());
-    }
-
-    #[test]
-    fn a_view_watched_again_after_a_status_arrived_takes_no_count_of_the_one_before() {
-        let frames = Frames::new(i64::MAX / 4);
-        let watched = ["scene_view".to_string()];
-        frames.watch(&scene_tracks(), &watched);
-        for _ in 0..5 {
-            frames.receive("scene_view", frame());
-        }
-        let (event, status) = scene_status(12);
-        frames.note_arrival(&event);
-        // Unwatched and watched again before the status is read: the new
-        // view's two frames came after it, whatever the old one had.
-        frames.watch(&scene_tracks(), &[]);
-        frames.watch(&scene_tracks(), &watched);
-        frames.receive("scene_view", frame());
-        frames.receive("scene_view", frame());
-        frames.stamps(&status);
-
-        assert_eq!(stamped(&frames), Vec::<i64>::new());
-    }
-
-    #[test]
-    fn frames_matched_while_no_callback_is_set_never_reach_one_set_later() {
+    fn frames_that_arrive_while_no_callback_is_set_never_reach_one_set_later() {
         let delivery = frame_delivery();
         delivery.push(("scene".into(), frame()));
         delivery.set(Arc::new(|_| {}));

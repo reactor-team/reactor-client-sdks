@@ -70,13 +70,10 @@ async fn actions_are_joined_to_the_frames_of_their_capture_and_name_the_cameras_
         if n % 15 == 0 {
             let in_flight = model.in_flight.len();
             model.arrive(&operator, in_flight);
-            connection.broadcast(model.status());
-            settle().await;
         }
     }
     let in_flight = model.in_flight.len();
     model.arrive(&operator, in_flight);
-    connection.broadcast(model.status());
     settle().await;
     connection.broadcast(model.actions(8, observed[0]));
 

@@ -3,8 +3,8 @@
 //! and [`Connection`] stands in for the operator's peer connection. Like the
 //! runtime, it starts every output paused and sends media on an output only
 //! once the operator resumes it. [`Model`] plays the model: it emits the
-//! robot's frames on each camera's view, with no stamp on them, and lists the
-//! stamps of the frames it emitted in its `actions` and `robot_status`.
+//! robot's frames on each camera's view, each with its capture stamp in its
+//! frame metadata, and sends its `actions`.
 #![allow(dead_code, unused_imports)]
 
 pub use std::collections::BTreeMap;
@@ -32,9 +32,6 @@ pub use serde_json::{json, Value};
 
 pub const API_URL: &str = "http://localhost:8080";
 pub const SESSION: &str = "sess_1";
-
-/// How many stamps of each view a message lists, as the runtime does.
-pub const VIEW_STAMPS: usize = 64;
 
 /// The model's tracks: two cameras in, each shown on its view, plus a picture
 /// out.
@@ -293,55 +290,51 @@ pub async fn joined_over(
     (operator, connection, received)
 }
 
-/// The model's side: the frames it emitted on each view, and those on their
-/// way to the operator.
+/// The model's side: the frames on their way to the operator.
 #[derive(Default)]
 pub struct Model {
-    /// The stamp of every frame emitted on each camera's view, by camera.
-    pub emitted: BTreeMap<&'static str, Vec<i64>>,
     /// Frames emitted on a view the operator watches and not delivered yet,
     /// oldest first.
     pub in_flight: Vec<(&'static str, i64)>,
 }
 
+/// The metadata the model sends with a view frame stamped `stamp`.
+pub fn stamped(stamp: i64) -> Vec<u8> {
+    json!({"capture_time_us": stamp}).to_string().into_bytes()
+}
+
 impl Model {
     /// Emits a frame of `camera`, stamped `stamp`, on its view.
     pub fn emit(&mut self, connection: &Connection, camera: &'static str, stamp: i64) {
-        self.emitted.entry(camera).or_default().push(stamp);
         if connection.sends(&format!("{camera}_view")) {
             self.in_flight.push((camera, stamp));
         }
     }
 
-    /// Delivers the oldest `count` frames in flight to the operator. Returns
-    /// their stamps.
+    /// Delivers the oldest `count` frames in flight to the operator, each with
+    /// its stamp in its metadata. Returns their stamps.
     pub fn arrive(&mut self, operator: &Operator, count: usize) -> Vec<i64> {
         self.in_flight
             .drain(..count)
             .map(|(camera, stamp)| {
-                operator.receive_frame(&format!("{camera}_view"), 2, 2, vec![7; 12]);
+                operator.receive_frame(
+                    &format!("{camera}_view"),
+                    2,
+                    2,
+                    vec![7; 12],
+                    &stamped(stamp),
+                );
                 stamp
             })
             .collect()
     }
 
-    /// The view stamps every message carries.
-    pub fn view_stamps(&self) -> (Value, Value) {
-        let mut emitted = serde_json::Map::new();
-        let mut stamps = serde_json::Map::new();
-        for camera in ["scene", "wrist"] {
-            let all = self.emitted.get(camera).cloned().unwrap_or_default();
-            emitted.insert(camera.into(), json!(all.len()));
-            stamps.insert(
-                camera.into(),
-                json!(all[all.len().saturating_sub(VIEW_STAMPS)..]),
-            );
-        }
-        (Value::Object(emitted), Value::Object(stamps))
+    /// Loses the oldest `count` frames in flight on their way.
+    pub fn lose(&mut self, count: usize) {
+        self.in_flight.drain(..count);
     }
 
     pub fn actions(&self, step: u64, capture_time_us: i64) -> Value {
-        let (emitted, stamps) = self.view_stamps();
         json!({"type": "actions", "data": {
             "step": step,
             "capture_time_us": capture_time_us,
@@ -350,17 +343,6 @@ impl Model {
             "names": null,
             "generate_ms": 1.0,
             "observation_age_ms": 2.0,
-            "view_emitted": emitted,
-            "view_stamps": stamps,
-        }})
-    }
-
-    pub fn status(&self) -> Value {
-        let (emitted, stamps) = self.view_stamps();
-        json!({"type": "robot_status", "data": {
-            "steps": 0,
-            "view_emitted": emitted,
-            "view_stamps": stamps,
         }})
     }
 }
