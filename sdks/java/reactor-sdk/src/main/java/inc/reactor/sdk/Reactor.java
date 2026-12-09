@@ -320,8 +320,9 @@ public final class Reactor implements AutoCloseable {
      * frames, and buffers it for the next step otherwise. A request that fails the runtime's check
      * changes nothing. Past that check these are separate calls: a call whose handler fails leaves
      * the calls before it applied, and when the model's {@code process_input()} turns the step down,
-     * the state keys, commands and frames the step carried stay applied. Every part is optional;
-     * {@link #step()} with nothing runs on the model's current state. Commands sent with {@link #sendCommand} outside a step
+     * the state keys and commands the step carried stay applied, and its frames stay buffered on
+     * the model's input tracks, where the next step can read them. Don't resend them. Every part is
+     * optional; {@link #step()} with nothing runs on the model's current state. Commands sent with {@link #sendCommand} outside a step
      * still work in a stepped session and change the state the next step uses.
      *
      * <p>A file input is an upload reference, as for any command: {@link #uploadFile upload} it
@@ -349,8 +350,8 @@ public final class Reactor implements AutoCloseable {
      * <p>A step that ran but that the model reported as failed still completes normally, with
      * {@link StepResult#error()} saying why. The future fails with {@link StepRefusedException}
      * when the runtime turns the step down (a request that fails the runtime's check changes
-     * nothing; when the model's {@code process_input()} turns it down, the state keys, commands and
-     * frames it carried stay applied), {@link
+     * nothing; one the model's {@code process_input()} turns down keeps its state keys and commands
+     * applied and its frames buffered on the input tracks for the next step), {@link
      * StepNotReadyException} when the session cannot take a step yet (the step did not run), {@link
      * StepCommandFailedException} when one of its state keys or commands failed (the step did not
      * run; the calls before it stay applied), {@link StepSessionEndedException} when the session
@@ -362,9 +363,11 @@ public final class Reactor implements AutoCloseable {
      * JSON object, and {@link InvalidStateException} outside a connected stepped session.
      *
      * <p>A step refused before it goes out ({@link InvalidStateException}, malformed arguments)
-     * keeps the buffered input frames for the next step. Past that they belong to the step whatever
-     * its outcome: one that could not be sent, {@link MessageTooLargeException} included, drops them
-     * too, and nothing is resent. The buffer holds at most one data-channel message's
+     * keeps the buffered input frames for the next step. Past that they leave the SDK's local
+     * buffer with the step whatever its outcome: one that could not be sent, {@link
+     * MessageTooLargeException} included, drops them too, and nothing is resent. This is the SDK's
+     * buffer, not the runtime's input tracks: a step the model refuses still leaves its frames
+     * there. The buffer holds at most one data-channel message's
      * worth of frame bytes, so pushing faster than steps run drops the oldest frames, across tracks.
      * Once the session's tracks are known, a push to a track the session does not take as input is
      * dropped with a warning.

@@ -86,9 +86,11 @@ pub mod codes {
     pub const DATA_CHANNEL_CHUNKING_REQUIRED: &str = "DATA_CHANNEL_CHUNKING_REQUIRED";
     /// The runtime refused a step — the request or the model turned it down.
     /// A request that fails the runtime's check changes nothing. When the
-    /// model's `process_input()` turns the step down, the state keys, commands
-    /// and frames the step carried stay applied. Lowercase, as the runtime
-    /// names the outcome (its `StepResult.failure_code` `REFUSED`).
+    /// model's `process_input()` turns the step down, the state keys and
+    /// commands the step carried stay applied, and its frames stay buffered on
+    /// the model's input tracks, where the next step can read them. Don't
+    /// resend them. Lowercase, as the runtime names the outcome (its
+    /// `StepResult.failure_code` `REFUSED`).
     pub const STEP_REFUSED: &str = "step_refused";
     /// The session cannot run a step yet: it is not in a running state that
     /// can take one. The step did not run. Lowercase, as [`STEP_REFUSED`].
@@ -282,9 +284,10 @@ pub enum CoreError {
     /// The runtime refused the step (`step_refused`): the request or the model
     /// turned it down. A request that fails the runtime's check changes
     /// nothing. When the model's `process_input()` turns the step down, the
-    /// state keys, commands and frames the step carried stay applied. `entry`
-    /// names the part at fault (`state.<key>`, `commands[<i>]`,
-    /// `media_input[<i>]`) when one is.
+    /// state keys and commands the step carried stay applied, and its frames
+    /// stay buffered on the model's input tracks, where the next step can read
+    /// them. Don't resend them. `entry` names the part at fault
+    /// (`state.<key>`, `commands[<i>]`, `media_input[<i>]`) when one is.
     #[error("step refused: {message}")]
     StepRefused {
         message: String,

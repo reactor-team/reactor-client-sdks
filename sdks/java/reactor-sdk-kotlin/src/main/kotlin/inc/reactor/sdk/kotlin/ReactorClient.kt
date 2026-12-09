@@ -192,9 +192,10 @@ public class ReactorClient(
      * the session is ready and the runtime takes pushed frames, and buffers it for the next step
      * otherwise. A request that fails the runtime's check changes nothing. Past that check these
      * are separate calls: a call whose handler fails leaves the calls before it applied, and when
-     * the model's `process_input()` turns the step down, the state keys, commands and frames the
-     * step carried stay applied. Both parameters are optional; `step()` with neither runs on the
-     * model's current state.
+     * the model's `process_input()` turns the step down, the state keys and commands the step
+     * carried stay applied, and its frames stay buffered on the model's input tracks, where the
+     * next step can read them. Don't resend them. Both parameters are optional; `step()` with
+     * neither runs on the model's current state.
      *
      * A step the model reported as failed still returns, with [StepResult.error] saying why; only a
      * refused step throws. [StepResult.files] names the files the model kept with the step.
@@ -235,8 +236,8 @@ public class ReactorClient(
      * @return the step's result, copied onto the heap
      * @throws inc.reactor.sdk.StepRefusedException when the runtime or the model turns the step
      *   down; a request that fails the runtime's check changes nothing, one the model's
-     *   `process_input()` turns down keeps its state keys, commands and frames applied, and its
-     *   `entry()` names the part at fault
+     *   `process_input()` turns down keeps its state keys and commands applied and its frames
+     *   buffered on the input tracks for the next step, and its `entry()` names the part at fault
      * @throws inc.reactor.sdk.StepNotReadyException when the session cannot take a step yet; the
      *   step did not run
      * @throws inc.reactor.sdk.StepCommandFailedException when one of its state keys or commands
@@ -246,7 +247,7 @@ public class ReactorClient(
      *   came; whether it ran is unknown
      * @throws inc.reactor.sdk.StepResultTooLargeException when its output does not fit in a message
      * @throws inc.reactor.sdk.MessageTooLargeException when the request does not; nothing was sent,
-     *   and the step's buffered input frames are dropped with it
+     *   and the step's input frames are dropped from the SDK's local buffer with it
      */
     public suspend fun step(
         state: JsonValue? = null,

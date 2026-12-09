@@ -705,9 +705,10 @@ void reactor_upload_bytes(
  * separate calls in that order, then runs the step and answers with what the
  * model produced on each output track.  Any part may be empty.  A request
  * that fails the runtime's check changes nothing.  When the model's
- * process_input() turns the step down, the state keys, commands and frames the
- * step carried stay applied.  A step whose call failed keeps the calls before
- * that one applied.
+ * process_input() turns the step down, the state keys and commands the step
+ * carried stay applied, and its frames stay buffered on the model's input
+ * tracks, where the next step can read them.  Don't resend them.  A step whose
+ * call failed keeps the calls before that one applied.
  *
  * Input frames use the push functions below, unchanged: in a stepped session
  * reactor_push_video_frame* and reactor_push_audio_frame send no RTP (video
@@ -765,9 +766,10 @@ typedef void (*reactor_step_completion_fn)(
  *   step_refused               the request or the model turned the step down.
  *                              A request that fails the runtime's check
  *                              changes nothing.  When the model's
- *                              process_input() turns the step down, the state
- *                              keys, commands and frames it carried stay
- *                              applied.  "entry" names the part at fault, when
+ *                              process_input() turns the step down, its state
+ *                              keys and commands stay applied and its frames
+ *                              stay buffered on the input tracks for the next
+ *                              step.  "entry" names the part at fault, when
  *                              one is.
  *   step_not_ready             the session is not in a running state that can
  *                              take a step yet.  The step did not run.

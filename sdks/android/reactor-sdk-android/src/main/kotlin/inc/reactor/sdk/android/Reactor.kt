@@ -699,8 +699,9 @@ public class Reactor(
      * session is ready and the runtime takes pushed frames, and buffers it for the next step
      * otherwise. A request that fails the runtime's check changes nothing. Past that check these
      * are separate calls: a call whose handler fails leaves the calls before it applied, and when
-     * the model's `process_input()` turns the step down, the state keys, commands and frames the
-     * step carried stay applied. Every part is optional; `step()` with nothing runs on the model's
+     * the model's `process_input()` turns the step down, the state keys and commands the step
+     * carried stay applied, and its frames stay buffered on the model's input tracks, where the
+     * next step can read them. Don't resend them. Every part is optional; `step()` with nothing runs on the model's
      * current state. Commands sent with [sendCommand] outside a step still work in a stepped
      * session and change the state the next step uses.
      *
@@ -743,8 +744,8 @@ public class Reactor(
      * @return the step's result, copied onto the heap once and safe to keep
      * @throws StepRefusedException when the runtime turns the step down; a request that fails the
      *   runtime's check changes nothing, one the model's `process_input()` turns down keeps its
-     *   state keys, commands and frames applied, and [ReactorException.entry] names the part at
-     *   fault when one is
+     *   state keys and commands applied and its frames buffered on the input tracks for the next
+     *   step, and [ReactorException.entry] names the part at fault when one is
      * @throws StepNotReadyException when the session cannot take a step yet; the step did not run
      * @throws StepCommandFailedException when one of its state keys or commands failed; the step
      *   did not run, the calls before it stay applied, and [ReactorException.entry] and

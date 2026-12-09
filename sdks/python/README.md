@@ -363,8 +363,10 @@ answers 202 while they are still being stored). A step the runtime refuses raise
 `StepRefusedError`; one the session cannot take yet raises `StepNotReadyError`;
 one whose state key or command failed raises `StepCommandFailedError` (none of
 these three ran; a request that fails the runtime's check changes nothing,
-while a step the model's `process_input()` turns down keeps its state keys,
-commands and frames applied, and a failed call keeps the calls before it applied;
+while a step the model's `process_input()` turns down keeps its state keys and
+commands applied and its frames buffered on the model's input tracks, where the
+next step can read them, so don't resend them; a failed call keeps the calls
+before it applied;
 both name the part at fault in `entry`, and `StepCommandFailedError` the
 handler's own code in `command_code`); one whose output
 does not fit in a message raises `StepResultTooLargeError`. A message's limit is

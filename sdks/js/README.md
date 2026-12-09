@@ -193,7 +193,9 @@ await reactor.step();
   model's `set_<key>` command, then `commands`, then the frames — and then generates. A
   request that fails the runtime's check changes nothing. Past that check they are separate
   calls: a handler that fails does not undo the ones before it, and when the model's
-  `process_input()` turns the step down, the state keys, commands and frames stay applied.
+  `process_input()` turns the step down, the state keys and commands stay applied, and its
+  frames stay buffered on the model's input tracks, where the next step can read them. Don't
+  resend them.
   `sendCommand()` outside a step still works and changes the state the next step uses. A file
   input goes in the way it does for a command: `uploadFile()` it, then put the `FileRef` in a
   command's `data` or a state value.
@@ -231,7 +233,8 @@ await reactor.step();
   an `InvalidStateError`.
 - Refusals are typed: `StepRefusedError` (`step_refused`: a request that fails the runtime's
   check changes nothing, while one the model's `process_input()` turns down keeps its state
-  keys, commands and frames applied; `entry` names the part of the request at fault),
+  keys and commands applied and its frames buffered on the input tracks for the next step;
+  `entry` names the part of the request at fault),
   `StepNotReadyError`
   (`step_not_ready`: the session cannot take a step yet, and the step did not run),
   `StepCommandFailedError` (`step_command_failed`: a state key or command failed, the calls
@@ -241,7 +244,8 @@ await reactor.step();
   `StepResultTooLargeError` (`step_result_too_large`), `UnsupportedFrameEncodingError`, and
   `MessageTooLargeError` when the request is too large to send. The frames buffered for a step
   belong to it: when its request cannot be sent, the step rejects and its frames are dropped
-  with it, not kept for the next step.
+  from the SDK's local buffer with it, not kept for the next step. That buffer is not the
+  runtime's input tracks: a step the model refuses was sent, and its frames stay there.
 - A step's result travels in one data-channel message, whose limit is the smaller of the
   client's `maxMessageSize` option (default 64 MiB) and the runtime's, which is 64 MiB unless
   the model raises it in its `reactor.yaml` (`runtime.webrtc.max_message_size`). Raise
