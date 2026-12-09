@@ -623,7 +623,11 @@ pub(crate) async fn run(
             return Ok(EpisodeResult::new(episode, ended, false));
         }
         let Some(steps) = tracker.steps(id) else {
-            return Err(EpisodeError::NotRunning { id });
+            // It may have ended between the two reads.
+            return match tracker.ended(id) {
+                Some(ended) => Ok(EpisodeResult::new(episode, ended, false)),
+                None => Err(EpisodeError::NotRunning { id }),
+            };
         };
         if !reached && max_steps.is_some_and(|max| steps >= max) {
             reached = true;
