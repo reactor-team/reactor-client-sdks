@@ -91,6 +91,13 @@ the same things both times: every action answers a capture sent, with that
 capture's own state and zero skew on `scene`. The model must run stepped
 sessions as well as streamed ones.
 
+`test_robot_history_e2e.py` runs a stepped robot against a variant of the
+reference policy whose observation holds a window of several instants,
+`reactor/robot-echo-history` by default; point it at another with
+`REACTOR_ROBOT_HISTORY_MODEL_NAME`. Its steps are slower than the window spans,
+and each instant of the window must hold the frame of the capture sent nearest
+it, which the model echoes by the frame's colour.
+
 `test_robot_run_e2e.py` builds a `Robot` in one call, with a reader for `scene`
 and one for the state, and has `run()` tick against the same model until enough
 actions came back: each frame must pair with the state of its own tick.

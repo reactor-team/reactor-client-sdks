@@ -19,6 +19,16 @@ capture's pixels the policy saw. Its chunk is one row, the step number.
 - ``episodes``: one camera, ``scene``; the policy runs only inside an episode
   a client starts with ``start_episode``, and each step result keeps what the
   policy observed (``save_observations``).
+- ``history``: one camera, ``scene``; each observation holds a window of
+  ``HISTORY`` instants ``1 / HISTORY_FPS`` apart, and each step takes
+  ``HISTORY_GENERATE_S``, longer than the window, so every instant of a
+  window falls after the step before it. The instants before the session's
+  first frame hold that frame (``history_fill="pad_oldest"``, the default):
+  a ``"wait"`` would refuse the first steps at once, and the instants of the
+  step after one of those fall before it. Each action's ``extra``
+  also holds ``window``: per instant, oldest first, the mean of each colour
+  channel of the frame the model holds there, for a test to tell which
+  capture's frame it is. Streamed and stepped sessions.
 
 The runtime saves every step's result (``reactor.yaml``'s
 ``runtime.step_results``), for a robot to read back.
@@ -36,7 +46,7 @@ from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 
 VARIANT = os.environ.get("ROBOT_ECHO_VARIANT", "streamed")
-VARIANTS = ("streamed", "cameras", "episodes")
+VARIANTS = ("streamed", "cameras", "episodes", "history")
 if VARIANT not in VARIANTS:
     raise ValueError(f"ROBOT_ECHO_VARIANT must be one of {VARIANTS}, not {VARIANT!r}")
 
@@ -49,6 +59,13 @@ GENERATE_S = 0.05
 # How long a capture waits for a late camera before it repeats the camera's
 # last frame, in the "cameras" variant: well under the replay test's delay.
 LATE_DEADLINE_MS = 100
+
+# The "history" variant's window: HISTORY instants, 1 / HISTORY_FPS apart, and
+# a step longer than the window, so all of a window's instants come after the
+# step before it.
+HISTORY = 3
+HISTORY_FPS = 10
+HISTORY_GENERATE_S = 0.3
 
 if VARIANT == "cameras":
 
@@ -85,19 +102,31 @@ class RobotEcho(ReactorRobotApp):
     if VARIANT == "cameras":
         sync_deadline_ms = LATE_DEADLINE_MS
         on_late = "repeat_last"
+    if VARIANT == "history":
+        fps = HISTORY_FPS
+        history = HISTORY
 
     def load(self, config_path: Path | None) -> None:
         """Nothing to load: the policy only echoes."""
 
     def generate(self, obs: Observation) -> Actions:
-        time.sleep(GENERATE_S)
+        time.sleep(HISTORY_GENERATE_S if VARIANT == "history" else GENERATE_S)
         extra: dict[str, Any] = {
             "skew_us": _plain(obs.skew_us),
             "state": _plain(obs.state),
-            # Per camera, each colour channel's mean over the frame observed.
+            # Per camera, each colour channel's mean over the frame observed;
+            # a window's frames are in "window" instead.
             "rgb": {
                 camera: [round(float(frame[..., c].mean()), 1) for c in range(3)]
                 for camera, frame in obs.frames.items()
+                if frame.ndim == 3
             },
         }
+        if VARIANT == "history":
+            # Per instant, oldest first: each colour channel's mean, which a
+            # test reads back as the capture whose frame the instant holds.
+            extra["window"] = [
+                [round(float(frame[..., c].mean()), 1) for c in range(3)]
+                for frame in obs.frames["scene"]
+            ]
         return Actions(chunk=[[float(obs.step)]], dt_ms=20.0, extra=extra)
