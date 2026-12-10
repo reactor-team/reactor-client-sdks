@@ -18,7 +18,9 @@ for `WANTED_ACTIONS` chunks of it, and ends it. Then:
 - `reactor-robot export` turns that directory into a LeRobot dataset, one
   row and one video frame per step, and into an MCAP file, one message per
   step on each topic. Both are checked by their structure: the Parquet and
-  MP4 files their magic and sample counts, the MCAP file its magic.
+  MP4 files their magic and sample counts, the MCAP file its magic. The MP4
+  file is also decoded with PyAV, an FFmpeg decoder independent of the SDK,
+  frame by frame.
 
 The model keeps each step's results for 300 s, so the episode is read and
 recorded right after it ends.
@@ -38,6 +40,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import av
 import pytest
 from conftest import API_KEY, LOCAL, ROBOT_EPISODES_API_URL, pace_session_create, wait_until
 
@@ -220,6 +223,10 @@ async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> 
     assert parquet[:4] == PARQUET_MAGIC and parquet[-4:] == PARQUET_MAGIC
     video = lerobot / "videos" / "chunk-000" / f"observation.images.{CAMERA}" / "episode_000000.mp4"
     assert _mp4_video_samples(video) == frames
+    # An independent decoder plays it: every frame decodes.
+    with av.open(str(video)) as container:
+        decoded = sum(1 for _ in container.decode(video=0))
+    assert decoded == frames, f"PyAV decoded {decoded} of the {frames} frames"
 
     # An MCAP file.
     mcap = tmp_path / "episode.mcap"
