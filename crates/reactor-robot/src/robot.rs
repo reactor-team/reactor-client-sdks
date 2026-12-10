@@ -31,7 +31,9 @@ use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::RobotConfig;
-use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary};
+use crate::episode::{
+    self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
+};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
@@ -79,6 +81,8 @@ pub struct Robot {
     status: StatusDelivery,
     /// The clock offset last reported to the model, while connected.
     clock_offset: Mutex<OffsetSlot>,
+    /// Runs the robot's background work on the host's executor, once set.
+    spawner: Mutex<Option<Spawner>>,
 }
 
 /// The clock offset of the current connection, and which connection that is.
@@ -115,6 +119,7 @@ impl Robot {
             joined: Mutex::new(None),
             status,
             clock_offset: Mutex::default(),
+            spawner: Mutex::default(),
         }
     }
 
@@ -407,6 +412,18 @@ impl Robot {
         episode::end(&self.reactor, self.joined(), tracker, id, aborted).await
     }
 
+    /// Sets how the robot runs background work on the host's executor.
+    ///
+    /// The robot has no executor of its own. With one set, a
+    /// [`Robot::run_episode`] that took on the close of its episode at its
+    /// `max_steps`, and is dropped before that `end_episode` completes, or
+    /// whose `end_episode` failed, still ends the episode: one more
+    /// `end_episode` runs in the background. Without one, the episode is
+    /// left running, and the caller ends it.
+    pub fn set_spawner(&self, spawner: Spawner) {
+        *self.spawner.lock().unwrap() = Some(spawner);
+    }
+
     /// Runs episode `id` until it ends, and returns how it turned out.
     ///
     /// It ends by the model (its step limit, a reset), by another client, or
@@ -424,14 +441,25 @@ impl Robot {
     /// [`EpisodeError::NotRunning`] when episode `id` is neither running nor
     /// the newest that ended. [`EpisodeError::Disconnected`] when the robot
     /// is not connected, or loses its session before the episode ends. The
-    /// errors of [`Robot::end_episode`] when ending it at `max_steps` fails.
+    /// errors of [`Robot::end_episode`] when ending it at `max_steps` fails;
+    /// with a spawner set ([`Robot::set_spawner`]), one more `end_episode`
+    /// then runs in the background, as it does when the run is dropped first.
     pub async fn run_episode(
         &self,
         id: u64,
         max_steps: Option<u64>,
     ) -> Result<EpisodeSummary, EpisodeError> {
         let tracker = self.actions.episodes();
-        episode::run(&self.reactor, self.joined(), tracker, id, max_steps).await
+        let spawner = self.spawner.lock().unwrap().clone();
+        episode::run(
+            &self.reactor,
+            self.joined(),
+            tracker,
+            id,
+            max_steps,
+            spawner,
+        )
+        .await
     }
 
     /// Runs `count` episodes in a row, each started with `start`, and

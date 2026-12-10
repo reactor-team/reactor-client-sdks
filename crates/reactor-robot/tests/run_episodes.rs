@@ -39,7 +39,7 @@ use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
-use reactor_robot::{EpisodeError, EpisodeStart, EpisodeSummary, Robot, RobotConfig};
+use reactor_robot::{EpisodeError, EpisodeStart, EpisodeSummary, Robot, RobotConfig, Spawner};
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -122,6 +122,10 @@ struct PolicyTransport {
     /// Whether another client ends the running episode, as `success`, just
     /// before each `end_episode` reaches the model.
     other_ends_first: AtomicBool,
+    /// Whether the next `end_episode` is never answered.
+    hold_next_end: AtomicBool,
+    /// Whether the next `end_episode` is refused.
+    refuse_next_end: AtomicBool,
 }
 
 impl PolicyTransport {
@@ -296,6 +300,13 @@ impl PeerTransport for PolicyTransport {
                     .lock()
                     .unwrap()
                     .push(("end_episode".into(), data.clone()));
+                if self.hold_next_end.swap(false, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if self.refuse_next_end.swap(false, Ordering::SeqCst) {
+                    self.refuse(&id, "internal_error");
+                    return Ok(());
+                }
                 let mut policy = self.policy.lock().unwrap();
                 if self.other_ends_first.load(Ordering::SeqCst) && policy.running.is_some() {
                     self.finish(&mut policy, "success", "end_episode");
@@ -409,6 +420,8 @@ async fn connected_with(
         }),
         commands: Mutex::default(),
         other_ends_first: AtomicBool::new(false),
+        hold_next_end: AtomicBool::new(false),
+        refuse_next_end: AtomicBool::new(false),
     });
     let deps = reactor_core::reactor::ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -671,5 +684,86 @@ async fn a_run_whose_close_another_client_beat_did_not_reach_max_steps() {
     let result = within("run_episode()", run).await.unwrap().unwrap();
     assert_eq!(result.result, "success");
     assert!(!result.reached_max_steps, "{result:?}");
+    robot.disconnect().await;
+}
+
+/// Spawns the robot's background work on the test's runtime.
+fn spawner() -> Spawner {
+    Arc::new(|future| {
+        tokio::spawn(future);
+    })
+}
+
+/// The `end_episode` commands the robot sent.
+fn ends(transport: &PolicyTransport) -> usize {
+    transport
+        .commands()
+        .iter()
+        .filter(|c| c.0 == "end_episode")
+        .count()
+}
+
+/// Waits until `done` holds, for at most five seconds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    within(what, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_dropped_while_its_close_is_in_flight_still_ends_the_episode() {
+    let (robot, transport) = connected(None).await;
+    robot.set_spawner(spawner());
+    transport.hold_next_end.store(true, Ordering::SeqCst);
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    let run = spawn_run(&robot, episode.id, 3);
+    let _streaming = Streaming::start(&robot);
+    until("the run's end_episode", || ends(&transport) == 1).await;
+
+    // The caller gives up on the run while its end_episode is unanswered.
+    run.abort();
+
+    until("the background end", || robot.running_episode().is_none()).await;
+    assert_eq!(ends(&transport), 2, "{:?}", transport.commands());
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_close_failed_ends_the_episode_in_the_background() {
+    let (robot, transport) = connected(None).await;
+    robot.set_spawner(spawner());
+    transport.refuse_next_end.store(true, Ordering::SeqCst);
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    let run = spawn_run(&robot, episode.id, 3);
+    let _streaming = Streaming::start(&robot);
+
+    let failed = within("run_episode()", run).await.unwrap();
+    assert!(
+        matches!(failed, Err(EpisodeError::Command(_))),
+        "{failed:?}"
+    );
+
+    until("the background end", || robot.running_episode().is_none()).await;
+    assert_eq!(ends(&transport), 2, "{:?}", transport.commands());
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_spawner_a_dropped_run_leaves_its_episode_running() {
+    let (robot, transport) = connected(None).await;
+    transport.hold_next_end.store(true, Ordering::SeqCst);
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    let run = spawn_run(&robot, episode.id, 3);
+    let _streaming = Streaming::start(&robot);
+    until("the run's end_episode", || ends(&transport) == 1).await;
+
+    run.abort();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(robot.running_episode(), Some(episode.id));
+    assert_eq!(ends(&transport), 1);
     robot.disconnect().await;
 }

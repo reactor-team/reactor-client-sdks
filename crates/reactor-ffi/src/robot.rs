@@ -285,6 +285,10 @@ pub fn connect_with_media(
     });
     let reactor = robot.reactor().clone();
     spawn_tracked(&tasks, async move { reactor.run_ice_flush().await });
+    // The robot's background work, such as ending an episode a dropped run
+    // left running, runs with the handle's other tasks and stops with them.
+    let spawned = Arc::clone(&tasks);
+    robot.set_spawner(Arc::new(move |future| spawn_tracked(&spawned, future)));
 
     let handle = Box::new(ReactorRobot {
         robot,

@@ -32,13 +32,13 @@
 //! [`Robot::run_episode`]: crate::Robot::run_episode
 //! [`Robot::run_episodes`]: crate::Robot::run_episodes
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::channel::oneshot;
-use futures::future::{self, Either};
+use futures::future::{self, BoxFuture, Either};
 use futures::StreamExt;
 use reactor_core::events::ReactorEvent;
 use reactor_core::reactor::Reactor;
@@ -47,6 +47,13 @@ use serde_json::{Map, Value};
 
 use crate::actions::as_integer;
 use crate::join_role::{send_allowed, CommandError, Joined};
+
+/// Runs a future on the host's executor, in the background.
+///
+/// The robot has no executor of its own: what it must do after the call that
+/// asked for it returned, such as ending an episode a dropped run left
+/// running, goes to the host through this.
+pub type Spawner = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 
 /// The command that starts an episode.
 pub const START_EPISODE: &str = "start_episode";
@@ -602,12 +609,17 @@ pub(crate) async fn end(
 /// the others wait for the end like any other. With no `max_steps` only the
 /// model or another client ends it. An episode that already ended, if it is
 /// the newest that did, returns at once.
+///
+/// The run that takes the close on itself keeps it: when it is dropped while
+/// its `end_episode` is in flight, or the command fails, and the episode still
+/// runs, `spawner` runs one more `end_episode` in the background ([`EndOnDrop`]).
 pub(crate) async fn run(
-    reactor: &Reactor,
+    reactor: &Arc<Reactor>,
     joined: Option<Joined>,
-    tracker: &EpisodeTracker,
+    tracker: &Arc<EpisodeTracker>,
     id: u64,
     max_steps: Option<u64>,
+    spawner: Option<Spawner>,
 ) -> Result<EpisodeSummary, EpisodeError> {
     // Both subscribed before the first check, so no change between a check
     // and the wait that follows it is missed.
@@ -632,7 +644,20 @@ pub(crate) async fn run(
         if !reached && max_steps.is_some_and(|max| steps >= max) {
             reached = true;
             if tracker.claim_limit_close(id) {
-                if let Some(ended) = end(reactor, joined.clone(), tracker, id, false).await? {
+                let mut close = EndOnDrop {
+                    reactor: Arc::clone(reactor),
+                    joined: joined.clone(),
+                    tracker: Arc::clone(tracker),
+                    id,
+                    spawner: spawner.clone(),
+                    armed: true,
+                };
+                let outcome = end(reactor, joined.clone(), tracker, id, false).await;
+                if outcome.is_ok() {
+                    // Ended, by this run or by someone else meanwhile.
+                    close.armed = false;
+                }
+                if let Some(ended) = outcome? {
                     return Ok(EpisodeSummary::new(episode, ended, true));
                 }
             }
@@ -656,6 +681,49 @@ pub(crate) async fn run(
                 return Err(EpisodeError::Disconnected { id });
             }
         }
+    }
+}
+
+/// The close of an episode a run took on itself at its `max_steps`, kept until
+/// it is done.
+///
+/// Dropped while armed, as when the run's future is dropped with its
+/// `end_episode` in flight or the command failed, and with the episode still
+/// running, it has [`Spawner`] run one more `end_episode` in the background,
+/// and logs how that went. The attempt is bounded as any `end_episode` is: by
+/// the core's command timeout and by [`EPISODE_ANNOUNCE_TIMEOUT`]. With no
+/// spawner it logs that the episode was left running.
+struct EndOnDrop {
+    reactor: Arc<Reactor>,
+    joined: Option<Joined>,
+    tracker: Arc<EpisodeTracker>,
+    id: u64,
+    spawner: Option<Spawner>,
+    armed: bool,
+}
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        let id = self.id;
+        if !self.armed || self.tracker.running() != Some(id) {
+            return;
+        }
+        let Some(spawn) = self.spawner.as_ref() else {
+            log::warn!(
+                "episode {id} reached its max_steps, but its end_episode did not complete \
+                 and no spawner is set: it is left running"
+            );
+            return;
+        };
+        let reactor = Arc::clone(&self.reactor);
+        let tracker = Arc::clone(&self.tracker);
+        let joined = self.joined.clone();
+        spawn(Box::pin(async move {
+            match end(&reactor, joined, &tracker, id, false).await {
+                Ok(_) => log::info!("ended episode {id}, which its run left running"),
+                Err(error) => log::warn!("could not end episode {id} after its run: {error}"),
+            }
+        }));
     }
 }
 
