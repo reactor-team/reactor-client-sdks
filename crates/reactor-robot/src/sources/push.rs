@@ -77,6 +77,16 @@ pub enum PushError {
         /// The stamp that was pushed.
         capture_time_us: i64,
     },
+    /// The stamp is later than the robot clock's reading: nothing is captured
+    /// after it is read. Taken, such a frame would pass as fresh, and every
+    /// valid frame after it would be refused until the clock caught up.
+    #[error("pushed frame's capture_time_us ({capture_time_us}) is later than the robot clock ({now_us})")]
+    FutureStamp {
+        /// The stamp that was pushed.
+        capture_time_us: i64,
+        /// The robot clock's reading when it was pushed.
+        now_us: i64,
+    },
     /// The stamp is not newer than the newest pushed before.
     #[error(
         "pushed frame's capture_time_us ({capture_time_us}) is not newer than the newest pushed ({newest_us})"
@@ -189,14 +199,23 @@ impl PushSource {
     /// [`PushError::EmptyImage`] for a zero width or height,
     /// [`PushError::WrongBufferSize`] when the buffer does not match the
     /// dimensions and format, [`PushError::NegativeStamp`] for a stamp below
-    /// zero, and [`PushError::NotNewer`] for a stamp not newer than the
-    /// newest pushed before. The source is left as it was.
+    /// zero, [`PushError::FutureStamp`] for a stamp later than the robot
+    /// clock's reading, and [`PushError::NotNewer`] for a stamp not newer than
+    /// the newest pushed before. The source is left as it was.
     pub fn push(&self, image: Image<'_>, capture_time_us: i64) -> Result<(), PushError> {
         let checked = check(&image, capture_time_us);
         let mut slot = self.lock();
         if let Err(error) = checked {
             slot.stats.refused += 1;
             return Err(error);
+        }
+        let now_us = self.clock.now_us();
+        if capture_time_us > now_us {
+            slot.stats.refused += 1;
+            return Err(PushError::FutureStamp {
+                capture_time_us,
+                now_us,
+            });
         }
         if let Some(newest_us) = slot.newest_us.filter(|n| capture_time_us <= *n) {
             slot.stats.refused += 1;

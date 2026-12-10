@@ -34,13 +34,13 @@ fn stamp_ago(age_us: i64) -> i64 {
 #[test]
 fn a_capture_takes_the_newest_frame_with_its_own_stamp() {
     let source = sources::push();
-    let now = Clock::new().now_us();
-    source.push(image(&pixels(1)), now).unwrap();
-    source.push(image(&pixels(2)), now + 1).unwrap();
+    let now = stamp_ago(1);
+    source.push(image(&pixels(1)), now - 1).unwrap();
+    source.push(image(&pixels(2)), now).unwrap();
 
     let frame = source.take().expect("a fresh frame waits");
     assert_eq!(frame.data, pixels(2));
-    assert_eq!(frame.capture_time_us, Some(now + 1));
+    assert_eq!(frame.capture_time_us, Some(now));
     assert_eq!((frame.width, frame.height), (2, 2));
     assert_eq!(frame.format, PixelFormat::Rgb8);
     assert_eq!(
@@ -275,4 +275,24 @@ fn a_silent_driver_leaves_the_ticks_empty() {
     assert_eq!(stats.sent, 1);
     assert_eq!(stats.empty_ticks, stats.ticks - 1);
     assert_eq!(source.stats().empty, stats.ticks - 1);
+}
+
+#[test]
+fn a_future_stamp_is_refused_and_the_next_valid_frame_is_taken() {
+    let source = sources::push();
+    let now = Clock::new().now_us();
+
+    let refused = source.push(image(&pixels(1)), i64::MAX);
+    assert!(
+        matches!(refused, Err(PushError::FutureStamp { capture_time_us: i64::MAX, now_us }) if now_us >= now),
+        "{refused:?}"
+    );
+    // The refused frame is not the newest: a valid one after it is taken.
+    let valid = Clock::new().now_us();
+    source.push(image(&pixels(2)), valid).unwrap();
+    let frame = source.take().expect("the valid frame waits");
+    assert_eq!(frame.data, pixels(2));
+    assert_eq!(frame.capture_time_us, Some(valid));
+    let stats = source.stats();
+    assert_eq!((stats.pushed, stats.refused, stats.taken), (1, 1, 1));
 }
