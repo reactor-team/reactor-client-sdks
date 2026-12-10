@@ -1,8 +1,8 @@
 //! Playing a recorded robot back to a model, with faults injected on the way.
 //!
 //! A robot policy has to cope with what a real robot's link does to its
-//! input: a camera that falls behind, frames that never arrive, a clock that
-//! jumps, a network that drops for a moment. Waiting for a robot to do each of
+//! input: a camera that falls behind, frames that never arrive, stamps that
+//! go back, a network that drops for a moment. Waiting for a robot to do each of
 //! these on cue does not work, so a [`Recording`] of one is played back
 //! instead, with each fault injected at a known capture, and what the model
 //! made of it read from its `robot_status`.
@@ -45,7 +45,7 @@
 //! - [`Fault::Drop`] never sends some of the track's items: frames lost on the
 //!   way.
 //! - [`Fault::Shift`] moves the track's stamps: a clock that is off, or that
-//!   jumps when the shift is large.
+//!   goes back, whose stamps the model then drops as stale.
 //! - [`Fault::Cut`] takes the link down for a while: the frames that would
 //!   have left meanwhile are lost, as media over RTP is, and the states are
 //!   held and delivered when the link is back, as the reliable data channel
@@ -392,9 +392,9 @@ pub enum Fault {
         /// The captures it applies to.
         window: Window,
     },
-    /// The track's stamps move by `shift_us`, later when positive. A shift of
-    /// every track by more than the model's clock-jump threshold is a clock
-    /// jump.
+    /// The track's stamps move by `shift_us`, later when positive. A shift
+    /// back puts the stamps behind those the model already took, and it drops
+    /// them as stale.
     Shift {
         /// A camera, [`STATE_TRACK`] or [`ALL_TRACKS`].
         track: String,
@@ -454,7 +454,7 @@ impl Fault {
     }
 
     /// Reads a shift, `TRACK=MS[@FROM[..TO]]`: e.g. `scene=-40` or
-    /// `*=-20000@200` for a clock that jumps 20 s back at capture 200.
+    /// `*=-20000@200` for a clock that goes 20 s back at capture 200.
     ///
     /// # Errors
     ///

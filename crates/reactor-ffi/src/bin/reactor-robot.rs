@@ -327,7 +327,6 @@ fn status_json(status: &RobotStatus) -> Value {
         "observe".into(),
         json!({
             "accepted": status.observe.accepted,
-            "refused": status.observe.refused,
             "evicted": status.observe.evicted,
             "buffered": status.observe.buffered,
         }),

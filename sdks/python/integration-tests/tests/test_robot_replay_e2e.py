@@ -20,8 +20,10 @@ and stamps, with one fault after another, each on its own span of captures:
   arrive when it is back. The model takes nothing in while it is down, its
   `observe.accepted` and `sync.pushed` standing still across the statuses it
   sends meanwhile, and takes every held state once it is back;
-- every stamp moved `JUMP_MS` back, further than the model's clock-jump
-  threshold: the model counts a jump, and starts over from the new stamps.
+- every stamp from `BACK_AT` on moved `BACK_MS` back, behind the stamps the
+  model already took: it drops each of those items as stale, however far
+  back, and its `sync.stale` goes up by one for every state at least, since
+  the reliable data channel delivers every one.
 
 The tool prints each `robot_status` with the newest capture sent by then, so
 the test compares the counts before a fault with those after it, and does not
@@ -64,7 +66,7 @@ DROP_SPAN = (150, 180)
 CUT_AT, CUT_MS = 195, 3_500
 # The first capture due once the link is back.
 CUT_END = CUT_AT + -(-CUT_MS * 1000 // PERIOD_US)
-JUMP_AT, JUMP_MS = 360, -20_000
+BACK_AT, BACK_MS = 360, -20_000
 
 TIMEOUT_S = 120.0
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -115,8 +117,8 @@ def _late(status: dict[str, Any]) -> int:
     return int(sync.get("late", 0)) + int(sync.get("late_dropped", 0))
 
 
-def _jumps(status: dict[str, Any]) -> int:
-    return int(status["sync"].get("jumps", 0))
+def _stale(status: dict[str, Any]) -> int:
+    return int(status["sync"].get("stale", 0))
 
 
 def _last_before(statuses: list[dict[str, Any]], capture: int) -> dict[str, Any] | None:
@@ -129,7 +131,7 @@ def _last_before(statuses: list[dict[str, Any]], capture: int) -> dict[str, Any]
     return before[-1] if before else None
 
 
-async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: Path) -> None:
+async def test_injected_faults_show_as_late_and_stale_in_robot_status(tmp_path: Path) -> None:
     cli = _cli()
     _record(tmp_path)
     env = dict(os.environ)
@@ -151,7 +153,7 @@ async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: 
         "--cut",
         f"{CUT_AT}:{CUT_MS}",
         "--shift",
-        f"*={JUMP_MS}@{JUMP_AT}",
+        f"*={BACK_MS}@{BACK_AT}",
     ]
     if LOCAL:
         args.append("--local")
@@ -178,15 +180,15 @@ async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: 
     assert injected["delayed"] == span
     assert injected["dropped"] == DROP_SPAN[1] - DROP_SPAN[0]
     assert injected["held"] > 0 and injected["lost"] == len(CAMERAS) * injected["held"]
-    assert injected["shifted"] == (CAPTURES - JUMP_AT) * (len(CAMERAS) + 1)
+    assert injected["shifted"] == (CAPTURES - BACK_AT) * (len(CAMERAS) + 1)
     assert report["send_errors"] == 0
     assert final["steps"] > 0 and done["actions"] > 0, "the policy never ran"
 
     # The late camera and the dropped one: sets late, or dropped for it.
     before_faults = _last_before(statuses, CLEAN_UNTIL)
     late_before = _late(before_faults) if before_faults is not None else 0
-    after_late = _last_before(statuses, JUMP_AT)
-    assert after_late is not None, "no robot_status between the faults and the jump"
+    after_late = _last_before(statuses, BACK_AT)
+    assert after_late is not None, "no robot_status between the faults and the stamps going back"
     assert _late(after_late) > late_before, (
         f"late went from {late_before} to {_late(after_late)} across the delay and the drop"
     )
@@ -201,16 +203,16 @@ async def test_injected_faults_show_as_late_and_jumps_in_robot_status(tmp_path: 
         seen = [counts(s) for s in during[1:]]
         assert len(set(seen)) == 1, f"the model took input in while the link was down: {seen}"
     # Once it was back, the model took every held state in: more than the
-    # captures sent after the cut and before the jump could account for.
-    assert JUMP_AT - CUT_END < injected["held"]
+    # captures sent after the cut and before the stamps went back could account for.
+    assert BACK_AT - CUT_END < injected["held"]
     took = after_late["observe"]["accepted"] - during[-1]["observe"]["accepted"]
     assert took >= injected["held"], (
         f"the model took {took} states after the cut, {injected['held']} were held"
     )
 
-    # The clock jump: none before it, one at least after.
-    assert _jumps(after_late) == 0, f"a jump before the stamps moved: {after_late['sync']}"
-    assert _jumps(final) >= 1, f"no jump after the stamps moved back: {final['sync']}"
-
-    # The policy went on after the jump, from the new stamps.
-    assert final["steps"] > after_late["steps"], "no step after the clock jump"
+    # The stamps going back: every state from then on is stale, however far back.
+    went_back = _stale(final) - _stale(after_late)
+    assert went_back >= CAPTURES - BACK_AT, (
+        f"{went_back} items dropped as stale after the stamps went back, "
+        f"{CAPTURES - BACK_AT} states at least were sent: {final['sync']}"
+    )

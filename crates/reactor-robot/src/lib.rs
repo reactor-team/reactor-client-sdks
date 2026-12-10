@@ -37,7 +37,7 @@
 //!
 //! A recorded robot can be played back to a model at its original rate and
 //! stamps, with faults injected on the way, to see what the model makes of a
-//! late camera, lost frames, a clock jump or a link that drops
+//! late camera, lost frames, stamps that go back or a link that drops
 //! ([`replay`](crate::replay)).
 
 pub mod actions;

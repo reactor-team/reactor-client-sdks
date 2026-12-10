@@ -89,7 +89,7 @@ camera's view, against the same model, which must show the camera on
 built with `libreactor_ffi` (`cargo build -p reactor-ffi --release`, or point
 `REACTOR_ROBOT_CLI` at the binary). It replays a recording of three cameras,
 `scene`, `wrist_left` and `wrist_right`, plus a state, with a late camera, lost
-frames, a cut link and a clock jump injected, and checks that the model's
+frames, a cut link and stamps that go back injected, and checks that the model's
 `robot_status` counts each. The model must take those three cameras and, past
 its deadline, repeat a late one (`on_late="repeat_last"`).
 
