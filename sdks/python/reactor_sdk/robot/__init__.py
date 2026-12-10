@@ -1,6 +1,9 @@
 """
 Reactor Robot SDK — a robot that streams what it observes to a policy model and
-receives the actions it computes.
+receives the actions it computes. Experimental.
+
+Experimental: the robot SDK and the policy models it talks to, built on
+reactor-runtime's ``ReactorRobotApp``, may change in a minor release.
 
 Every observation is a capture with one stamp, read once from the robot's
 clock; the model pairs frames and state by it, and every `Actions` names the

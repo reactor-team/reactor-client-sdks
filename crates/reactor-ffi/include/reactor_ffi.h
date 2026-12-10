@@ -1276,6 +1276,10 @@ void reactor_push_audio_frame(
 /* ── Robot ────────────────────────────────────────────────────────────────── */
 
 /*
+ * Experimental: the reactor_robot_* and reactor_operator_* functions, and the
+ * wire messages of the policy models they talk to, may change in a minor
+ * release.
+ *
  * A robot sends what it observes — camera frames and its state — to a policy
  * model, and receives actions back.  Every observation is a capture with one
  * stamp, capture_time_us, read once from the robot's clock; the model pairs

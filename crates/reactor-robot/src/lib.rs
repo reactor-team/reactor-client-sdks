@@ -1,4 +1,8 @@
-//! Robot SDK of the Reactor client, built on [`reactor_core`].
+//! Robot SDK of the Reactor client, built on [`reactor_core`]. Experimental.
+//!
+//! Experimental: this crate, and the wire messages of the policy models it
+//! talks to (reactor-runtime's `ReactorRobotApp`), may change in a minor
+//! release.
 //!
 //! A robot sends what it observes — camera frames and its state — to a policy
 //! model, and receives actions back. Every observation carries one stamp,

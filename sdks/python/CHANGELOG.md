@@ -9,8 +9,41 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-10
+
 ### Added
 
+- **`reactor_sdk.robot`, the robot SDK. Experimental.** It
+  connects a robot to a robot policy, a model built on reactor-runtime's
+  `ReactorRobotApp`, and needs reactor-runtime 3.14.0 or later. It is
+  experimental: its API, and the wire messages of the models it talks to, may
+  change in a minor release.
+- **Captures with one stamp.** `robot.capture()` reads one stamp from the
+  robot's monotonic clock (`reactor_sdk.robot.now_us()`); the capture's frames and
+  state go out under it, the model pairs them by it, and every `Actions` names
+  the stamp of the capture it answers. `robot.send(capture)` returns a future
+  of that capture's actions, and `robot.send_observation()` sends frames and
+  state in one call.
+- **Streamed and stepped sessions.** `Robot(mode="streamed")`, the default,
+  sends frames as video and the state as `observe` messages; `mode="stepped"`
+  sends each capture as one step request, one in flight and one waiting, and
+  fills a model's history window with the frames of the captures it replaced.
+- **Operators.** A `Robot` joins its session as `robot`. An `Operator` joins
+  it as `operator`, watches the cameras' views (`operator.watch()`), and
+  receives each step's actions joined to the frames of the capture the step
+  observed (`OperatorActions`, each frame a `ViewFrame` with its capture
+  stamp).
+- **Episodes.** `robot.episode(task=..., seed=..., metadata=...)`, and
+  `start_episode()` / `end_episode()` with a `result` (`"success"`,
+  `"failure"` or `"aborted"`) and a `detail`; a chunk of another episode never
+  reaches the robot. `run_episode()` and `run_episodes()` run episodes for an
+  evaluation, up to `max_steps` each, and return an `EpisodeSummary` for each.
+  An `Operator` starts and ends episodes too, hears them with `on_episode()`,
+  and iterates over them with their actions (`operator.episodes()`).
+- **Results.** `robot.episode_steps(id)` reads back what each step of an
+  episode did, and `robot.record_episode(id, path)` copies it to disk, for the
+  `reactor-robot export` command-line tool to turn into a LeRobot dataset or an
+  MCAP file.
 - **`reactor_sdk.robot.Robot` runs the robot's loop.** `robot.camera(name, reader)`
   and `robot.state(reader)` register what to read, as calls or decorators, and
   `robot.run()` (or `start()` and `stop()`) ticks at `hz` without drift, one
