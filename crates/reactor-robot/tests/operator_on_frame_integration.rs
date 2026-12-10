@@ -453,10 +453,14 @@ async fn a_resume_that_fails_delivers_nothing_of_the_output_it_could_not_resume(
     assert!(operator.watch(["main_video", "scene"]).await.is_err());
     assert_eq!(operator.watched().await, ["scene_view"]);
 
-    // main_video was asked for but never resumed: none of it is delivered.
+    // What watched() lists is what is delivered: the view that stayed
+    // resumed, and nothing of main_video, which was asked for but never
+    // resumed.
     operator.receive_frame("main_video", 2, 2, vec![7; 12], &[]);
+    operator.receive_frame("scene_view", 2, 2, vec![7; 12], &stamped(9));
+    wait_for(&received, 1).await;
     settle().await;
-    assert!(tracks_received(&received).is_empty());
+    assert_eq!(tracks_received(&received), ["scene"]);
 
     operator.disconnect().await;
 }
