@@ -337,6 +337,10 @@ async fn frames_of_a_watched_view_arrive_with_their_stamps_and_unwatched_tracks_
         arrived.extend(model.arrive(&operator, in_flight));
         operator.receive_frame("main_video", 2, 2, vec![7; 12], &[]);
         other_output += 1;
+        // Each step's frames reach the callback before the next step's: all
+        // of them at once would be more than the delivery queue holds, and a
+        // full queue drops its oldest frame.
+        wait_for(&received, arrived.len() + other_output).await;
     }
 
     let got = wait_for(&received, arrived.len() + other_output).await;
