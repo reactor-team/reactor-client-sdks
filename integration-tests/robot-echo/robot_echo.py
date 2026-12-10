@@ -3,8 +3,9 @@
 A robot policy that answers every observation with what it observed, so a
 test can check stamps and pairing end to end: each action's ``extra`` holds
 ``skew_us``, the stamp of each camera's frame minus the observation's stamp,
-and ``state``, the state the policy paired with those frames. Its chunk is one
-row, the step number.
+``state``, the state the policy paired with those frames, and ``rgb``, the
+mean of each colour channel of each camera's frame, for a test to tell which
+capture's pixels the policy saw. Its chunk is one row, the step number.
 
 ``ROBOT_ECHO_VARIANT`` picks what the runtime serves, as the suites need it:
 
@@ -90,5 +91,13 @@ class RobotEcho(ReactorRobotApp):
 
     def generate(self, obs: Observation) -> Actions:
         time.sleep(GENERATE_S)
-        extra: dict[str, Any] = {"skew_us": _plain(obs.skew_us), "state": _plain(obs.state)}
+        extra: dict[str, Any] = {
+            "skew_us": _plain(obs.skew_us),
+            "state": _plain(obs.state),
+            # Per camera, each colour channel's mean over the frame observed.
+            "rgb": {
+                camera: [round(float(frame[..., c].mean()), 1) for c in range(3)]
+                for camera, frame in obs.frames.items()
+            },
+        }
         return Actions(chunk=[[float(obs.step)]], dt_ms=20.0, extra=extra)

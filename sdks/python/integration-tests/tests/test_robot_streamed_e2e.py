@@ -18,7 +18,11 @@ So, per action:
 - `skew_us` is zero for `scene`: the frame and the state the model paired came
   from the same capture;
 - `state` is the state sent with that capture: the pairing is the right one,
-  not merely two parts that happen to share a stamp.
+  not merely two parts that happen to share a stamp;
+- `rgb`, the mean colour of the `scene` frame the model observed, is the
+  colour this robot drew for that capture (`_frame`), within what the video
+  codec moves it: the model saw the pixels of the capture it answered, not
+  only its stamp.
 
 Frames dropped along the way are expected (the robot's encoder queue, the
 model skipping captures it was too slow for), so the test asks for a number of
@@ -51,12 +55,19 @@ HZ = 30
 # Enough steps that a pairing or stamp bug cannot pass by luck, few enough to
 # arrive in seconds at the model's pace.
 WANTED_ACTIONS = 10
+# How far, per colour channel, the video codec may move a solid frame's mean.
+CODEC_TOLERANCE = 16
 TIMEOUT_S = 60.0
+
+
+def _colour(seq: int) -> tuple[int, int, int]:
+    """The solid colour of capture `seq`'s frame."""
+    return (seq % 256, (seq * 7) % 256, (seq * 13) % 256)
 
 
 def _frame(seq: int) -> bytes:
     """A solid RGB8 frame whose colour changes with `seq`."""
-    return bytes((seq % 256, (seq * 7) % 256, (seq * 13) % 256)) * (WIDTH * HEIGHT)
+    return bytes(_colour(seq)) * (WIDTH * HEIGHT)
 
 
 async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> None:
@@ -116,3 +127,8 @@ async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> Non
         assert actions.extra.get("state") == sent[actions.capture_time_us], (
             f"step {actions.step}: the model paired the frame with another capture's state"
         )
+        drawn = _colour(sent[actions.capture_time_us]["seq"])
+        seen = actions.extra.get("rgb", {}).get(CAMERA)
+        assert seen is not None and all(
+            abs(got - want) <= CODEC_TOLERANCE for got, want in zip(seen, drawn, strict=True)
+        ), f"step {actions.step}: the model saw colour {seen}, the capture was drawn {drawn}"
