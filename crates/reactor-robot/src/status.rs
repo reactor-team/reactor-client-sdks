@@ -11,7 +11,7 @@
 //! {"type": "robot_status", "data": {"runtime_time_us": 81234567890, "steps": 412,
 //!  "connections": {"robot": 1, "operator": 2}, "refusing": [],
 //!  "sync": {"pushed": 1650, "taken": 412, ...}, "buffered": {"scene": 1, "state": 2},
-//!  "observe": {"accepted": 825, "refused": 0, "evicted": 793, "buffered": 32},
+//!  "observe": {"accepted": 825, "evicted": 793, "buffered": 32},
 //!  "unstamped": 0, "actions_failed": 0, "executed_timeouts": 0,
 //!  "clock_offset_us": -1520,
 //!  "capture_to_action_p50_ms": 48.2, "capture_to_action_p95_ms": 61.7,
@@ -72,8 +72,6 @@ pub enum StatusError {
 pub struct ObserveCounts {
     /// States accepted.
     pub accepted: u64,
-    /// Messages refused as malformed.
-    pub refused: u64,
     /// States dropped from a full buffer.
     pub evicted: u64,
     /// States buffered now.
@@ -188,7 +186,6 @@ impl RobotStatus {
             buffered: f.counts("buffered")?,
             observe: ObserveCounts {
                 accepted: count("accepted"),
-                refused: count("refused"),
                 evicted: count("evicted"),
                 buffered: count("buffered"),
             },
@@ -365,7 +362,7 @@ mod tests {
             "refusing": ["wrist"],
             "sync": {"pushed": 1650, "dropped": 0, "taken": 412.0, "skipped": 3},
             "buffered": {"scene": 1, "state": 2},
-            "observe": {"accepted": 825, "refused": 1, "evicted": 793, "buffered": 32},
+            "observe": {"accepted": 825, "evicted": 793, "buffered": 32},
             "unstamped": 4,
             "actions_failed": 5,
             "executed_timeouts": 6,
@@ -391,7 +388,6 @@ mod tests {
             status.observe,
             ObserveCounts {
                 accepted: 825,
-                refused: 1,
                 evicted: 793,
                 buffered: 32
             }

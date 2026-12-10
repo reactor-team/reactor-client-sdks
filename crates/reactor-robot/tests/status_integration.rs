@@ -80,7 +80,7 @@ fn status(steps: u64) -> Value {
         "refusing": [],
         "sync": {"pushed": 2 * steps, "taken": steps},
         "buffered": {"scene": 1, "state": 1},
-        "observe": {"accepted": steps, "refused": 0, "evicted": 0, "buffered": 1},
+        "observe": {"accepted": steps, "evicted": 0, "buffered": 1},
         "unstamped": 0,
         "actions_failed": 0,
         "executed_timeouts": 0,
