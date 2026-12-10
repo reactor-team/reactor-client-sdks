@@ -55,14 +55,17 @@ HZ = 30
 # Enough steps that a pairing or stamp bug cannot pass by luck, few enough to
 # arrive in seconds at the model's pace.
 WANTED_ACTIONS = 10
-# How far, per colour channel, the video codec may move a solid frame's mean.
-CODEC_TOLERANCE = 16
+# How far, per colour channel, the video codec may move a solid frame's mean:
+# under half the 16 between two captures' colours, so a neighbour's fails.
+CODEC_TOLERANCE = 6
 TIMEOUT_S = 60.0
 
 
 def _colour(seq: int) -> tuple[int, int, int]:
-    """The solid colour of capture `seq`'s frame."""
-    return (seq % 256, (seq * 7) % 256, (seq * 13) % 256)
+    """The solid colour of capture `seq`'s frame: 16 levels, 16 apart, on each
+    of two channels, so two captures under 256 apart never share it and two
+    neighbours differ by 16 on at least one channel."""
+    return ((seq % 16) * 16 + 8, ((seq // 16) % 16) * 16 + 8, 128)
 
 
 def _frame(seq: int) -> bytes:
