@@ -21,7 +21,8 @@
 //!   YUYV, UYVY or Y8 instead, they are converted as a
 //!   [V4L2 frame](super::convert_to_rgb8) is; any other format, and a frame
 //!   shorter than its rows, is dropped and counted in
-//!   [`RealSenseStats::damaged`].
+//!   [`RealSenseStats::damaged`], as is a frame whose host-clock timestamp
+//!   is not finite or is negative.
 //! * **Lifetime.** Reading starts when the source opens and stops when the
 //!   source and every reader taken from it are dropped, which stops the
 //!   pipeline. A camera that fails while streaming, unplugged for instance,
@@ -93,7 +94,9 @@ pub struct RealSenseStats {
     /// Frames of the stream librealsense delivered.
     pub received: u64,
     /// Frames dropped as damaged: in a format the SDK does not convert,
-    /// shorter than their rows, or that librealsense could not describe.
+    /// shorter than their rows, that librealsense could not describe, or
+    /// stamped on the host's clock with a timestamp that is not finite or is
+    /// negative.
     pub damaged: u64,
     /// Frames stamped when the SDK dequeued them, because the camera stamped
     /// them on its own hardware clock rather than on the host's.
@@ -292,12 +295,21 @@ fn read_frames(
                 shared.damaged.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            let stamp = match host_stamp_ns(frame.domain, frame.timestamp_ms) {
-                Some(system_ns) => clock.from_system_ns(system_ns),
-                None => {
-                    shared.device_clock.fetch_add(1, Ordering::Relaxed);
-                    clock.now_us()
-                }
+            let on_host = matches!(
+                frame.domain,
+                RS2_TIMESTAMP_DOMAIN_SYSTEM_TIME | RS2_TIMESTAMP_DOMAIN_GLOBAL_TIME
+            );
+            let stamp = if on_host {
+                // A host-domain stamp that is not a time at all is damage,
+                // not the camera's own clock.
+                let Some(system_ns) = host_stamp_ns(frame.domain, frame.timestamp_ms) else {
+                    shared.damaged.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                clock.from_system_ns(system_ns)
+            } else {
+                shared.device_clock.fetch_add(1, Ordering::Relaxed);
+                clock.now_us()
             };
             let image = Image::rgb8(frame.width, frame.height, &rgb);
             // A refused frame is counted in the push stats.
@@ -1081,6 +1093,24 @@ mod tests {
             "stamp {stamp} is not {handed_us} within 3 ms"
         );
         assert_eq!(source.stats().device_clock, 1);
+    }
+
+    #[test]
+    fn an_invalid_global_time_stamp_is_damage_not_the_camera_clock() {
+        let mut bad = session("global_time")[0].clone();
+        assert_eq!(bad.domain, RS2_TIMESTAMP_DOMAIN_GLOBAL_TIME);
+        bad.timestamp_ms = f64::NAN;
+        let started = replay(vec![bad], None);
+        let source = &started.source;
+        wait_until("the damaged frame", || source.stats().damaged == 1);
+        let stats = source.stats();
+        assert_eq!(stats.damaged, 1);
+        assert_eq!(stats.device_clock, 0);
+        assert_eq!(stats.push.pushed, 0);
+        assert!(
+            source.take().is_none(),
+            "a damaged frame is never handed out"
+        );
     }
 
     #[test]
