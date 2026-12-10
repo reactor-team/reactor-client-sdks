@@ -1,8 +1,8 @@
 //! The robot's clock: the one time source every `capture_time_us` is read from.
 //!
 //! The model joins a robot's frames and state by their stamps, and checks that
-//! stamps only move forward: a stamp that goes back, or leaps far ahead, makes
-//! it start over. So the clock that produces them must be monotonic. Wall-clock
+//! stamps only move forward: it drops a stamp that goes back as stale, however
+//! far back. So the clock that produces them must be monotonic. Wall-clock
 //! time is not — NTP, a user or a daylight-saving rule can step it either way —
 //! and [`Clock`] never reads it.
 
@@ -23,8 +23,8 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Every `Clock` in a process shares one epoch: the first time any of them is
 /// created or read. Readings from different `Clock` values are therefore
 /// comparable, and a `Clock` is free to copy. The epoch is not shared across
-/// processes, so a robot process that restarts starts again near zero; the
-/// model sees that as a clock jump and starts over.
+/// processes, so a robot process that restarts starts again near zero. It
+/// connects again, and the model starts over when the robot leaves.
 ///
 /// Readings are only meaningful relative to one another. They are not
 /// wall-clock time and cannot be converted to it.
