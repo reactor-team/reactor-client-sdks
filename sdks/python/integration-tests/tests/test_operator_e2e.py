@@ -34,10 +34,19 @@ import asyncio
 import os
 from typing import Any
 
-from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
+from conftest import (
+    API_KEY,
+    LOCAL,
+    ROBOT_API_URL,
+    needs_robot_join,
+    pace_session_create,
+    wait_until,
+)
 
 from reactor_robot import MediaReceived, Operator, OperatorActions, Robot
 from reactor_sdk._auth import fetch_jwt
+
+pytestmark = needs_robot_join
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_MODEL_NAME", "reactor/robot-echo")
 CAMERA = "scene"
