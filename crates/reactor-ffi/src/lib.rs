@@ -84,13 +84,15 @@ pub use self::robot::{
     reactor_robot_connect, reactor_robot_connect_cancel, reactor_robot_connect_free,
     reactor_robot_connect_wait, reactor_robot_destroy, reactor_robot_end_episode,
     reactor_robot_episode_record, reactor_robot_episode_run, reactor_robot_episode_steps,
-    reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_run_stats,
+    reactor_robot_execute, reactor_robot_media_received, reactor_robot_on_actions,
+    reactor_robot_on_connection, reactor_robot_on_hold, reactor_robot_run_stats,
     reactor_robot_run_wait, reactor_robot_send, reactor_robot_send_pending,
     reactor_robot_session_id, reactor_robot_set, reactor_robot_set_begin, reactor_robot_set_cancel,
     reactor_robot_set_free, reactor_robot_set_wait, reactor_robot_start,
     reactor_robot_start_episode, reactor_robot_state, reactor_robot_stop, ReactorCapture,
-    ReactorEpisodeRun, ReactorPendingOutcome, ReactorRobot, ReactorRobotActions,
-    ReactorRobotConnect, ReactorRobotFrame, ReactorRobotSet,
+    ReactorEpisodeRun, ReactorPendingOutcome, ReactorRobot, ReactorRobotActionRow,
+    ReactorRobotActions, ReactorRobotConnect, ReactorRobotConnectionEvent, ReactorRobotFrame,
+    ReactorRobotHold, ReactorRobotSet,
 };
 pub use self::step::{
     reactor_step_result_data, reactor_step_result_elapsed, reactor_step_result_error,
