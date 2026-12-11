@@ -25,11 +25,17 @@
 //! replaces the queue, and the first chunk of the next episode replaces the
 //! last of the one before.
 //!
+//! Once every row of a chunk was reached, played or late, the chunk is
+//! done, and what the robot played of it is an [`ExecutedReport`]: its step
+//! and the rows played, not those received. A chunk replaced or cleared
+//! before its end makes no report.
+//!
 //! [`Playback`] holds these rules and nothing else: it is told the time,
 //! and says which row to play or until when to wait. [`Executor`] plays it
-//! on the robot's clock, on a thread of its own, and hands each row to a
-//! callback; [`Robot::execute`](crate::Robot::execute) feeds it the robot's
-//! actions.
+//! on the robot's clock, on a thread of its own, hands each row to a
+//! callback and each chunk done to another; [`Robot::execute`](crate::Robot::execute)
+//! feeds it the robot's actions, and reports each chunk done to the model
+//! ([`executed`](crate::executed)).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,6 +44,7 @@ use std::time::Duration;
 
 use crate::actions::Actions;
 use crate::clock::Clock;
+use crate::executed::ExecutedReport;
 
 /// When row `row` of `actions` is due, in microseconds on the robot's clock:
 /// `capture_time_us + row * dt_ms`, rounded to the microsecond.
@@ -108,8 +115,11 @@ pub enum Next {
 pub struct PlaybackStats {
     /// Chunks queued.
     pub chunks: u64,
-    /// Rows played.
+    /// Rows played: handed on when due, less those that failed.
     pub played: u64,
+    /// Rows handed on whose callback panicked, or due while no callback
+    /// was set, so they did not play.
+    pub failed: u64,
     /// Rows skipped because their time passed before the player reached
     /// them.
     pub late: u64,
@@ -131,6 +141,10 @@ pub struct PlaybackStats {
 pub struct Playback {
     current: Option<Arc<Actions>>,
     cursor: usize,
+    /// Rows of the chunk playing that played so far.
+    played_rows: usize,
+    /// The report of the newest chunk done, until it is taken.
+    done: Option<ExecutedReport>,
     newest_step: Option<u64>,
     stats: PlaybackStats,
 }
@@ -155,6 +169,7 @@ impl Playback {
         self.newest_step = Some(actions.step);
         self.current = Some(actions);
         self.cursor = 0;
+        self.played_rows = 0;
         Offer::Queued { replaced }
     }
 
@@ -163,7 +178,9 @@ impl Playback {
     /// or nothing, once every row of the chunk was reached.
     ///
     /// Each row is played at most once: a call that returns
-    /// [`Next::Play`] moves past that row.
+    /// [`Next::Play`] moves past that row. The call that finds every row of
+    /// the chunk reached returns [`Next::Idle`] and leaves the chunk's
+    /// report for [`Playback::take_done`].
     pub fn next(&mut self, now_us: i64) -> Next {
         let Some(actions) = self.current.clone() else {
             return Next::Idle;
@@ -180,19 +197,56 @@ impl Playback {
                 continue;
             }
             self.stats.played += 1;
+            self.played_rows += 1;
             return Next::Play(ActionRow {
                 actions,
                 index,
                 due_us: due,
             });
         }
+        self.done = Some(ExecutedReport {
+            step: actions.step,
+            rows: self.played_rows,
+        });
         self.current = None;
+        self.played_rows = 0;
         Next::Idle
+    }
+
+    /// Takes the report of the newest chunk whose rows were all reached:
+    /// its step and the rows of it that played. `None` when no chunk was
+    /// done since the last call, or since [`Playback::clear`].
+    pub fn take_done(&mut self) -> Option<ExecutedReport> {
+        self.done.take()
+    }
+
+    /// Tells that `row`, handed on by [`Playback::next`], did not play after
+    /// all: counted in [`PlaybackStats::failed`] instead of
+    /// [`PlaybackStats::played`], and left out of its chunk's report.
+    ///
+    /// The stats count it as failed whatever happened since; its chunk's
+    /// report leaves it out only while that chunk still plays and no other
+    /// row was handed on, as a newer chunk or a later row has its own report.
+    pub fn fail(&mut self, row: &ActionRow) {
+        if self.stats.played > 0 {
+            self.stats.played -= 1;
+            self.stats.failed += 1;
+        }
+        let playing = self
+            .current
+            .as_ref()
+            .is_some_and(|actions| Arc::ptr_eq(actions, &row.actions));
+        if playing && self.cursor == row.index + 1 && self.played_rows > 0 {
+            self.played_rows -= 1;
+        }
     }
 
     /// Drops the chunk playing, and forgets the steps seen, so the first
     /// chunk offered next is queued whatever its step: for a new session,
     /// whose steps count from 0 again.
+    ///
+    /// The chunk playing makes no report, and the report of one done but not
+    /// taken yet is dropped.
     ///
     /// Returns the rows dropped unplayed, counted in
     /// [`PlaybackStats::cleared`].
@@ -201,6 +255,8 @@ impl Playback {
         self.stats.cleared += cleared as u64;
         self.current = None;
         self.cursor = 0;
+        self.played_rows = 0;
+        self.done = None;
         self.newest_step = None;
         cleared
     }
@@ -226,6 +282,9 @@ impl Playback {
 /// The callback each row is handed to.
 pub type RowCallback = Arc<dyn Fn(ActionRow) + Send + Sync + 'static>;
 
+/// The callback each chunk's report is handed to, once it is done.
+pub type DoneCallback = Arc<dyn Fn(ExecutedReport) + Send + Sync + 'static>;
+
 /// Plays a [`Playback`] on the robot's [`Clock`], on a thread of its own.
 ///
 /// The thread hands each row to the callback, the one it started with or the
@@ -234,7 +293,13 @@ pub type RowCallback = Arc<dyn Fn(ActionRow) + Send + Sync + 'static>;
 /// callback that takes longer than `dt_ms` makes the rows after it late, and
 /// they are skipped. An executor never runs without a callback, so a chunk
 /// offered as soon as it exists has every row that is due handed on. A
-/// callback that panics loses that row; the next one plays as usual.
+/// callback that panics loses that row; the next one plays as usual. It
+/// counts as [`PlaybackStats::failed`], not as played.
+///
+/// Once every row of a chunk was reached, the thread hands the chunk's
+/// [`ExecutedReport`] to the callback set with [`Executor::on_done`], on the
+/// same thread, after the last row's call returned and before any row of
+/// the next chunk.
 ///
 /// The thread stops when the executor is dropped, within the call in
 /// flight.
@@ -252,6 +317,7 @@ struct Shared {
 struct State {
     playback: Playback,
     callback: RowCallback,
+    on_done: Option<DoneCallback>,
     stopped: bool,
 }
 
@@ -268,6 +334,7 @@ impl Executor {
             state: Mutex::new(State {
                 playback: Playback::new(),
                 callback,
+                on_done: None,
                 stopped: false,
             }),
             wake: Condvar::new(),
@@ -288,6 +355,13 @@ impl Executor {
     /// Sets the callback rows are handed to, replacing the one set before.
     pub fn set(&self, callback: RowCallback) {
         self.shared.state.lock().unwrap().callback = callback;
+    }
+
+    /// Sets the callback each chunk's report is handed to once its rows were
+    /// all reached, replacing the one set before. Reports of chunks done
+    /// while none is set are dropped.
+    pub fn on_done(&self, callback: DoneCallback) {
+        self.shared.state.lock().unwrap().on_done = Some(callback);
     }
 
     /// Offers a chunk to the playback, as [`Playback::offer`].
@@ -325,7 +399,8 @@ impl Drop for Executor {
     }
 }
 
-/// The execute thread: waits for each row's time, then hands it on.
+/// The execute thread: waits for each row's time, then hands it on; hands
+/// on each chunk's report once it is done.
 fn play(shared: &Shared, clock: Clock) {
     let mut state = shared.state.lock().unwrap();
     loop {
@@ -337,18 +412,35 @@ fn play(shared: &Shared, clock: Clock) {
             Next::Play(row) => {
                 let callback = Arc::clone(&state.callback);
                 drop(state);
-                let step = row.step();
-                let index = row.index;
-                if catch_unwind(AssertUnwindSafe(|| callback(row))).is_err() {
+                let (step, index) = (row.step(), row.index);
+                let handed = row.clone();
+                let played = catch_unwind(AssertUnwindSafe(|| callback(handed))).is_ok();
+                if !played {
                     log::warn!("the execute callback panicked on row {index} of step {step}");
                 }
                 state = shared.state.lock().unwrap();
+                if !played {
+                    state.playback.fail(&row);
+                }
             }
             Next::Wait(due_us) => {
                 let wait = Duration::from_micros(due_us.saturating_sub(now_us).max(0) as u64);
                 state = shared.wake.wait_timeout(state, wait).unwrap().0;
             }
-            Next::Idle => state = shared.wake.wait(state).unwrap(),
+            Next::Idle => match state.playback.take_done() {
+                Some(report) => {
+                    let on_done = state.on_done.clone();
+                    drop(state);
+                    if let Some(on_done) = on_done {
+                        if catch_unwind(AssertUnwindSafe(|| on_done(report))).is_err() {
+                            log::warn!("the execute report panicked on step {}", report.step);
+                        }
+                    }
+                    // Asked again: a chunk offered meanwhile plays at once.
+                    state = shared.state.lock().unwrap();
+                }
+                None => state = shared.wake.wait(state).unwrap(),
+            },
         }
     }
 }

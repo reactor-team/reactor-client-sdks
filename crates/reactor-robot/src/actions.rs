@@ -397,6 +397,7 @@ pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Player>>,
     stop_player: Arc<Mutex<Option<StopCallback>>>,
+    newest_step: Arc<Mutex<Option<u64>>>,
     episodes: Arc<EpisodeTracker>,
     pending: Arc<PendingCaptures>,
 }
@@ -412,12 +413,14 @@ impl ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
         let player = Arc::new(Mutex::new(Player::default()));
         let stop_player = Arc::new(Mutex::new(None));
+        let newest_step = Arc::new(Mutex::new(None));
         let episodes = Arc::new(EpisodeTracker::default());
         let pending = Arc::new(PendingCaptures::default());
         let slots = Slots {
             callback: Arc::clone(&callback),
             player: Arc::clone(&player),
             stop_player: Arc::clone(&stop_player),
+            newest_step: Arc::clone(&newest_step),
         };
         let tracker = Arc::clone(&episodes);
         let captures = Arc::clone(&pending);
@@ -429,6 +432,7 @@ impl ActionsDelivery {
             callback,
             player,
             stop_player,
+            newest_step,
             episodes,
             pending,
         }
@@ -478,6 +482,18 @@ impl ActionsDelivery {
     pub fn set_stop_player(&self, stop: StopCallback) {
         *self.stop_player.lock().unwrap() = Some(stop);
     }
+
+    /// The step of the newest chunk handed on since [`ActionsDelivery::forget_steps`],
+    /// if any.
+    pub fn newest_step(&self) -> Option<u64> {
+        *self.newest_step.lock().unwrap()
+    }
+
+    /// Forgets the steps handed on, for a new session, whose steps count
+    /// from 0 again.
+    pub fn forget_steps(&self) {
+        self.newest_step.lock().unwrap().take();
+    }
 }
 
 /// What drops everything a player queued.
@@ -488,6 +504,8 @@ struct Slots {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Player>>,
     stop_player: Arc<Mutex<Option<StopCallback>>>,
+    /// The step of the newest chunk handed on.
+    newest_step: Arc<Mutex<Option<u64>>>,
 }
 
 /// What plays the actions, and whether it may be offered a chunk now.
@@ -581,6 +599,11 @@ fn deliver(
             }
             Some(Ok(PolicyMessage::Actions(actions))) => {
                 pending.answer(&actions);
+                // The newest step of the session, as the model only takes a
+                // report on its newest: a late or repeated older chunk keeps it.
+                let mut newest = slots.newest_step.lock().unwrap();
+                *newest = Some(newest.map_or(actions.step, |n| n.max(actions.step)));
+                drop(newest);
                 // Called under the lock, so once close_player returns no chunk
                 // reaches the player until it is opened again.
                 let played = {
@@ -742,6 +765,23 @@ mod tests {
         let steps: Vec<u64> = (0..4).map(|_| seen.recv_timeout(wait).unwrap()).collect();
         assert_eq!(steps, [7, 8, 9, 10]);
         assert_eq!(*offered.lock().unwrap(), [7, 10]);
+    }
+
+    #[test]
+    fn an_older_chunk_after_a_newer_one_keeps_the_newest_step() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = ActionsDelivery::start(rx);
+        for step in [5, 3] {
+            let mut message = actions();
+            message["data"]["step"] = json!(step);
+            tx.unbounded_send(ReactorEvent::Message(message)).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while delivery.newest_step().is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(delivery.newest_step(), Some(5));
     }
 
     fn with(field: &str, value: Value) -> Value {
