@@ -19,7 +19,7 @@ import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from reactor_sdk import _ffi
 from reactor_sdk._auth import DEFAULT_API_URL, fetch_jwt
@@ -1245,7 +1245,15 @@ class Robot:
 
     It publishes the model's camera inputs, sends `Capture`s, and receives the
     `Actions` the model answers each step with. It resumes none of the model's
-    outputs, so it receives no media. Streamed mode only.
+    outputs, so it receives no media.
+
+    In streamed mode, the default, each capture goes out as it is sent: its
+    frames as video and its state as an ``observe`` message, and the model
+    steps on the newest it has. In stepped mode (``mode="stepped"``) each
+    capture is one step request: one step runs at a time, and a capture sent
+    while one runs waits in a slot of one, replaced by a newer one. Either
+    way the actions come back the same, to `on_actions`, `execute` and the
+    capture's `PendingActions`.
 
     Build one with the model to connect to, then connect it, as a context
     manager or with `connect`, whose future is awaited or blocked on::
@@ -1296,6 +1304,7 @@ class Robot:
         jwt: str | None = None,
         api_url: str = DEFAULT_API_URL,
         local: bool = False,
+        mode: Literal["streamed", "stepped"] = "streamed",
         cameras: Sequence[str] | Mapping[str, CameraReader] = (),
         hz: float | None = None,
         state: StateReader | None = None,
@@ -1315,6 +1324,9 @@ class Robot:
             api_url: The API's base URL. Defaults to production, or to
                 `LOCAL_API_URL` with `local`.
             local: Talk to a local runtime's HTTP API, with no auth.
+            mode: How captures reach the model: ``"streamed"``, the default,
+                or ``"stepped"``, which needs a runtime that runs stepped
+                sessions; the connect fails otherwise.
             cameras: The camera tracks to publish; empty, the default,
                 publishes every video input of the model. A mapping of each
                 camera to its reader publishes those cameras and reads each
@@ -1333,7 +1345,8 @@ class Robot:
                 overriding some of that. See `on_connection`.
 
         Raises:
-            ValueError: A camera with no name, a negative
+            ValueError: A `mode` other than ``"streamed"`` or
+                ``"stepped"``, a camera with no name, a negative
                 `action_timeout_ms`, or a `reconnect` mapping with an unknown
                 key or a value that is not a whole number.
             TypeError: A reader or `on_actions` that is not callable, or a
@@ -1349,6 +1362,9 @@ class Robot:
             api_url = LOCAL_API_URL
         self._api_url = api_url
         self._local = local
+        if mode not in ("streamed", "stepped"):
+            raise ValueError(f'mode must be "streamed" or "stepped", not {mode!r}')
+        self._mode = mode
         self._cameras = list(cameras)
         self._hz = _check_hz(hz)
         if action_timeout_ms is not None and (
@@ -1536,7 +1552,7 @@ class Robot:
                 "jwt": jwt,
                 "local": self._local,
                 "cameras": self._cameras,
-                "mode": "streamed",
+                "mode": self._mode,
                 "readers": readers,
                 "set": fields,
                 "action_timeout_ms": self._action_timeout_ms,
