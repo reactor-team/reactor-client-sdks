@@ -454,6 +454,245 @@ async fn a_streamed_connect_accepts_silence_but_not_a_stepped_session() {
     ));
 }
 
+// ── Adopting the session's generation mode ──────────────────────────────
+
+/// A reactor configured for `generation`, over `http` and `peer`, with
+/// `preset` as its preset tracks. It has no step codec, so in a stepped
+/// session an input track's frames ride the data channel and get no
+/// transceiver: the tracks it prepares tell the modes apart.
+fn adopting_reactor(
+    http: &Arc<GenerationHttp>,
+    peer: &Arc<ChannelsPeer>,
+    generation: GenerationMode,
+    preset: Option<Vec<TrackCapability>>,
+) -> Arc<Reactor> {
+    let mut opts = ReactorOptions::new("http://localhost", "test-model");
+    opts.generation = generation;
+    opts.preset_tracks = preset;
+    let reactor = Arc::new(Reactor::new(
+        ReactorDeps {
+            http: http.clone() as SharedHttp,
+            auth: Arc::new(NoAuth) as SharedAuth,
+            platform: Arc::new(TestPlatform) as SharedPlatform,
+            peer: peer.clone() as SharedPeer,
+        },
+        opts,
+    ));
+    *peer.reactor.lock().unwrap() = Some(Arc::downgrade(&reactor));
+    // The default depends on the codec features the build enables.
+    reactor.set_local_step_codecs(LocalStepCodecs {
+        encode: vec![],
+        decode: vec![],
+    });
+    reactor
+}
+
+/// Options that join `sess_1`, adopting its generation mode or not.
+fn joining(adopt: bool) -> ConnectOptions {
+    ConnectOptions {
+        session_id: Some("sess_1".into()),
+        adopt_session_generation: adopt,
+        ..ConnectOptions::default()
+    }
+}
+
+async fn connect_bounded(reactor: &Reactor, options: ConnectOptions) -> Result<(), CoreError> {
+    tokio::time::timeout(Duration::from_secs(1), reactor.connect(options))
+        .await
+        .expect("connect() must not hang")
+}
+
+/// The names of the tracks `peer` last prepared transceivers for.
+fn prepared_names(peer: &ChannelsPeer) -> Vec<String> {
+    peer.prepared_tracks
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect()
+}
+
+/// A peer that offers [`engine_offer`] over a data channel chunked or not.
+fn engine_peer(chunked: bool) -> Arc<ChannelsPeer> {
+    Arc::new(ChannelsPeer {
+        offer: engine_offer(),
+        ..ChannelsPeer::new(chunked)
+    })
+}
+
+/// A client configured for streamed generation that adopts a stepped
+/// session filters its media tracks as a stepped session does: the input
+/// track, with no step codec, gets no transceiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_stepped_mode_selects_the_stepped_tracks() {
+    let http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let peer = engine_peer(true);
+    let adopting = adopting_reactor(&http, &peer, GenerationMode::Streamed, None);
+    connect_bounded(&adopting, joining(true)).await.unwrap();
+    assert_eq!(prepared_names(&peer), ["output"]);
+
+    // A streamed session the same client adopts keeps every track.
+    let http = Arc::new(GenerationHttp::completing(None));
+    let peer = engine_peer(true);
+    let adopting = adopting_reactor(&http, &peer, GenerationMode::Streamed, None);
+    connect_bounded(&adopting, joining(true)).await.unwrap();
+    assert_eq!(prepared_names(&peer), ["output", "input"]);
+}
+
+/// With step codecs, the adopting client sends the stepped offer: the same
+/// one a client configured for stepped generation sends, and not the
+/// engine's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_stepped_mode_sends_the_stepped_offer() {
+    let stepped_http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let stepped_peer = engine_peer(true);
+    let stepped = adopting_reactor(&stepped_http, &stepped_peer, GenerationMode::Stepped, None);
+    stepped.set_local_step_codecs(every_codec());
+    connect_bounded(&stepped, joining(false)).await.unwrap();
+
+    let http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let peer = engine_peer(true);
+    let adopting = adopting_reactor(&http, &peer, GenerationMode::Streamed, None);
+    adopting.set_local_step_codecs(every_codec());
+    connect_bounded(&adopting, joining(true)).await.unwrap();
+
+    assert_eq!(prepared_names(&peer), prepared_names(&stepped_peer));
+    let offer = http.offers.lock().unwrap()[0].clone();
+    assert_eq!(offer, stepped_http.offers.lock().unwrap()[0]);
+    assert_ne!(
+        offer,
+        engine_offer().sdp_offer,
+        "the stepped offer rewrites the engine's"
+    );
+}
+
+/// An adopting client only observes: it sends no step and receives no step
+/// result, so a stepped session it adopts connects over a data channel that
+/// did not negotiate chunking. A client that steps the session still fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_stepped_session_needs_no_chunking() {
+    let http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let peer = engine_peer(false);
+    let reactor = adopting_reactor(&http, &peer, GenerationMode::Streamed, None);
+    connect_bounded(&reactor, joining(true)).await.unwrap();
+    assert_eq!(reactor.status(), ReactorStatus::Ready);
+
+    let http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let peer = engine_peer(false);
+    let reactor = adopting_reactor(&http, &peer, GenerationMode::Stepped, None);
+    let error = connect_bounded(&reactor, joining(false)).await.unwrap_err();
+    assert!(
+        matches!(error, CoreError::ChunkingRequired),
+        "got {error:?}"
+    );
+}
+
+/// The preset tracks fast path builds the offer before the session reports
+/// its mode, so an adopting connect skips it: it prepares the tracks the
+/// session reports, even when the preset names others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adoption_skips_the_preset_tracks_fast_path() {
+    let http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let peer = engine_peer(true);
+    let preset = vec![output_track("elsewhere")];
+    let reactor = adopting_reactor(&http, &peer, GenerationMode::Streamed, Some(preset.clone()));
+    connect_bounded(&reactor, joining(true)).await.unwrap();
+    assert_eq!(prepared_names(&peer), ["output"]);
+
+    // Without adoption, the same preset takes the fast path and is refused.
+    let http = Arc::new(GenerationHttp::completing(None));
+    let peer = engine_peer(true);
+    let reactor = adopting_reactor(&http, &peer, GenerationMode::Streamed, Some(preset));
+    let error = connect_bounded(&reactor, joining(false)).await.unwrap_err();
+    assert!(
+        matches!(error, CoreError::PresetTracksMismatch { .. }),
+        "got {error:?}"
+    );
+}
+
+/// A reconnect keeps the mode its connect adopted, without polling the
+/// session again: it prepares the stepped tracks again, and over an
+/// unchunked data channel it still needs no chunking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_keeps_the_adopted_mode_without_polling_the_session() {
+    let http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let peer = engine_peer(false);
+    let reactor = adopting_reactor(&http, &peer, GenerationMode::Streamed, None);
+    connect_bounded(&reactor, joining(true)).await.unwrap();
+    let polls = |http: &GenerationHttp| {
+        http.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, u)| *m == Method::Get && u.ends_with("/sessions/sess_1"))
+            .count()
+    };
+    let polls_before = polls(&http);
+
+    tokio::time::timeout(Duration::from_secs(1), reactor.reconnect(None))
+        .await
+        .expect("reconnect() must not hang")
+        .unwrap();
+
+    assert_eq!(
+        polls(&http),
+        polls_before,
+        "the reconnect did not poll the session"
+    );
+    let offers = http.offers.lock().unwrap().clone();
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[1], offers[0]);
+    assert_eq!(prepared_names(&peer), ["output"]);
+    assert_eq!(reactor.status(), ReactorStatus::Ready);
+}
+
+/// A later connect that does not adopt goes back to the configured mode:
+/// against the same stepped session, a client configured for streamed
+/// generation is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_connect_without_adoption_restores_the_configured_mode() {
+    let http = Arc::new(GenerationHttp::completing(Some("stepped")));
+    let peer = engine_peer(true);
+    let reactor = adopting_reactor(&http, &peer, GenerationMode::Streamed, None);
+    connect_bounded(&reactor, joining(true)).await.unwrap();
+    reactor.disconnect(false).await.unwrap();
+
+    let error = connect_bounded(&reactor, joining(false)).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            CoreError::GenerationModeMismatch {
+                requested: GenerationMode::Streamed,
+                echoed: Some(echoed),
+            } if echoed == "stepped"
+        ),
+        "got {error:?}"
+    );
+}
+
+/// A session in a mode this client does not know is refused with the
+/// mode mismatch's code, and a message that names only the mode the
+/// runtime reported: an adopting client requested none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopting_a_session_in_an_unknown_mode_names_only_the_reported_mode() {
+    let http = Arc::new(GenerationHttp::completing(Some("batched")));
+    let peer = engine_peer(true);
+    let reactor = adopting_reactor(&http, &peer, GenerationMode::Streamed, None);
+    let error = connect_bounded(&reactor, joining(true)).await.unwrap_err();
+    assert!(
+        matches!(&error, CoreError::UnsupportedSessionGeneration { echoed } if echoed == "batched"),
+        "got {error:?}"
+    );
+    assert_eq!(error.code(), codes::GENERATION_MODE_MISMATCH);
+    assert!(!error.recoverable());
+    let message = error.to_string();
+    assert!(message.contains("batched"), "{message}");
+    assert!(!message.contains("requested"), "{message}");
+    assert!(!message.contains("streamed"), "{message}");
+}
+
 // ── Stepped generation: step() ──────────────────────────────────────────
 
 use crate::protocol::wire::v1::data::DataClientMessage;

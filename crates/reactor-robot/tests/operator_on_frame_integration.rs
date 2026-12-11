@@ -49,17 +49,26 @@ fn tracks() -> Value {
     ])
 }
 
-fn session() -> Value {
-    json!({
+/// The session, run in `generation` as the runtime reports it: `None`, as a
+/// runtime from before the mode existed, for streamed.
+fn session(generation: Option<&str>) -> Value {
+    let mut session = json!({
         "session_id": SESSION,
         "state": "ACTIVE",
         "selected_transport": {"protocol": "webrtc", "version": "1.0"},
         "capabilities": {"protocol_version": "1.0", "tracks": tracks()},
-    })
+    });
+    if let Some(generation) = generation {
+        session["generation"] = json!(generation);
+    }
+    session
 }
 
-/// A local runtime's HTTP API and signaling, serving one running session.
-struct Runtime;
+/// A local runtime's HTTP API and signaling, serving one running session in
+/// the generation mode it reports.
+struct Runtime {
+    generation: Option<&'static str>,
+}
 
 #[reactor_core::async_trait]
 impl HttpClient for Runtime {
@@ -74,7 +83,7 @@ impl HttpClient for Runtime {
         let path = req.url.strip_prefix(API_URL).unwrap_or(&req.url);
         let transport = format!("/sessions/{SESSION}/transport/webrtc");
         match (req.method, path) {
-            (Method::Get, "/session") => ok(session()),
+            (Method::Get, "/session") => ok(session(self.generation)),
             (Method::Get, p) if p == format!("{transport}/ice_servers") => {
                 ok(json!({"ice_servers": []}))
             }
@@ -106,6 +115,8 @@ struct Connection {
     /// Outputs whose resume, or pause, the control channel refuses.
     fail_resume: Mutex<Vec<String>>,
     fail_pause: Mutex<Vec<String>>,
+    /// Whether its data channel negotiated chunking.
+    chunked: bool,
 }
 
 impl Connection {
@@ -132,6 +143,12 @@ impl Connection {
 
 #[reactor_core::async_trait]
 impl PeerTransport for Connection {
+    /// Messages travel whole in-process; a test may still say the channel
+    /// did not negotiate chunking, as an older transport does.
+    fn data_channel_chunked(&self) -> bool {
+        self.chunked
+    }
+
     async fn prepare(
         &self,
         _: &[IceServer],
@@ -224,15 +241,30 @@ type Received = Arc<Mutex<Vec<(String, Option<i64>)>>>;
 
 /// An operator joined to the running session, with its callback set.
 async fn joined() -> (Operator, Arc<Connection>, Received) {
+    joined_to(None).await
+}
+
+/// An operator joined to a session the runtime reports as run in
+/// `generation`, with its callback set.
+async fn joined_to(generation: Option<&'static str>) -> (Operator, Arc<Connection>, Received) {
+    joined_over(generation, true).await
+}
+
+/// [`joined_to`], over a data channel that negotiated chunking or not.
+async fn joined_over(
+    generation: Option<&'static str>,
+    chunked: bool,
+) -> (Operator, Arc<Connection>, Received) {
     let (tx, mut rx) = mpsc::unbounded();
     let connection = Arc::new(Connection {
         events: tx,
         sending: Mutex::default(),
         fail_resume: Mutex::default(),
         fail_pause: Mutex::default(),
+        chunked,
     });
     let deps = ReactorDeps {
-        http: Arc::new(Runtime) as SharedHttp,
+        http: Arc::new(Runtime { generation }) as SharedHttp,
         auth: Arc::new(StaticAuth(None)) as SharedAuth,
         platform: Arc::new(TokioPlatform) as SharedPlatform,
         peer: connection.clone() as SharedPeer,
@@ -695,4 +727,85 @@ async fn a_session_that_starts_over_joins_none_of_the_frames_of_the_one_before()
     assert_eq!(got[1].missing, ["scene"]);
 
     operator.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_joins_a_stepped_session_and_watches_a_view_with_its_stamps() {
+    watches_a_stepped_session_over(true).await;
+}
+
+/// An operator sends no step and receives no step result, only the
+/// broadcast actions, so it observes a stepped session over a data channel
+/// that did not negotiate chunking.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_watches_a_stepped_session_over_an_unchunked_data_channel() {
+    watches_a_stepped_session_over(false).await;
+}
+
+async fn watches_a_stepped_session_over(chunked: bool) {
+    let (operator, connection, received) = joined_over(Some("stepped"), chunked).await;
+    let mut model = Model::default();
+    operator.watch(["scene"]).await.unwrap();
+
+    for n in 0..3 {
+        model.emit(&connection, "scene", stamp(1_000_000, n));
+    }
+    model.arrive(&operator, 3);
+    connection.broadcast(model.actions(0, stamp(1_000_000, 2)));
+
+    let got = wait_for(&received, 3).await;
+    let stamps: Vec<Option<i64>> = got.iter().map(|(_, s)| *s).collect();
+    assert_eq!(
+        stamps,
+        (0..3)
+            .map(|n| Some(stamp(1_000_000, n)))
+            .collect::<Vec<_>>()
+    );
+    operator.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_refuses_a_session_in_a_mode_it_does_not_know() {
+    let (tx, _rx) = mpsc::unbounded();
+    let connection = Arc::new(Connection {
+        events: tx,
+        sending: Mutex::default(),
+        fail_resume: Mutex::default(),
+        fail_pause: Mutex::default(),
+        chunked: true,
+    });
+    let deps = ReactorDeps {
+        http: Arc::new(Runtime {
+            generation: Some("batched"),
+        }) as SharedHttp,
+        auth: Arc::new(StaticAuth(None)) as SharedAuth,
+        platform: Arc::new(TokioPlatform) as SharedPlatform,
+        peer: connection as SharedPeer,
+    };
+    let operator = Operator::new(deps, OperatorConfig::new(API_URL, SESSION).with_local(true));
+    let result = tokio::time::timeout(Duration::from_secs(5), operator.connect())
+        .await
+        .expect("connect() must not hang");
+    assert!(
+        matches!(
+            result,
+            Err(reactor_robot::OperatorError::Core(
+                CoreError::UnsupportedSessionGeneration { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    let Err(reactor_robot::OperatorError::Core(error)) = result else {
+        unreachable!()
+    };
+    assert_eq!(
+        error.code(),
+        reactor_core::error::codes::GENERATION_MODE_MISMATCH
+    );
+    let message = error.to_string();
+    assert!(message.contains("batched"), "{message}");
+    assert!(
+        !message.contains("streamed"),
+        "the operator requested no mode: {message}"
+    );
 }

@@ -1452,16 +1452,13 @@ pub unsafe extern "C" fn reactor_connect(
         completion,
         userdata,
         move |r: Arc<Reactor>, tasks: TaskSet| async move {
-            r.connect(ConnectOptions {
-                session_id: sid,
-                connection_id: cid,
-                // The C ABI exposes no per-connect overrides; native hosts
-                // configure both at creation time, so the client's own
-                // defaults stand.
-                auto_resume_tracks: None,
-                max_sdp_attempts: None,
-            })
-            .await?;
+            // The C ABI exposes no per-connect overrides; native hosts
+            // configure them at creation time, so the client's own defaults
+            // stand.
+            let mut options = ConnectOptions::default();
+            options.session_id = sid;
+            options.connection_id = cid;
+            r.connect(options).await?;
             let r2 = r.clone();
             spawn_tracked(&tasks, async move { r2.run_heartbeat().await });
             let r3 = r.clone();

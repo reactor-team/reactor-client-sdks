@@ -271,6 +271,10 @@ impl Operator {
     /// Nothing is watched yet: every output stays paused, so no media reaches
     /// the operator until [`Operator::watch`].
     ///
+    /// The operator takes the session's generation mode, streamed or stepped,
+    /// as the runtime reports it: it only observes, so how the policy runs is
+    /// the robot's to choose.
+    ///
     /// # Errors
     ///
     /// [`OperatorError::Core`] when the session is not found or not running,
@@ -285,13 +289,11 @@ impl Operator {
         self.watched.lock().await.clear();
         self.frames.watch(&[], &[]);
         self.joined.lock().unwrap().take();
-        self.reactor
-            .connect(ConnectOptions {
-                session_id: Some(self.config.session_id.clone()),
-                auto_resume_tracks: Some(false),
-                ..Default::default()
-            })
-            .await?;
+        let mut options = ConnectOptions::default();
+        options.session_id = Some(self.config.session_id.clone());
+        options.auto_resume_tracks = Some(false);
+        options.adopt_session_generation = true;
+        self.reactor.connect(options).await?;
         match join_role::join(&self.reactor, OPERATOR_ROLE).await {
             Ok(joined) => {
                 *self.joined.lock().unwrap() = Some(joined);

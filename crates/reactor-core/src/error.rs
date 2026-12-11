@@ -274,6 +274,16 @@ pub enum CoreError {
         echoed: Option<String>,
     },
 
+    /// A connection that adopts the session's generation mode
+    /// ([`crate::reactor::ConnectOptions::adopt_session_generation`]) found it
+    /// in `echoed`, a mode this client does not know. It requested no mode, so
+    /// the message names only the one the runtime reported. Same code as
+    /// [`CoreError::GenerationModeMismatch`].
+    #[error(
+        "the runtime runs the session in {echoed} generation, which this client does not support"
+    )]
+    UnsupportedSessionGeneration { echoed: String },
+
     /// A stepped session's data channel did not negotiate chunking: this
     /// client, or the runtime, does not support it.
     #[error(
@@ -397,7 +407,8 @@ impl CoreError {
             // An argument (the preset track list) rejected here before anything
             // built from it was sent — same category as a rejected 4xx.
             CoreError::PresetTracksMismatch { .. } => codes::BAD_REQUEST,
-            CoreError::GenerationModeMismatch { .. } => codes::GENERATION_MODE_MISMATCH,
+            CoreError::GenerationModeMismatch { .. }
+            | CoreError::UnsupportedSessionGeneration { .. } => codes::GENERATION_MODE_MISMATCH,
             CoreError::ChunkingRequired => codes::DATA_CHANNEL_CHUNKING_REQUIRED,
         }
     }
