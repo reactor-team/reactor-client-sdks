@@ -13,6 +13,7 @@ computer-vision pipelines, authenticating with your API key server-side.
 
 ```bash
 pip install reactor-sdk            # Python 3.10+, no runtime dependencies
+pip install "reactor-sdk[numpy]"   # adds numpy, to receive and send frames as arrays
 pip install "reactor-sdk[audio]"   # adds PortAudio, for the microphone/speaker helpers
 ```
 
@@ -122,7 +123,7 @@ await output.resume()
 ```
 
 Only that track's frames reach the handler. `on_frame` converts to a numpy array
-and needs numpy; `on_raw_frame` hands over the bytes WebRTC already decoded — BGRA,
+and needs numpy (`reactor-sdk[numpy]`); `on_raw_frame` hands over the bytes WebRTC already decoded — BGRA,
 or interleaved i16 PCM on an audio track — and needs nothing.
 
 To react as tracks arrive instead of naming them:
@@ -378,7 +379,7 @@ unknown); a request too large to send raises `MessageTooLargeError` (nothing was
 sent). A stepped `connect()` raises `DataChannelChunkingRequiredError` when the
 data channel did not negotiate chunking, which stepped sessions need. `clear_step_inputs()` drops
 the frames buffered so far; frames already sent to the runtime are not recalled. `step_timeout=` bounds a step (default 300 s).
-`numpy` is needed to read `.array`; `.data`, `.dtype` and `.shape` are there
+`numpy` is needed to read `.array` (`pip install "reactor-sdk[numpy]"`); `.data`, `.dtype` and `.shape` are there
 without it. See [`examples/09_stepped_generation.py`](examples/09_stepped_generation.py).
 
 ## Recordings
