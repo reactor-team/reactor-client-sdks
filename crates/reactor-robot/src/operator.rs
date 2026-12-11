@@ -22,6 +22,9 @@
 //! An operator joins the session as [`OPERATOR_ROLE`], and sends only the
 //! commands the model's `joined` lists for that role
 //! ([`join_role`](crate::join_role)).
+//!
+//! How the session goes reaches the callback set with
+//! [`Operator::on_status`], as [`RobotStatus`].
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex as SyncMutex};
@@ -41,6 +44,7 @@ use serde_json::Value;
 use crate::actions::{as_integer, PolicyMessage};
 use crate::join::{join, FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US};
 use crate::join_role::{self, send_allowed, CommandError, JoinError, Joined, OPERATOR_ROLE};
+use crate::status::{RobotStatus, StatusDelivery};
 
 /// How many frames wait for the operator's callback. When one more arrives,
 /// the oldest waiting is dropped.
@@ -194,6 +198,8 @@ pub struct Operator {
     frames: Arc<Frames>,
     /// The model's answer to the operator's `join`, while connected.
     joined: SyncMutex<Option<Joined>>,
+    /// The thread that hands the model's `robot_status` to the operator.
+    status: StatusDelivery,
 }
 
 impl Operator {
@@ -206,12 +212,14 @@ impl Operator {
     pub fn new(deps: ReactorDeps, config: OperatorConfig) -> Self {
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
         let frames = Frames::start(reactor.subscribe(), config.frame_window_us);
+        let status = StatusDelivery::start(reactor.subscribe());
         Self {
             reactor,
             config,
             watched: Mutex::new(Vec::new()),
             frames,
             joined: SyncMutex::new(None),
+            status,
         }
     }
 
@@ -417,6 +425,24 @@ impl Operator {
     /// across connections.
     pub fn on_actions(&self, callback: impl Fn(JoinedActions) + Send + Sync + 'static) {
         self.frames.actions.set(Arc::new(callback));
+    }
+
+    /// Sets the callback that receives the model's [`RobotStatus`],
+    /// replacing the one set before.
+    ///
+    /// The model sends one right after the operator joins, whenever the
+    /// session's state changes, about once a second while its policy runs,
+    /// and in reply to each `get_robot_status` the operator sends. The
+    /// callback runs on one thread of the SDK, never the caller's nor those
+    /// of [`Operator::on_frame`] and [`Operator::on_actions`], once for each
+    /// status, in the order they arrived, one call at a time. Statuses that
+    /// arrive while no callback is set are dropped; a malformed one is logged
+    /// and never reaches the callback.
+    ///
+    /// The callback may be set before [`Operator::connect`], and stays set
+    /// across connections.
+    pub fn on_status(&self, callback: impl Fn(RobotStatus) + Send + Sync + 'static) {
+        self.status.set(Arc::new(callback));
     }
 
     /// Hands the operator a frame its transport decoded on the output

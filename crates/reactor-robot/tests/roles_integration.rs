@@ -319,6 +319,7 @@ async fn a_robot_joins_as_robot_before_it_publishes_and_sends_only_what_joined_l
     assert_eq!(joined.role, ROBOT_ROLE);
     assert!(joined.step);
     assert_eq!(robot.commands(), strings(&commands_of("robot")));
+    // Connecting measures no clock offset: the host runs that after.
     assert_eq!(connection.commands(), ["join"]);
     assert_eq!(
         *connection.published.lock().unwrap(),
