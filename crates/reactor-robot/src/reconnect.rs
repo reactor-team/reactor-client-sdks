@@ -15,7 +15,10 @@
 //! rows [`Robot::execute`](crate::Robot::execute) had not played yet. The
 //! encoders of the new connection start fresh, so the first frame each camera
 //! sends on it is a keyframe, of a capture taken after the reconnect, and the
-//! model decodes the stream from there. A run started with
+//! model decodes the stream from there. A frame push already handed to the
+//! old connection's transport finishes there first: each attempt waits for
+//! it to return before the new connection starts, without a bound, as
+//! [`Robot::connect`](crate::Robot::connect) says. A run started with
 //! [`Robot::start`](crate::Robot::start) goes on throughout: its sends fail,
 //! counted, while the robot is away, and reach the model again once it is
 //! back.

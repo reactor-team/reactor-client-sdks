@@ -1385,6 +1385,14 @@ impl Robot {
     /// [`Robot::run_clock_offset`] once this returns, so the model's metrics
     /// never hold up the connection.
     ///
+    /// Starting a connection, or reestablishing one, waits for every camera
+    /// frame push already handed to the transport to return, so no frame of
+    /// one connection reaches the next. That wait has no bound: if a push
+    /// never returns from the encoder or the transport, connection startup
+    /// waits indefinitely. The wait is synchronous, so cancelling this future,
+    /// or its timeout, does not interrupt it, and on a shared runtime it holds
+    /// the worker thread it runs on.
+    ///
     /// # Errors
     ///
     /// [`RobotError::Core`] when the session, the transport or a publish

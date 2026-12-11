@@ -1855,6 +1855,33 @@ async fn encoded_stepped_pushes_ride_the_next_step_as_they_are() {
     assert!(streamed.step_inputs.is_empty());
 }
 
+/// A host binding's push whose connection a newer one replaced while the
+/// binding converted the frame is dropped, stepped or streamed: it neither
+/// rides the new connection's next step nor reaches its media transport. A
+/// push of the current connection goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_push_of_a_replaced_connection_is_dropped() {
+    for generation in [GenerationMode::Stepped, GenerationMode::Streamed] {
+        let peer = Arc::new(DataPeer::new(crate::protocol::DEFAULT_MAX_MESSAGE_BYTES));
+        let reactor = make_ready_reactor(peer.clone(), generation);
+        let stale = reactor.push_begin();
+        // The binding converts the frame; meanwhile the next connection begins.
+        reactor.begin_connection();
+        reactor.push_video_frame_timed("cam", &[7, 8, 9, 255], 1, 1, b"", None, 2.0, stale);
+        assert!(peer.pushed.lock().unwrap().is_empty(), "{generation:?}");
+        assert!(reactor.step_inputs.is_empty(), "{generation:?}");
+
+        let current = reactor.push_begin();
+        reactor.push_video_frame_timed("cam", &[7, 8, 9, 255], 1, 1, b"", None, 2.0, current);
+        let (pushed, buffered) = match generation {
+            GenerationMode::Stepped => (0, 1),
+            GenerationMode::Streamed => (1, 0),
+        };
+        assert_eq!(peer.pushed.lock().unwrap().len(), pushed, "{generation:?}");
+        assert_eq!(reactor.step_inputs.len(), buffered, "{generation:?}");
+    }
+}
+
 /// In a stepped session the push calls buffer instead of reaching the
 /// media transport, and the next step carries the buffer, per track in
 /// push order, as RAW frames — then starts over empty.

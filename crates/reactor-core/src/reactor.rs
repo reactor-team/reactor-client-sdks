@@ -358,9 +358,10 @@ pub struct Reactor {
     /// for the reconnects that follow, like the mode itself.
     adopted_generation: std::sync::atomic::AtomicBool,
     /// Held to read by a frame push bound to a connection
-    /// ([`Reactor::push_video_frame_of`]) for the whole handoff to the
-    /// transport, and to write while a new connection begins: a push of the
-    /// connection before is through, or refused, before the next one starts.
+    /// ([`Reactor::push_video_frame_of`], [`Reactor::push_video_frame_timed`])
+    /// for the whole handoff, to the transport or to the next step's inputs,
+    /// and to write while a new connection begins: a push of the connection
+    /// before is through, or refused, before the next one starts.
     push_gate: RwLock<()>,
     dispatcher: Dispatcher,
     control: ControlCorrelator,
@@ -2030,7 +2031,12 @@ impl Reactor {
     }
 
     /// Starts the timing of a new connection, once every frame push bound to
-    /// the connection before ([`Reactor::push_video_frame_of`]) is through.
+    /// the connection before ([`Reactor::push_video_frame_of`],
+    /// [`Reactor::push_video_frame_timed`]) is through.
+    ///
+    /// The wait has no bound: a push whose handoff never returns holds the
+    /// new connection here, and the wait is synchronous, so cancelling the
+    /// connecting future does not interrupt it.
     fn begin_connection(&self) {
         let _gate = self.push_gate.write().unwrap();
         self.stage_times.begin_connection();
@@ -2056,10 +2062,9 @@ impl Reactor {
         user_data: &[u8],
         capture_time_us: i64,
     ) -> bool {
-        let _gate = self.push_gate.read().unwrap();
-        if self.push_begin() != connection {
+        let Some(_gate) = self.pushing_on(connection) else {
             return false;
-        }
+        };
         self.push_video_frame_with_metadata_at(
             track_name,
             data,
@@ -2079,11 +2084,21 @@ impl Reactor {
         self.stage_times.generation()
     }
 
+    /// The push gate, held to read, when `connection` ([`Self::push_begin`])
+    /// is still the current one; `None` once a newer connection began. Hold
+    /// it for the whole handoff: a new connection waits for it.
+    fn pushing_on(&self, connection: u64) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        let gate = self.push_gate.read().unwrap();
+        (self.push_begin() == connection).then_some(gate)
+    }
+
     /// Push a frame the host binding has already spent *binding_ms*
     /// milliseconds on, since the app handed it over: the binding's own copy
     /// or conversion counts toward `submit` too. *generation* is what
     /// [`Self::push_begin`] returned then; a frame whose connection has since
-    /// been replaced is left out of the stats. Tagged with `user_data` when
+    /// been replaced is dropped, stepped or streamed, rather than sent into
+    /// the new connection, as [`Self::push_video_frame_of`] does. Tagged with
+    /// `user_data` when
     /// not empty, and stamped with `capture_time_us` when given, as the other
     /// push methods do.
     #[allow(clippy::too_many_arguments)]
@@ -2098,6 +2113,9 @@ impl Reactor {
         binding_ms: f64,
         generation: u64,
     ) {
+        let Some(_gate) = self.pushing_on(generation) else {
+            return;
+        };
         if self.is_stepped() {
             let metadata = (!user_data.is_empty()).then_some(user_data);
             self.buffer_video_frame(
