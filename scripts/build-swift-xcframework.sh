@@ -100,7 +100,7 @@ build_slice() {
     # --crate-type staticlib rather than the manifest's [cdylib, staticlib]: see
     # the header comment. `cargo rustc` is what lets a single crate type be
     # selected for one build without editing Cargo.toml.
-    (cd "$REPO_ROOT" && cargo rustc -p reactor-ffi --release --target "$target" --crate-type staticlib)
+    (cd "$REPO_ROOT" && cargo rustc -p reactor-ffi --lib --release --target "$target" --crate-type staticlib)
 
     mkdir -p "$SLICES"
     cp "$REPO_ROOT/target/$target/release/libreactor_ffi.a" "$SLICES/$target.a"
@@ -173,7 +173,7 @@ verify_link() {
     flags="$flags -C link-arg=-lc++"
 
     if ! (cd "$REPO_ROOT" &&
-        RUSTFLAGS="$flags" cargo rustc -p reactor-ffi --release \
+        RUSTFLAGS="$flags" cargo rustc -p reactor-ffi --lib --release \
             --target "$target" --crate-type cdylib); then
         echo "" >&2
         echo "The $platform link failed. Either a framework is missing from Package.swift's" >&2

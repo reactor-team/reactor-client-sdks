@@ -165,6 +165,22 @@ impl Capture {
         }
     }
 
+    /// Starts a capture with a stamp read before, for an observation whose
+    /// instant is known rather than now: a recording played back, or a state
+    /// stamped by its driver.
+    ///
+    /// `capture_time_us` must already be on the robot's [`Clock`]; the frames
+    /// and the state added to the capture carry it as [`Capture::new`]'s do.
+    /// Returns `None` for a stamp below zero, which the robot's clock never
+    /// reads.
+    pub fn at(capture_time_us: i64) -> Option<Self> {
+        (capture_time_us >= 0).then(|| Self {
+            capture_time_us,
+            frames: Vec::new(),
+            state: None,
+        })
+    }
+
     /// The stamp of this capture: microseconds on the robot's [`Clock`].
     pub fn capture_time_us(&self) -> i64 {
         self.capture_time_us

@@ -175,3 +175,20 @@ fn state_must_be_a_json_object_and_the_last_one_wins() {
     cap.state(json!({"gripper": 1.0})).unwrap();
     assert_eq!(cap.captured_state(), Some(&json!({"gripper": 1.0})));
 }
+
+#[test]
+fn a_capture_started_at_a_stamp_gives_it_to_its_frames_and_state() {
+    let mut cap = Capture::at(1_234).unwrap();
+    assert_eq!(cap.capture_time_us(), 1_234);
+    cap.frame("scene", Image::rgb8(W, H, &pixels(1))).unwrap();
+    cap.frame_at("wrist", Image::rgb8(W, H, &pixels(2)), 1_200)
+        .unwrap();
+    cap.state(json!({"gripper": 0.5})).unwrap();
+    let stamps: Vec<_> = cap.frames().iter().map(|f| f.capture_time_us).collect();
+    assert_eq!(stamps, [1_234, 1_200]);
+    assert_eq!(Capture::at(0).unwrap().capture_time_us(), 0);
+    assert!(
+        Capture::at(-1).is_none(),
+        "the robot's clock never reads below zero"
+    );
+}
