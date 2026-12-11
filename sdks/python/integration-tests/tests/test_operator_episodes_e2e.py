@@ -28,7 +28,7 @@ import asyncio
 import os
 from typing import Any
 
-from conftest import API_KEY, LOCAL, ROBOT_EPISODES_API_URL, pace_session_create, wait_until
+from conftest import API_KEY, ROBOT_EPISODES_API_URL, ROBOT_LOCAL, pace_session_create, wait_until
 
 from reactor_sdk._auth import fetch_jwt
 from reactor_sdk.robot import (
@@ -59,7 +59,7 @@ def _frame(seq: int) -> bytes:
 def _operator_token(session_id: str) -> str | None:
     """A token bound to the robot's session, which joining it needs; none
     against a local runtime, which skips auth."""
-    if LOCAL:
+    if ROBOT_LOCAL:
         return None
     assert API_KEY is not None
     return fetch_jwt(API_KEY, ROBOT_EPISODES_API_URL, sessions=[session_id])
@@ -91,7 +91,7 @@ async def _rest(episode: OperatorEpisode) -> list[OperatorActions]:
 async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() -> None:
     await pace_session_create(ROBOT_EPISODES_API_URL)
     robot = await Robot(
-        MODEL_NAME, API_KEY, api_url=ROBOT_EPISODES_API_URL, local=LOCAL, cameras=[CAMERA]
+        MODEL_NAME, API_KEY, api_url=ROBOT_EPISODES_API_URL, local=ROBOT_LOCAL, cameras=[CAMERA]
     ).connect()
     operator: Operator | None = None
     robot_actions: list[Actions] = []
@@ -115,7 +115,11 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
             assert session_id, "a connected robot has a session"
             token = await asyncio.to_thread(_operator_token, session_id)
             operator = await asyncio.to_thread(
-                Operator.connect, session_id, token, api_url=ROBOT_EPISODES_API_URL, local=LOCAL
+                Operator.connect,
+                session_id,
+                token,
+                api_url=ROBOT_EPISODES_API_URL,
+                local=ROBOT_LOCAL,
             )
             operator.on_episode(boundaries.append)
             episodes = operator.episodes()

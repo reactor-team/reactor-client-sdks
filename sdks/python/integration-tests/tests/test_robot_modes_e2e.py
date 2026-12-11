@@ -37,7 +37,7 @@ import os
 from typing import Any, Literal
 
 import pytest
-from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
+from conftest import API_KEY, ROBOT_API_URL, ROBOT_LOCAL, pace_session_create, wait_until
 
 from reactor_sdk.robot import Actions, Robot
 
@@ -62,7 +62,7 @@ async def _drive(mode: Literal["streamed", "stepped"]) -> tuple[dict[int, Any], 
     and the actions received, in order."""
     await pace_session_create(ROBOT_API_URL)
     robot = await Robot(
-        MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=LOCAL, mode=mode, cameras=[CAMERA]
+        MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=ROBOT_LOCAL, mode=mode, cameras=[CAMERA]
     ).connect()
     sent: dict[int, dict[str, Any]] = {}
     received: list[Actions] = []

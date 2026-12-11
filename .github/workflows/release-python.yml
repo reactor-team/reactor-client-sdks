@@ -419,10 +419,33 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
+      # The robot tests run against local runtimes serving
+      # integration-tests/robot-echo, one per variant, as in ci.yml: no
+      # platform model serves the robot policy to the CI key. The rest of the
+      # suite runs against the platform. LOCAL_RUNTIMES=0: no local echo
+      # runtime, since nothing here connects to one.
+      - name: Start the local robot runtimes
+        env:
+          LOCAL_RUNTIMES: "0"
+          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085
+        run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
           INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # The robot tests only: integration-tests/robot-echo's variants.
+          REACTOR_ROBOT_LOCAL: "true"
+          REACTOR_ROBOT_API_URL: http://localhost:18082
+          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
+          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
+          REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
         run: mise run test:python:integration-tests
+      - name: Upload the local robot runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-release-robot-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
 
   # ── 2. GitHub release ───────────────────────────────────────────────────────
   release:

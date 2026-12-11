@@ -38,8 +38,11 @@ paired with them. `ROBOT_ECHO_VARIANT` picks what a runtime serves:
 The robot app first shipped in `reactor-runtime` 3.14.0, so
 `scripts/local-runtime.sh` installs the release `robot-echo/requirements.txt`
 pins into a venv of its own, apart from `echo/`'s. It starts these
-runtimes only when `ROBOT_RUNTIMES` lists them; only the Python job does.
-Against a platform the tests take the reference models instead.
+runtimes only when `ROBOT_RUNTIMES` lists them; only the Python jobs do.
+`REACTOR_LOCAL=true` sends the robot tests to them with the rest of the
+suite. `REACTOR_ROBOT_LOCAL=true` sends only the robot tests to them while
+the rest runs against a platform: the Python release workflow does this,
+since no platform model serves the robot policy to the CI key.
 
 One robot test does not run against a local runtime: the managed loop needs
 its model to close the robot's connection, which a model has no way to do on

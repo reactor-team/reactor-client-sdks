@@ -42,7 +42,7 @@ from typing import Any
 
 import av
 import pytest
-from conftest import API_KEY, LOCAL, ROBOT_EPISODES_API_URL, pace_session_create, wait_until
+from conftest import API_KEY, ROBOT_EPISODES_API_URL, ROBOT_LOCAL, pace_session_create, wait_until
 
 from reactor_sdk.robot import Actions, EpisodeStep, Robot
 
@@ -145,7 +145,7 @@ async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> 
     cli = _cli()
     await pace_session_create(ROBOT_EPISODES_API_URL)
     robot = await Robot(
-        MODEL_NAME, API_KEY, api_url=ROBOT_EPISODES_API_URL, local=LOCAL, cameras=[CAMERA]
+        MODEL_NAME, API_KEY, api_url=ROBOT_EPISODES_API_URL, local=ROBOT_LOCAL, cameras=[CAMERA]
     ).connect()
     actions: list[Actions] = []
     sent: set[int] = set()
