@@ -9,6 +9,8 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-11
+
 ### Fixed
 
 - **A robot that plays its chunks itself waited forever on a policy that waits
