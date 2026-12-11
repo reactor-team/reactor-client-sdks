@@ -51,6 +51,7 @@ use crate::config::RobotConfig;
 use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
 };
+use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::pending::{PendingActions, PendingCaptures};
@@ -190,6 +191,9 @@ pub struct Robot {
     /// Resolves once every send of fields that took its turn so far is done:
     /// fields reach the model in the order they were set.
     set_turns: Mutex<SetTurn>,
+    /// What plays the actions on the robot's clock, once
+    /// [`Robot::execute`] set a callback.
+    executor: Mutex<Option<Arc<Executor>>>,
 }
 
 /// What resolves once a send of fields may go: when every one that took its
@@ -239,6 +243,7 @@ impl Robot {
             registry: Mutex::new(Registry::new()),
             run: Mutex::new(None),
             set_turns: Mutex::new(futures::future::ready(()).boxed().shared()),
+            executor: Mutex::new(None),
         }
     }
 
@@ -674,6 +679,58 @@ impl Robot {
     /// connections.
     pub fn on_actions(&self, callback: impl Fn(Actions) + Send + Sync + 'static) {
         self.actions.set(Arc::new(callback));
+    }
+
+    /// Sets the callback that plays the policy's actions, one row at a time,
+    /// each when it is due on [`Robot::clock`], replacing the one set before.
+    ///
+    /// Row `i` of a chunk is due at the chunk's `capture_time_us` plus
+    /// `i * dt_ms`. A row whose time passed before it could play is skipped;
+    /// a chunk of a later step replaces the rows not yet played of the one
+    /// before; a chunk of a step that is not after the newest is ignored
+    /// ([`execute`](crate::execute)). The callback runs on one thread of the
+    /// SDK, never the caller's nor the one [`Robot::on_actions`] runs on, one
+    /// row at a time, in order: it should hand the row to the robot and
+    /// return, as one that takes longer than `dt_ms` makes the rows after it
+    /// late. It plays the same chunks [`Robot::on_actions`] receives, and
+    /// each before that callback runs.
+    ///
+    /// The callback may be set before [`Robot::connect`], and stays set across
+    /// connections; what was queued is dropped at [`Robot::disconnect`] and
+    /// whenever the session stops being ready, and the next connection's
+    /// steps start afresh.
+    pub fn execute(&self, callback: impl Fn(ActionRow) + Send + Sync + 'static) {
+        let callback: RowCallback = Arc::new(callback);
+        let mut slot = self.executor.lock().unwrap();
+        if let Some(executor) = slot.as_ref() {
+            executor.set(callback);
+            return;
+        }
+        // Started with its callback before the actions thread can reach it,
+        // so a chunk that arrives while this runs has its due rows handed on.
+        let executor = Arc::new(Executor::start(self.clock, callback));
+        let stopped = Arc::downgrade(&executor);
+        self.actions.set_stop_player(Arc::new(move || {
+            if let Some(executor) = stopped.upgrade() {
+                executor.clear();
+            }
+        }));
+        let player = Arc::downgrade(&executor);
+        self.actions.set_player(Arc::new(move |actions| {
+            if let Some(executor) = player.upgrade() {
+                executor.offer(actions);
+            }
+        }));
+        *slot = Some(executor);
+    }
+
+    /// What [`Robot::execute`] played so far, or `None` before it was set.
+    pub fn playback_stats(&self) -> Option<PlaybackStats> {
+        self.executor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|executor| executor.stats())
     }
 
     /// Sets the callback that receives the model's [`RobotStatus`],
@@ -1132,6 +1189,12 @@ impl Robot {
         self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().next_connection();
+        // Closed first, so a chunk the actions thread still holds for this
+        // connection cannot be offered once the queue is cleared.
+        self.actions.close_player();
+        if let Some(executor) = self.executor.lock().unwrap().as_ref() {
+            executor.clear();
+        }
         let _ = self.reactor.disconnect(false).await;
     }
 

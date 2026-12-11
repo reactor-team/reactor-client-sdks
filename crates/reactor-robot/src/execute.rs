@@ -1,0 +1,354 @@
+//! Playing each chunk on the robot's clock: the playback contract.
+//!
+//! A chunk answers one capture, and its rows are meant to play one after
+//! another from that capture on, `dt_ms` apart. They play on the robot's
+//! [`Clock`], the one its captures are stamped from, so a row plays when
+//! the robot's world is where the policy expected it to be:
+//!
+//! * **Row `i` is due at `capture_time_us + i * dt_ms`.** It owns the time
+//!   from its own due time until the next row's; the last row owns `dt_ms`.
+//! * **Late rows are skipped and counted.** A row the player reaches only
+//!   once its time has passed is not played, and counts in
+//!   [`PlaybackStats::late`]: the first rows of a chunk usually fell due
+//!   while the policy computed it. The player goes on with the row whose time
+//!   it is, so a robot never plays an action meant for an earlier moment.
+//! * **A newer chunk replaces the queue.** A chunk of a later step drops
+//!   the rows of the one playing that were not reached yet, counted in
+//!   [`PlaybackStats::replaced`], and plays from its own row that is due.
+//! * **An older step is ignored.** A chunk whose step is not after the
+//!   newest one offered is dropped whole, counted in
+//!   [`PlaybackStats::stale`].
+//!
+//! Steps are counted in the session, and every chunk the robot hands on is
+//! of the episode running: one of another episode is dropped before it gets
+//! here ([`episode`](crate::episode)). So a newer chunk of the same episode
+//! replaces the queue, and the first chunk of the next episode replaces the
+//! last of the one before.
+//!
+//! [`Playback`] holds these rules and nothing else: it is told the time,
+//! and says which row to play or until when to wait. [`Executor`] plays it
+//! on the robot's clock, on a thread of its own, and hands each row to a
+//! callback; [`Robot::execute`](crate::Robot::execute) feeds it the robot's
+//! actions.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::Duration;
+
+use crate::actions::Actions;
+use crate::clock::Clock;
+
+/// When row `row` of `actions` is due, in microseconds on the robot's clock:
+/// `capture_time_us + row * dt_ms`, rounded to the microsecond.
+///
+/// Saturates at `i64::MAX`; a row past the last one has a due time too, the
+/// end of the last row's time.
+pub fn due_us(actions: &Actions, row: usize) -> i64 {
+    let offset_us = (row as f64 * actions.dt_ms * 1000.0).round();
+    // A float beyond the range of i64 converts to its bound.
+    actions.capture_time_us.saturating_add(offset_us as i64)
+}
+
+/// One row of a chunk, handed on when it is due.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionRow {
+    /// The chunk the row is part of, with its step, stamp, episode and the
+    /// names of its columns.
+    pub actions: Arc<Actions>,
+    /// The row's index in the chunk, from 0.
+    pub index: usize,
+    /// When the row was due, in microseconds on the robot's clock.
+    pub due_us: i64,
+}
+
+impl ActionRow {
+    /// The row's values, one per column of the chunk.
+    pub fn values(&self) -> &[f64] {
+        // `Playback` only makes rows within the chunk.
+        self.actions.chunk.row(self.index).unwrap_or_default()
+    }
+
+    /// The step that computed the row's chunk.
+    pub fn step(&self) -> u64 {
+        self.actions.step
+    }
+}
+
+/// What became of a chunk offered to a [`Playback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// The chunk plays from now on. `replaced` rows of the chunk before it
+    /// were dropped unplayed.
+    Queued {
+        /// Rows of the previous chunk that will not play.
+        replaced: usize,
+    },
+    /// The chunk is not after the newest one offered, and was dropped.
+    Stale {
+        /// The newest step offered.
+        newest_step: u64,
+    },
+}
+
+/// What a [`Playback`] says to do at a given time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Next {
+    /// Play this row now.
+    Play(ActionRow),
+    /// Nothing to play before this time, in microseconds on the robot's
+    /// clock, unless another chunk is offered first.
+    Wait(i64),
+    /// Nothing queued.
+    Idle,
+}
+
+/// What a [`Playback`] did with the chunks offered to it, since it was made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaybackStats {
+    /// Chunks queued.
+    pub chunks: u64,
+    /// Rows played.
+    pub played: u64,
+    /// Rows skipped because their time passed before the player reached
+    /// them.
+    pub late: u64,
+    /// Rows dropped unplayed because a newer chunk replaced theirs.
+    pub replaced: u64,
+    /// Chunks dropped whole because their step was not after the newest.
+    pub stale: u64,
+    /// Rows dropped unplayed by [`Playback::clear`].
+    pub cleared: u64,
+}
+
+/// The playback contract, on a time it is told: which row of the newest
+/// chunk to play, and when.
+///
+/// Holds one chunk at a time, the newest offered, and the index of the next
+/// row of it to reach. Never reads a clock: every call that depends on the
+/// time takes it, in microseconds on the robot's clock.
+#[derive(Debug, Default)]
+pub struct Playback {
+    current: Option<Arc<Actions>>,
+    cursor: usize,
+    newest_step: Option<u64>,
+    stats: PlaybackStats,
+}
+
+impl Playback {
+    /// Nothing queued, and no step seen yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Offers a chunk: queued in place of the one playing when its step is
+    /// after every step offered before, dropped otherwise.
+    pub fn offer(&mut self, actions: impl Into<Arc<Actions>>) -> Offer {
+        let actions = actions.into();
+        if let Some(newest_step) = self.newest_step.filter(|&newest| actions.step <= newest) {
+            self.stats.stale += 1;
+            return Offer::Stale { newest_step };
+        }
+        let replaced = self.queued();
+        self.stats.replaced += replaced as u64;
+        self.stats.chunks += 1;
+        self.newest_step = Some(actions.step);
+        self.current = Some(actions);
+        self.cursor = 0;
+        Offer::Queued { replaced }
+    }
+
+    /// What to do at `now_us`: play the row whose time it is, after skipping
+    /// every row before it whose time passed; wait for the next row's time;
+    /// or nothing, once every row of the chunk was reached.
+    ///
+    /// Each row is played at most once: a call that returns
+    /// [`Next::Play`] moves past that row.
+    pub fn next(&mut self, now_us: i64) -> Next {
+        let Some(actions) = self.current.clone() else {
+            return Next::Idle;
+        };
+        while self.cursor < actions.chunk.rows() {
+            let index = self.cursor;
+            let due = due_us(&actions, index);
+            if now_us < due {
+                return Next::Wait(due);
+            }
+            self.cursor += 1;
+            if now_us >= due_us(&actions, index + 1) {
+                self.stats.late += 1;
+                continue;
+            }
+            self.stats.played += 1;
+            return Next::Play(ActionRow {
+                actions,
+                index,
+                due_us: due,
+            });
+        }
+        self.current = None;
+        Next::Idle
+    }
+
+    /// Drops the chunk playing, and forgets the steps seen, so the first
+    /// chunk offered next is queued whatever its step: for a new session,
+    /// whose steps count from 0 again.
+    ///
+    /// Returns the rows dropped unplayed, counted in
+    /// [`PlaybackStats::cleared`].
+    pub fn clear(&mut self) -> usize {
+        let cleared = self.queued();
+        self.stats.cleared += cleared as u64;
+        self.current = None;
+        self.cursor = 0;
+        self.newest_step = None;
+        cleared
+    }
+
+    /// The rows of the chunk playing not reached yet, late or not.
+    pub fn queued(&self) -> usize {
+        self.current
+            .as_ref()
+            .map_or(0, |actions| actions.chunk.rows() - self.cursor)
+    }
+
+    /// The newest step offered since it was made or cleared.
+    pub fn newest_step(&self) -> Option<u64> {
+        self.newest_step
+    }
+
+    /// What it did so far.
+    pub fn stats(&self) -> PlaybackStats {
+        self.stats
+    }
+}
+
+/// The callback each row is handed to.
+pub type RowCallback = Arc<dyn Fn(ActionRow) + Send + Sync + 'static>;
+
+/// Plays a [`Playback`] on the robot's [`Clock`], on a thread of its own.
+///
+/// The thread hands each row to the callback, the one it started with or the
+/// one set last with [`Executor::set`], when it is due, one call at a time,
+/// in the order of the rows. It holds that thread while it runs, so a
+/// callback that takes longer than `dt_ms` makes the rows after it late, and
+/// they are skipped. An executor never runs without a callback, so a chunk
+/// offered as soon as it exists has every row that is due handed on. A
+/// callback that panics loses that row; the next one plays as usual.
+///
+/// The thread stops when the executor is dropped, within the call in
+/// flight.
+pub struct Executor {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+    thread_id: ThreadId,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+struct State {
+    playback: Playback,
+    callback: RowCallback,
+    stopped: bool,
+}
+
+impl Executor {
+    /// Starts the thread, playing on `clock` and handing each row to
+    /// `callback`.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system cannot start a thread, as
+    /// [`std::thread::spawn`] does.
+    pub fn start(clock: Clock, callback: RowCallback) -> Executor {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                playback: Playback::new(),
+                callback,
+                stopped: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let playing = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("reactor-robot-execute".into())
+            .spawn(move || play(&playing, clock))
+            .expect("failed to start the robot's execute thread");
+        let thread_id = thread.thread().id();
+        Executor {
+            shared,
+            thread: Some(thread),
+            thread_id,
+        }
+    }
+
+    /// Sets the callback rows are handed to, replacing the one set before.
+    pub fn set(&self, callback: RowCallback) {
+        self.shared.state.lock().unwrap().callback = callback;
+    }
+
+    /// Offers a chunk to the playback, as [`Playback::offer`].
+    pub fn offer(&self, actions: impl Into<Arc<Actions>>) -> Offer {
+        let offer = self.shared.state.lock().unwrap().playback.offer(actions);
+        if let Offer::Queued { .. } = offer {
+            self.shared.wake.notify_all();
+        }
+        offer
+    }
+
+    /// Drops what plays, as [`Playback::clear`].
+    pub fn clear(&self) -> usize {
+        let cleared = self.shared.state.lock().unwrap().playback.clear();
+        self.shared.wake.notify_all();
+        cleared
+    }
+
+    /// What the playback did so far.
+    pub fn stats(&self) -> PlaybackStats {
+        self.shared.state.lock().unwrap().playback.stats()
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        self.shared.state.lock().unwrap().stopped = true;
+        self.shared.wake.notify_all();
+        // Dropped from its own callback, the thread ends once that returns.
+        if thread::current().id() != self.thread_id {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+/// The execute thread: waits for each row's time, then hands it on.
+fn play(shared: &Shared, clock: Clock) {
+    let mut state = shared.state.lock().unwrap();
+    loop {
+        if state.stopped {
+            return;
+        }
+        let now_us = clock.now_us();
+        match state.playback.next(now_us) {
+            Next::Play(row) => {
+                let callback = Arc::clone(&state.callback);
+                drop(state);
+                let step = row.step();
+                let index = row.index;
+                if catch_unwind(AssertUnwindSafe(|| callback(row))).is_err() {
+                    log::warn!("the execute callback panicked on row {index} of step {step}");
+                }
+                state = shared.state.lock().unwrap();
+            }
+            Next::Wait(due_us) => {
+                let wait = Duration::from_micros(due_us.saturating_sub(now_us).max(0) as u64);
+                state = shared.wake.wait_timeout(state, wait).unwrap().0;
+            }
+            Next::Idle => state = shared.wake.wait(state).unwrap(),
+        }
+    }
+}
