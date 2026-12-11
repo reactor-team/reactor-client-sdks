@@ -109,6 +109,10 @@ class FakeRobotLib:
         self.on_wait: Any = None
         self.results_status = _ffi.ROBOT_OK
         self.recorded: list[tuple[int, str]] = []
+        # What reactor_robot_executed answers: the step reported, or a failure.
+        self.executed_status = _ffi.ROBOT_OK
+        self.executed_step = 7
+        self.executed_rows: list[int] = []
         self._next = 100
         self._strings: list[Any] = []
 
@@ -211,6 +215,14 @@ class FakeRobotLib:
         assert _value(robot) == 42 and callback is not None
         self.execute_callback = callback
         self.execute_calls += 1
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_executed(self, robot, rows, step_out, error_out) -> int:
+        assert _value(robot) == 42
+        if self.executed_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.executed_status)
+        self.executed_rows.append(_value(rows))
+        step_out._obj.value = self.executed_step
         return _ffi.ROBOT_OK
 
     def reactor_robot_on_hold(self, robot, callback, user_data) -> int:

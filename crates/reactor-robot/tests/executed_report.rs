@@ -503,16 +503,58 @@ async fn without_auto_executed_the_robot_reports_itself_for_the_newest_chunk() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_robot_that_plays_its_chunks_itself_reports_them_with_the_default_config() {
+    // No execute(): the robot takes each chunk from on_actions, plays it its
+    // own way (a simulator, a controller handed the whole chunk) and reports
+    // the rows it played.
+    let (robot, transport) = robot(config(), true);
+    connect(&robot).await;
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&received);
+    robot.on_actions(move |a| seen.lock().unwrap().push(a.step));
+    transport.broadcast(actions(5, robot.clock().now_us(), 4));
+    wait_for("the chunk", || received.lock().unwrap().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        transport.executed().is_empty(),
+        "nothing reports on its own"
+    );
+
+    assert_eq!(
+        robot.executed(3).unwrap(),
+        ExecutedReport { step: 5, rows: 3 }
+    );
+    wait_for("the report", || transport.executed().len() == 1).await;
+    assert_eq!(transport.executed()[0], (5, 3));
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_robot_whose_chunks_execute_plays_may_not_report_them_again() {
+    let (robot, transport) = robot(config(), true);
+    connect(&robot).await;
+    robot.execute(|_| {});
+    transport.broadcast(actions(2, robot.clock().now_us(), 1));
+    wait_for("execute's own report", || transport.executed().len() == 1).await;
+
+    assert!(matches!(
+        robot.executed(1),
+        Err(ExecutedError::ExecuteReports)
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(transport.executed().len(), 1, "no second report");
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_model_that_takes_no_executed_gets_no_report() {
     let (robot, transport) = robot(config(), false);
     connect(&robot).await;
-    robot.execute(|_| {});
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&received);
+    robot.on_actions(move |a| seen.lock().unwrap().push(a.step));
     transport.broadcast(actions(1, robot.clock().now_us(), 1));
-    wait_for("the row", || {
-        let stats = robot.playback_stats().unwrap();
-        stats.played + stats.late == 1
-    })
-    .await;
+    wait_for("the chunk", || received.lock().unwrap().len() == 1).await;
     match robot.executed(1) {
         Err(ExecutedError::NotAllowed { role, allowed }) => {
             assert_eq!(role, "robot");

@@ -442,7 +442,7 @@ jobs:
       - name: Start the local robot runtimes
         env:
           LOCAL_RUNTIMES: "0"
-          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085
+          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
         run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
@@ -453,6 +453,7 @@ jobs:
           REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
           REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
           REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
+          REACTOR_ROBOT_EXECUTED_API_URL: http://localhost:18086
         run: mise run test:python:integration-tests
       - name: Upload the local robot runtimes' logs
         if: failure()

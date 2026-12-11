@@ -69,6 +69,8 @@ ROBOT_CAMERAS_API_URL = os.environ.get("REACTOR_ROBOT_CAMERAS_API_URL", API_URL)
 ROBOT_EPISODES_API_URL = os.environ.get("REACTOR_ROBOT_EPISODES_API_URL", API_URL)
 # The variant whose observation holds a window of several instants.
 ROBOT_HISTORY_API_URL = os.environ.get("REACTOR_ROBOT_HISTORY_API_URL", API_URL)
+# The variant whose policy waits for the robot's report of each chunk.
+ROBOT_EXECUTED_API_URL = os.environ.get("REACTOR_ROBOT_EXECUTED_API_URL", API_URL)
 
 if not LOCAL and not API_KEY:
     pytest.exit(

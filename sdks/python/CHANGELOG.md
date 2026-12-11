@@ -9,6 +9,19 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A robot that plays its chunks itself waited forever on a policy that waits
+  for the robot.** A policy declared with `trigger = "executed"` takes its next
+  observation only once the robot reports the chunk before. `execute` sent that
+  report, but a robot that plays its chunks itself, as a simulator stepping
+  through each chunk or a controller handed the whole chunk does, had no way to
+  send it: against such a policy it got one chunk and then waited. It now
+  reports with `robot.executed(rows)`, the rows it played from the chunk's
+  first row on, once the chunk is done; it returns the chunk's step. A robot
+  whose chunks `execute` plays is refused, as `execute` reports them already.
+  The native library exports it as `reactor_robot_executed`.
+
 ## [1.16.0] - 2026-12-10
 
 ### Added

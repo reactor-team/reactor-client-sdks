@@ -1596,6 +1596,30 @@ typedef void (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void 
 int reactor_robot_execute(ReactorRobot *robot, reactor_robot_execute_fn callback, void *user_data);
 
 /*
+ * Report that the robot played `rows` rows of the newest chunk it received,
+ * for a robot that plays its chunks itself; *step_out gets that chunk's step.
+ *
+ * Use it only when the robot does NOT play its chunks with
+ * reactor_robot_execute(): it takes each chunk from the actions callback or a
+ * sent capture's actions and plays it its own way, as a simulator stepping
+ * through the chunk, or a controller handed the whole chunk, does.
+ * reactor_robot_execute() reports each chunk it plays already, so a robot
+ * that set it is refused here.  Call it once per chunk, when the robot is done
+ * with it and before it sends the next capture: a model whose policy waits for
+ * the robot (trigger = "executed") takes no next observation until then.
+ * `rows` counts the rows played from the chunk's first row on, not the rows
+ * received.  Never waits for the model.
+ *
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or step_out, a robot whose
+ * chunks reactor_robot_execute() plays, or no chunk received yet in the
+ * session.  REACTOR_ROBOT_NOT_CONNECTED before the robot joined or once it
+ * disconnected.  REACTOR_ROBOT_CORE_ERROR when the robot's role may not send
+ * executed (the model takes no report) or the data channel refused it.
+ * Nothing is sent on error, and *step_out is untouched.
+ */
+int reactor_robot_executed(ReactorRobot *robot, uint64_t rows, uint64_t *step_out, char **error_out);
+
+/*
  * A hold, as it started.  Borrowed for the duration of the callback: copy
  * what you keep.
  */

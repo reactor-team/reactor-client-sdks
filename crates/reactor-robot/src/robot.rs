@@ -815,7 +815,9 @@ impl Robot {
     /// Reports to the model that the robot played `rows` rows of the newest
     /// chunk it received, with `executed {step, rows}`, and returns the
     /// report sent; for a robot that plays its chunks itself, from
-    /// [`Robot::on_actions`].
+    /// [`Robot::on_actions`] or a sent capture's actions, as a simulator or a
+    /// controller handed the whole chunk does. A robot whose chunks
+    /// [`Robot::execute`] plays reports them already and must not call it.
     ///
     /// `rows` counts the rows played, from the chunk's first row on, not
     /// those received: one the robot skipped or never reached is left out.
@@ -828,11 +830,16 @@ impl Robot {
     /// # Errors
     ///
     /// [`ExecutedError::NotConnected`] before [`Robot::connect`] succeeds or
-    /// after [`Robot::disconnect`]; [`ExecutedError::NoActions`] before any
-    /// chunk reached the robot in this session; [`ExecutedError::NotAllowed`]
-    /// when the robot's role may not send `executed`; either way nothing was
-    /// sent. [`ExecutedError::Core`] when the data channel refused it.
+    /// after [`Robot::disconnect`]; [`ExecutedError::ExecuteReports`] when
+    /// [`Robot::execute`] is set and [`RobotConfig::auto_executed`] is on, as
+    /// it is by default; [`ExecutedError::NoActions`] before any chunk
+    /// reached the robot in this session; [`ExecutedError::NotAllowed`] when
+    /// the robot's role may not send `executed`; either way nothing was sent.
+    /// [`ExecutedError::Core`] when the data channel refused it.
     pub fn executed(&self, rows: usize) -> Result<ExecutedReport, ExecutedError> {
+        if self.config.auto_executed && self.executor.lock().unwrap().is_some() {
+            return Err(ExecutedError::ExecuteReports);
+        }
         let joined = self.joined().ok_or(ExecutedError::NotConnected)?;
         let step = self.actions.newest_step().ok_or(ExecutedError::NoActions)?;
         let report = ExecutedReport { step, rows };

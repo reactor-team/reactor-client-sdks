@@ -618,6 +618,33 @@ robot.on_hold(lambda hold: arm.stop())            # hold.reason, hold.detail
 robot.on_connection(lambda e: print(e.state, e.attempt))
 ```
 
+### Telling the model a chunk was played
+
+Some policies wait for the robot to finish a chunk before they plan the next
+one (`trigger = "executed"` in their `ReactorRobotApp`), so they never plan from
+an observation taken while the robot was still moving. They wait for the
+robot's report of how many rows of the chunk it played. Who sends that report
+depends on how the robot plays its chunks:
+
+| The robot plays each chunk… | The report |
+|---|---|
+| with `execute`, row by row on the robot's clock | sent by `execute`; do nothing |
+| itself, from `on_actions` or `await robot.send(cap)`: a simulator stepping through the chunk, or a controller handed the whole chunk | call `robot.executed(rows)` once the chunk is done |
+
+```python
+actions = await robot.send(cap)
+played = env.play(actions.chunk)      # your simulator or controller
+robot.executed(played)                # before the next capture
+```
+
+`rows` is the number of rows played, from the chunk's first row: `len(actions.chunk)`
+for a chunk played to its end, fewer for one stopped early. Call it once per
+chunk, before the next capture. Without it, a policy that waits for the robot
+answers the first capture and then waits. A robot that uses `execute` is refused
+(`InvalidArgumentError`): `execute` reports already, and a second report could
+contradict it. A policy that does not wait reads the rows on its next
+observation, and calling `executed` for it is harmless.
+
 A robot that loses its session reconnects on its own: it holds with
 `disconnected`, tries again 250 ms later, doubling the wait up to 5 s, resumes
 the same session (or starts a new one when the runtime no longer keeps it),

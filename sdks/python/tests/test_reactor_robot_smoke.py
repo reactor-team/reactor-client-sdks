@@ -852,9 +852,69 @@ needs_library = pytest.mark.skipif(
 
 
 @needs_library
+class TestExecuted:
+    def test_a_report_names_the_rows_played_and_returns_the_chunks_step(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.executed_step = 12
+
+        assert robot.executed(32) == 12
+        assert robot.executed(0) == 12
+        assert lib.executed_rows == [32, 0]
+
+    @pytest.mark.parametrize("rows", [1.0, "3", None, True])
+    def test_rows_must_be_an_int(self, lib: FakeRobotLib, robot: Robot, rows: Any) -> None:
+        with pytest.raises(TypeError, match="rows must be an int"):
+            robot.executed(rows)
+        assert lib.executed_rows == []
+
+    @pytest.mark.parametrize("rows", [-1, 2**64, 2**64 + 3])
+    def test_rows_out_of_a_uint64_are_refused_before_the_library(
+        self, lib: FakeRobotLib, robot: Robot, rows: int
+    ) -> None:
+        # ctypes would wrap 2**64 + 3 to 3, a made-up count.
+        with pytest.raises(InvalidArgumentError, match="from 0 to"):
+            robot.executed(rows)
+        assert lib.executed_rows == []
+
+    def test_the_largest_uint64_reaches_the_library_unchanged(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        robot.executed(2**64 - 1)
+        assert lib.executed_rows == [2**64 - 1]
+
+    def test_a_robot_whose_chunks_execute_plays_is_refused(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        # The library refuses it; the binding raises what it said.
+        lib.executed_status = _ffi.ROBOT_INVALID_ARGUMENT
+        lib.error_message = b"execute() plays this robot's chunks and reports them already"
+
+        with pytest.raises(InvalidArgumentError, match="reports them already"):
+            robot.executed(1)
+
+    def test_a_robot_that_is_not_connected_is_told_so(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.executed_status = _ffi.ROBOT_NOT_CONNECTED
+        lib.error_message = b"not connected"
+
+        with pytest.raises(NotConnectedError):
+            robot.executed(1)
+
+    def test_a_library_without_the_report_says_it_is_too_old(
+        self, lib: FakeRobotLib, robot: Robot, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_ffi, "has_robot_executed", lambda _lib: False)
+
+        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+            robot.executed(1)
+
+
 class TestRealLibrary:
     def test_the_library_exports_every_robot_function(self) -> None:
         assert _ffi.has_robot(_ffi.get_lib())
+        assert _ffi.has_robot_executed(_ffi.get_lib())
 
     def test_the_clock_never_goes_back(self) -> None:
         readings = [reactor_sdk.robot.now_us() for _ in range(1000)]
