@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import API_KEY, LOCAL, ROBOT_CAMERAS_API_URL, pace_session_create
+from conftest import API_KEY, ROBOT_CAMERAS_API_URL, ROBOT_LOCAL, pace_session_create
 
 from reactor_sdk._auth import fetch_jwt
 
@@ -135,7 +135,7 @@ async def test_injected_faults_show_as_late_and_stale_in_robot_status(tmp_path: 
     cli = _cli()
     _record(tmp_path)
     env = dict(os.environ)
-    if not LOCAL:
+    if not ROBOT_LOCAL:
         assert API_KEY is not None
         env["REACTOR_JWT"] = await asyncio.to_thread(fetch_jwt, API_KEY, ROBOT_CAMERAS_API_URL)
     args = [
@@ -155,7 +155,7 @@ async def test_injected_faults_show_as_late_and_stale_in_robot_status(tmp_path: 
         "--shift",
         f"*={BACK_MS}@{BACK_AT}",
     ]
-    if LOCAL:
+    if ROBOT_LOCAL:
         args.append("--local")
 
     await pace_session_create(ROBOT_CAMERAS_API_URL)

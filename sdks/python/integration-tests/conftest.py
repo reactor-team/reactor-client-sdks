@@ -52,8 +52,14 @@ API_KEY = os.environ.get("INTEGRATION_TESTS_REACTOR_API_KEY")
 # A second local runtime, for the tests that hold two sessions at once: a local
 # runtime serves one session. Unset, those tests skip in local mode.
 SECOND_API_URL = os.environ.get("REACTOR_SECOND_API_URL")
+# Whether the robot tests run against local runtimes serving
+# integration-tests/robot-echo: always in local mode, and, with
+# REACTOR_ROBOT_LOCAL=true, also when the rest of the suite runs against a
+# platform, as the release workflow does: no platform model serves the robot
+# policy to the CI key.
+ROBOT_LOCAL = LOCAL or os.environ.get("REACTOR_ROBOT_LOCAL", "").lower() in ("1", "true")
 # The reference robot policy the robot tests run against, one runtime per
-# variant in local mode (integration-tests/robot-echo, started by
+# variant when ROBOT_LOCAL (integration-tests/robot-echo, started by
 # scripts/local-runtime.sh with ROBOT_RUNTIMES); against a platform, the same
 # API URL as the rest of the suite.
 ROBOT_API_URL = os.environ.get("REACTOR_ROBOT_API_URL", API_URL)
@@ -114,9 +120,10 @@ async def pace_session_create(api_url: str | None = None) -> None:
     session creation paced here — for a client that is not a `Reactor`, such
     as a `reactor_sdk.robot.Robot`, whose own `connect` creates one.
 
-    In local mode, given the `api_url` of the runtime the session is for, also
-    wait until that runtime is free: it serves one session, and refuses
-    another while the one before is still closing.
+    Given the `api_url` of a local runtime the session is for (local mode,
+    or a robot test with ROBOT_LOCAL), also wait until that runtime is free:
+    it serves one session, and refuses another while the one before is still
+    closing.
     """
     global _last_session_create_at
     async with _session_create_lock:
@@ -125,7 +132,7 @@ async def pace_session_create(api_url: str | None = None) -> None:
         if wait > 0:
             await asyncio.sleep(wait)
         _last_session_create_at = asyncio.get_running_loop().time()
-    if LOCAL and api_url is not None:
+    if ROBOT_LOCAL and api_url is not None:
         await _wait_until_free(api_url)
 
 

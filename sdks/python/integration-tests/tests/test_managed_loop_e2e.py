@@ -37,7 +37,7 @@ import pytest
 from conftest import (
     API_KEY,
     API_URL,
-    LOCAL,
+    ROBOT_LOCAL,
     new_reactor,
     pace_session_create,
     paced_connect,
@@ -80,7 +80,7 @@ class Seen:
 
 
 @pytest.mark.skipif(
-    LOCAL,
+    ROBOT_LOCAL,
     reason=(
         "a local runtime has no way for its model to close one client's connection, "
         "which drop_robot_connection needs; runs against a platform model"
@@ -102,7 +102,7 @@ async def test_run_execute_and_on_hold_survive_a_cut_connection() -> None:
         MODEL_NAME,
         API_KEY,
         api_url=API_URL,
-        local=LOCAL,
+        local=ROBOT_LOCAL,
         hz=HZ,
         cameras={CAMERA: read_scene},
         state=read_state,

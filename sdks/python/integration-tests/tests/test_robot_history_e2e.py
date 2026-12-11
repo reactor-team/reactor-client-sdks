@@ -31,7 +31,7 @@ import asyncio
 import os
 from typing import Any
 
-from conftest import API_KEY, LOCAL, ROBOT_HISTORY_API_URL, pace_session_create, wait_until
+from conftest import API_KEY, ROBOT_HISTORY_API_URL, ROBOT_LOCAL, pace_session_create, wait_until
 
 from reactor_sdk.robot import Actions, Robot
 
@@ -75,7 +75,7 @@ async def test_a_stepped_window_holds_the_frame_nearest_each_instant() -> None:
         MODEL_NAME,
         API_KEY,
         api_url=ROBOT_HISTORY_API_URL,
-        local=LOCAL,
+        local=ROBOT_LOCAL,
         mode="stepped",
         cameras=[CAMERA],
     ).connect()

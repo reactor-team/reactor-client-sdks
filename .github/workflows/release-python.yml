@@ -15,8 +15,11 @@
 # Android have prebuilt libwebrtc but no wheel in this pipeline.
 #
 # Pull requests that touch packaging or the FFI build the wheels and upload them as
-# artifacts, releasing nothing. workflow_dispatch does the same on demand. Only a
-# push to main with a changed version releases.
+# artifacts, releasing nothing. workflow_dispatch does the same on demand, unless
+# it runs on main with dry_run off: then it releases the version main holds, as a
+# bump would. That is for a release whose run failed before it published: fix
+# what failed, merge the fix, and dispatch the release, without another bump.
+# Otherwise, only a push to main with a changed version releases.
 name: Release Python SDK
 
 on:
@@ -56,7 +59,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build the wheels but do not create a release"
+        description: "Build the wheels but do not create a release (off, on main: release the version main holds)"
         type: boolean
         default: true
 
@@ -97,8 +100,20 @@ jobs:
           fi
           echo "version=${NEW_VER}" >> "$GITHUB_OUTPUT"
 
-          # Pull requests and manual runs build but never release; only a push to
-          # main that changes the version does that.
+          # A manual run on main with dry_run off releases the version main
+          # holds: for a release whose run failed before it published. The
+          # GitHub release replaces its assets and PyPI skips a version it
+          # has, so running it for a version already out changes nothing.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
+            && [ "${{ inputs.dry_run }}" = "false" ] \
+            && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "::notice::Manual release of ${NEW_VER}"
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Pull requests and other manual runs build but never release; only a
+          # push to main that changes the version does that.
           if [ "${{ github.event_name }}" != "push" ]; then
             echo "::notice::${{ github.event_name }} — building ${NEW_VER}, not releasing."
             echo "bumped=false" >> "$GITHUB_OUTPUT"
@@ -419,10 +434,33 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
+      # The robot tests run against local runtimes serving
+      # integration-tests/robot-echo, one per variant, as in ci.yml: no
+      # platform model serves the robot policy to the CI key. The rest of the
+      # suite runs against the platform. LOCAL_RUNTIMES=0: no local echo
+      # runtime, since nothing here connects to one.
+      - name: Start the local robot runtimes
+        env:
+          LOCAL_RUNTIMES: "0"
+          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085
+        run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
           INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          # The robot tests only: integration-tests/robot-echo's variants.
+          REACTOR_ROBOT_LOCAL: "true"
+          REACTOR_ROBOT_API_URL: http://localhost:18082
+          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
+          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
+          REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
         run: mise run test:python:integration-tests
+      - name: Upload the local robot runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-release-robot-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
 
   # ── 2. GitHub release ───────────────────────────────────────────────────────
   release:
@@ -434,7 +472,8 @@ jobs:
     # whenever this condition can be true, since both gate on the same push
     # event.
     if: >-
-      github.event_name == 'push' && needs.detect-version.outputs.bumped == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.detect-version.outputs.bumped == 'true' &&
       needs.python-integration-tests.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -529,7 +568,7 @@ jobs:
     name: Publish to PyPI
     needs: [detect-version, build-wheels, python-integration-tests, release]
     if: >-
-      github.event_name == 'push' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       needs.detect-version.outputs.bumped == 'true'
     runs-on: ubuntu-latest
     environment: pypi

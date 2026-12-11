@@ -41,7 +41,7 @@ import os
 from typing import Any
 
 import pytest
-from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
+from conftest import API_KEY, ROBOT_API_URL, ROBOT_LOCAL, pace_session_create, wait_until
 
 from reactor_sdk.robot import Actions, NotConnectedError, Robot, RobotFuture
 
@@ -73,7 +73,7 @@ def _frame(seq: int) -> bytes:
 async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> None:
     await pace_session_create(ROBOT_API_URL)
     robot = await Robot(
-        MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=LOCAL, cameras=[CAMERA]
+        MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=ROBOT_LOCAL, cameras=[CAMERA]
     ).connect()
     sent: dict[int, dict[str, Any]] = {}
     pending: dict[int, RobotFuture[Actions]] = {}
