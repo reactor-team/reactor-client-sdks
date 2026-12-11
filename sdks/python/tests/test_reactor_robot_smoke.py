@@ -297,6 +297,41 @@ class FakeRobotLib:
         self._json_out(out, recording)
         return _ffi.ROBOT_OK
 
+    # -- the run, which tests/test_robot_registration.py covers ---------------
+
+    def reactor_robot_camera(self, robot, name, callback, user_data, error_out) -> int:
+        raise AssertionError("no reader is registered here")
+
+    def reactor_robot_state(self, robot, callback, user_data, error_out) -> int:
+        raise AssertionError("no reader is registered here")
+
+    def reactor_robot_set(self, robot, fields_json, error_out) -> int:
+        raise AssertionError("no field is set here")
+
+    def reactor_robot_set_begin(self, robot, fields_json, set_out, error_out) -> int:
+        raise AssertionError("no field is set here")
+
+    def reactor_robot_set_wait(self, set_, timeout_ms, error_out) -> int:
+        raise AssertionError("no field is set here")
+
+    def reactor_robot_set_cancel(self, set_) -> None:
+        raise AssertionError("no field is set here")
+
+    def reactor_robot_set_free(self, set_) -> None:
+        raise AssertionError("no field is set here")
+
+    def reactor_robot_start(self, robot, hz, error_out) -> int:
+        raise AssertionError("no run is started here")
+
+    def reactor_robot_stop(self, robot) -> int:
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_run_stats(self, robot, out, error_out) -> int:
+        raise AssertionError("no run is read here")
+
+    def reactor_robot_run_wait(self, robot, timeout_ms, error_out) -> int:
+        raise AssertionError("no run is waited for here")
+
     # -- the policy ----------------------------------------------------------
 
     def deliver(
@@ -371,6 +406,8 @@ class TestConnect:
             "local": False,
             "cameras": ["scene"],
             "mode": "streamed",
+            "readers": [],
+            "set": {},
         }
         assert lib.connect_threads[-1] is not threading.current_thread()
         assert lib.freed_connects == [7]
@@ -478,7 +515,7 @@ class TestConnect:
         kept = robot._handle
         stale: RobotFuture[Robot] = RobotFuture()
 
-        assert not robot._attach(lib, 99, stale)
+        assert robot._attach(lib, 99, stale, {}) == (False, None)
 
         assert lib.destroyed == [99]
         assert robot._handle == kept

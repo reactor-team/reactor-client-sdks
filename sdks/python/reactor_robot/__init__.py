@@ -17,6 +17,28 @@ stamp of the capture it answers. Example::
                 robot.send(cap)
             robot.dispatch(timeout=0.05)
 
+Or let the SDK run the loop: register what to read, as calls or decorators,
+and `run` ticks at a fixed rate, one stamp per tick, reading every camera and
+the state in parallel, until Ctrl-C::
+
+    robot = Robot("my-policy", api_key="...", hz=30)
+
+    @robot.camera("scene")
+    def scene():
+        return camera.read()
+
+    @robot.state
+    def state():
+        return {"joints": arm.joints()}
+
+    robot.on_actions(play)
+    robot.set(task_description="pick the cube")  # set at every connect
+    robot.run()
+
+    # or all in one call
+    Robot("my-policy", hz=30, cameras={"scene": camera.read}, state=state,
+          on_actions=play).run()
+
 `send` returns a future of that capture's actions, and `send_observation`
 does a capture and its send in one call::
 
@@ -94,9 +116,11 @@ from ._robot import (
     InvalidArgumentError,
     MediaReceived,
     NotConnectedError,
+    ReaderStats,
     Robot,
     RobotError,
     RobotFuture,
+    RunStats,
     StepFile,
     UnknownCameraError,
     UnknownTrackError,
@@ -120,6 +144,8 @@ __all__ = [
     "EpisodeRecording",
     "StepFile",
     "MediaReceived",
+    "RunStats",
+    "ReaderStats",
     "now_us",
     "RobotError",
     "CaptureSkippedError",

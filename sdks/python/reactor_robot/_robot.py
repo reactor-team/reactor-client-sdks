@@ -16,7 +16,7 @@ import logging
 import queue
 import threading
 import weakref
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -31,11 +31,37 @@ _log = logging.getLogger("reactor_robot")
 #: actions are delivered on an event loop.
 ActionsCallback = Callable[["Actions"], Coroutine[Any, Any, None] | None]
 
+#: What `Robot.camera` reads a camera with, at each tick of `Robot.run`: a
+#: function of no argument that returns the camera's newest RGB8 frame, an
+#: array of shape ``(height, width, 3)`` of uint8, or None when it has none.
+CameraReader = Callable[[], Any]
+
+#: What `Robot.state` reads the robot's state with, at each tick of
+#: `Robot.run`: a function of no argument that returns a JSON-serializable
+#: mapping, or None when it has none.
+StateReader = Callable[[], "Mapping[str, Any] | None"]
+
+R = TypeVar("R", bound=Callable[..., Any])
+
 T = TypeVar("T")
 
 #: Actions trampolines whose robot could not be destroyed cleanly: the library
 #: may still call them, so they are kept alive for the life of the process.
 _WEDGED: list[Any] = []
+
+#: Stands for an argument not given, where None means something.
+_UNSET: Any = object()
+
+#: How long `Robot.run` waits for actions to dispatch before it looks at the
+#: run again, in seconds.
+_RUN_POLL_S = 0.05
+
+#: How long the set thread waits on a set before it looks whether the robot
+#: closed meanwhile, in milliseconds.
+_SET_POLL_MS = 100
+
+#: Ends the set thread, queued behind the sets before it.
+_STOP_SETS: Any = object()
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +183,17 @@ def _check(lib: Any, status: int, error: ctypes.c_void_p) -> None:
     if status == _ffi.ROBOT_OK:
         return
     raise _ERRORS.get(status, RobotError)(status, message or f"robot call failed ({status})")
+
+
+def _check_hz(hz: float | None) -> float | None:
+    """`hz` when it is a rate above zero, or None."""
+    if hz is None:
+        return None
+    if not (isinstance(hz, int | float) and hz > 0 and hz != float("inf")):
+        raise InvalidArgumentError(
+            _ffi.ROBOT_INVALID_ARGUMENT, f"hz must be a rate above zero, got {hz!r}"
+        )
+    return float(hz)
 
 
 def now_us() -> int:
@@ -853,6 +890,139 @@ class Capture:
 
 
 @dataclass(frozen=True)
+class ReaderStats:
+    """What one reader did during a run.
+
+    Attributes:
+        kind: ``"camera"`` or ``"state"``.
+        name: The camera, or None for the state.
+        read: Reads back in time with something for the capture.
+        empty: Reads back in time with nothing: the reader returned None, or
+            something the capture refused (logged).
+        late: Reads not back within half a period after their tick.
+        busy: Ticks the reader was not asked at, as it was still reading.
+        failed: Reads that raised.
+    """
+
+    kind: str
+    name: str | None
+    read: int
+    empty: int
+    late: int
+    busy: int
+    failed: int
+
+
+@dataclass(frozen=True)
+class RunStats:
+    """What the robot's run did, as `Robot.run_stats` reads it.
+
+    Attributes:
+        running: Whether it still runs.
+        hz: The rate it ticks at.
+        ticks: Ticks fired.
+        missed_ticks: Ticks skipped, as the loop fell a whole period behind.
+        sent: Captures sent.
+        send_errors: Captures not sent, as the send failed.
+        empty_ticks: Ticks with nothing to send.
+        readers: Each reader, cameras first, then the state.
+    """
+
+    running: bool
+    hz: float
+    ticks: int
+    missed_ticks: int
+    sent: int
+    send_errors: int
+    empty_ticks: int
+    readers: tuple[ReaderStats, ...]
+
+    @classmethod
+    def _from_json(cls, raw: dict[str, Any]) -> RunStats:
+        return cls(
+            running=bool(raw["running"]),
+            hz=float(raw["hz"]),
+            ticks=int(raw["ticks"]),
+            missed_ticks=int(raw["missed_ticks"]),
+            sent=int(raw["sent"]),
+            send_errors=int(raw["send_errors"]),
+            empty_ticks=int(raw["empty_ticks"]),
+            readers=tuple(
+                ReaderStats(
+                    kind=str(r["kind"]),
+                    name=r["name"],
+                    read=int(r["read"]),
+                    empty=int(r["empty"]),
+                    late=int(r["late"]),
+                    busy=int(r["busy"]),
+                    failed=int(r["failed"]),
+                )
+                for r in raw["readers"]
+            ),
+        )
+
+
+def _frame_reader(name: str, reader: CameraReader) -> Any:
+    """The C reader of camera `name`, over `reader`.
+
+    The frame it hands back stays alive until its next call, by which time
+    the library copied it.
+    """
+    held: list[Any] = [None]
+
+    def read(frame_out: Any, _user_data: Any) -> int:
+        # On a thread of the library: never raise into it.
+        try:
+            image = reader()
+            if image is None:
+                held[0] = None
+                return 0
+            # With no width and height, an image needs a shape, so `data` is
+            # a ctypes array over its pixels, or None when it has none.
+            data, size, width, height = _image_bytes(image, None, None)
+            address = None if data is None else ctypes.addressof(data)
+            held[0] = (image, data)
+            frame = frame_out.contents
+            frame.format = _ffi.PIXEL_FORMAT_RGB8
+            frame.width = width
+            frame.height = height
+            frame.data = address
+            frame.len = size
+            return 1
+        except Exception:
+            _log.exception("the reader of camera %r failed", name)
+            return -1
+
+    return _ffi.ROBOT_READ_FRAME_FN(read)
+
+
+def _state_reader(reader: StateReader) -> Any:
+    """The C reader of the state, over `reader`.
+
+    The JSON it hands back stays alive until its next call, by which time the
+    library parsed it.
+    """
+    held: list[Any] = [None]
+
+    def read(json_out: Any, _user_data: Any) -> int:
+        # On a thread of the library: never raise into it.
+        try:
+            state = reader()
+            if state is None:
+                held[0] = None
+                return 0
+            buffer = ctypes.create_string_buffer(json.dumps(state).encode())
+            held[0] = buffer
+            json_out[0] = ctypes.addressof(buffer)
+            return 1
+        except Exception:
+            _log.exception("the reader of the state failed")
+            return -1
+
+    return _ffi.ROBOT_READ_STATE_FN(read)
+
+
+@dataclass(frozen=True)
 class MediaReceived:
     """The media a robot received since it connected, as its transport
     decoded it, on every output of the model.
@@ -890,6 +1060,31 @@ class Robot:
             ...
         finally:
             robot.close()
+
+    Or have the SDK run the loop: register what to read with `camera` and
+    `state`, as calls or decorators, and `run`::
+
+        robot = Robot("my-policy", api_key="...", hz=30)
+
+        @robot.camera("scene")
+        def scene():
+            return camera.read()  # (height, width, 3) uint8, or None
+
+        @robot.state
+        def state():
+            return {"joints": arm.joints()}
+
+        @robot.on_actions
+        def act(actions):
+            arm.play(actions.chunk)
+
+        robot.set(task_description="pick the cube")
+        robot.run()  # connects, ticks at 30 Hz until Ctrl-C, closes
+
+    All in one call::
+
+        Robot("my-policy", api_key="...", hz=30, cameras={"scene": camera.read},
+              state=read_state, on_actions=act).run()
     """
 
     def __init__(
@@ -900,7 +1095,10 @@ class Robot:
         jwt: str | None = None,
         api_url: str = DEFAULT_API_URL,
         local: bool = False,
-        cameras: list[str] | tuple[str, ...] = (),
+        cameras: Sequence[str] | Mapping[str, CameraReader] = (),
+        hz: float | None = None,
+        state: StateReader | None = None,
+        on_actions: ActionsCallback | None = None,
     ) -> None:
         """A robot for `model`, not connected yet; nothing goes over the
         network until `connect`.
@@ -915,7 +1113,18 @@ class Robot:
                 `LOCAL_API_URL` with `local`.
             local: Talk to a local runtime's HTTP API, with no auth.
             cameras: The camera tracks to publish; empty, the default,
-                publishes every video input of the model.
+                publishes every video input of the model. A mapping of each
+                camera to its reader publishes those cameras and reads each
+                with its reader, as `camera` does.
+            hz: The rate `run` and `start` tick at when given none; None, the
+                default, is the rate the model states.
+            state: The reader of the robot's state, as `state` registers it.
+            on_actions: The actions callback, as `on_actions` sets it.
+
+        Raises:
+            ValueError: A camera with no name.
+            TypeError: A reader or `on_actions` that is not callable.
+            InvalidArgumentError: `hz` is not above zero.
         """
         self._model = model
         self._api_key = api_key
@@ -927,6 +1136,18 @@ class Robot:
         self._api_url = api_url
         self._local = local
         self._cameras = list(cameras)
+        self._hz = _check_hz(hz)
+        # What the robot registered: read at each tick of a run, and sent to
+        # the model as it connects. Touched under `_lock`.
+        self._readers: dict[str, CameraReader] = {}
+        self._state: StateReader | None = None
+        self._fields: dict[str, Any] = {}
+        # Connected sets, in call order, for one thread to send one at a time;
+        # ended by `_STOP_SETS`.
+        self._sets: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._set_worker: threading.Thread | None = None
+        # The C readers handed to the library, kept until it lets them go.
+        self._native_readers: list[Any] = []
         # The library the robot came from, once connected, kept so that
         # releasing it never depends on which library is loaded by then.
         self._lib: Any = None
@@ -961,6 +1182,13 @@ class Robot:
                 _log.exception("could not deliver actions")
 
         self._trampoline = _ffi.ROBOT_ON_ACTIONS_FN(deliver)
+        if isinstance(cameras, Mapping):
+            for name, reader in cameras.items():
+                self.camera(name, reader)
+        if state is not None:
+            self.state(state)
+        if on_actions is not None:
+            self.on_actions(on_actions)
 
         def settle(raw: Any, user_data: Any) -> None:
             # On a thread of the library: never raise into it.
@@ -991,11 +1219,17 @@ class Robot:
         tried again: a failed exchange, a network or server error included,
         ends the future at once with `reactor_sdk.AuthError`.
 
+        Once joined, the cameras registered with `camera` are checked against
+        the model, the fields given to `set` are set, and then the cameras
+        are published.
+
         The future fails with:
             InvalidArgumentError: The configuration was refused.
-            UnknownCameraError: A camera is not a video input of the model.
-            RobotError: The session, the transport, a publish or the join
-                failed for good.
+            UnknownCameraError: A camera to publish, or one with a reader, is
+                not a video input of the model, or one with a reader is not
+                published; the message names it and the cameras it could be.
+            RobotError: The session, the transport, a publish, the join or a
+                field to set failed for good.
             reactor_sdk.AuthError: Exchanging `api_key` for a token failed;
                 it is not tried again.
 
@@ -1022,6 +1256,9 @@ class Robot:
             jwt = self._jwt
             if jwt is None and self._api_key is not None and not self._local:
                 jwt = fetch_jwt(self._api_key, self._api_url, models=[self._model])
+            with self._lock:
+                readers = list(self._readers)
+                fields = dict(self._fields)
             config = {
                 "api_url": self._api_url,
                 "model": self._model,
@@ -1029,6 +1266,8 @@ class Robot:
                 "local": self._local,
                 "cameras": self._cameras,
                 "mode": "streamed",
+                "readers": readers,
+                "set": fields,
             }
             pending = ctypes.c_void_p()
             error = ctypes.c_void_p()
@@ -1053,31 +1292,60 @@ class Robot:
             _check(lib, status, error)
             if not handle.value:
                 raise RobotError(_ffi.ROBOT_CORE_ERROR, "connect returned no robot")
-            if not self._attach(lib, handle.value, future):
+            attached, late = self._attach(lib, handle.value, future, fields)
+            if not attached:
                 raise concurrent.futures.CancelledError()
+            if late is not None:
+                try:
+                    late.result()
+                except Exception:
+                    self.close()
+                    raise
             if not future._resolve(self):
                 # Cancelled just as it attached: this connect's robot only.
                 self._detach(handle.value)
         except Exception as error:
             future._fail(error)
 
-    def _attach(self, lib: Any, handle: int, future: RobotFuture[Robot]) -> bool:
+    def _attach(
+        self, lib: Any, handle: int, future: RobotFuture[Robot], sent: dict[str, Any]
+    ) -> tuple[bool, RobotFuture[None] | None]:
         """Take the connected robot `handle` of `lib` for the connect `future`,
-        and route its actions; False, with the handle released, when that
-        connect is no longer this robot's, because it was cancelled or closed
-        and maybe followed by another."""
+        route its actions, and hand it the readers registered; False, with the
+        handle released, when that connect is no longer this robot's, because
+        it was cancelled or closed and maybe followed by another.
+
+        The fields given to `set` while it connected, after its connect read
+        them as `sent`, are queued in the same critical section the handle is
+        taken in, so every `set` after it goes after them; their future comes
+        back with True, None when there are none."""
         status = lib.reactor_robot_on_actions(ctypes.c_void_p(handle), self._trampoline, None)
         if status != _ffi.ROBOT_OK:
             lib.reactor_robot_destroy(ctypes.c_void_p(handle))
             raise RobotError(status, "could not set the actions callback")
+        late: RobotFuture[None] | None = None
         with self._lock:
             current = self._connecting is future and not future.cancelled()
             if current:
+                try:
+                    for name, reader in self._readers.items():
+                        self._give_camera(lib, handle, name, reader)
+                    if self._state is not None:
+                        self._give_state(lib, handle, self._state)
+                except Exception:
+                    self._release(lib, handle)
+                    raise
                 self._lib = lib
                 self._handle = handle
+                late_fields = {
+                    k: v for k, v in self._fields.items() if k not in sent or sent[k] != v
+                }
+                if late_fields:
+                    late = RobotFuture()
+                    self._queue_set(json.dumps(late_fields).encode(), late)
         if not current:
             lib.reactor_robot_destroy(ctypes.c_void_p(handle))
-        return current
+        return current, late
 
     def _detach(self, handle: int) -> None:
         """Release `handle` if it is still the robot's, leaving any other alone."""
@@ -1085,8 +1353,39 @@ class Robot:
             if self._handle != handle:
                 return
             self._handle = None
-        if self._lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
+            worker = self._take_set_worker()
+        self._release(self._lib, handle)
+        self._end_set_worker(worker)
+
+    def _give_camera(self, lib: Any, handle: int, name: str, reader: CameraReader) -> None:
+        """Hand the library the reader of camera `name`; under `_lock`."""
+        trampoline = _frame_reader(name, reader)
+        error = ctypes.c_void_p()
+        status = lib.reactor_robot_camera(
+            ctypes.c_void_p(handle), name.encode(), trampoline, None, ctypes.byref(error)
+        )
+        _check(lib, status, error)
+        self._native_readers.append(trampoline)
+
+    def _give_state(self, lib: Any, handle: int, reader: StateReader) -> None:
+        """Hand the library the reader of the state; under `_lock`."""
+        trampoline = _state_reader(reader)
+        error = ctypes.c_void_p()
+        status = lib.reactor_robot_state(
+            ctypes.c_void_p(handle), trampoline, None, ctypes.byref(error)
+        )
+        _check(lib, status, error)
+        self._native_readers.append(trampoline)
+
+    def _release(self, lib: Any, handle: int) -> None:
+        """Destroy `handle`, and let go of the callbacks the library held once
+        it says none can run; keep them alive for good otherwise."""
+        readers, self._native_readers = self._native_readers, []
+        if lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
+            # The library may still call them: keep them alive for good.
             _WEDGED.extend((self._trampoline, self._settle_trampoline))
+            _WEDGED.extend(readers)
+            _log.warning("robot closed while a callback of the library was still running")
 
     def __enter__(self) -> Robot:
         """Connect, blocking until the robot is connected or the connect
@@ -1592,28 +1891,383 @@ class Robot:
 
     def on_actions(
         self,
-        callback: ActionsCallback | None,
+        callback: Any = _UNSET,
         *,
         loop: asyncio.AbstractEventLoop | None = None,
-    ) -> None:
+    ) -> Any:
         """Set the callback that receives the actions, replacing the one before;
         None stops delivery. Actions arriving while none is set are dropped.
 
-        The callback never runs on the library's thread. Called with an event
+        Called with the callback, it sets it and returns it, so it also works
+        as a decorator, ``@robot.on_actions``; called without, as
+        ``@robot.on_actions(loop=loop)``, it returns the decorator.
+
+        The callback never runs on the library's thread. Set with an event
         loop running, or with `loop`, it runs on that loop, and may be an
-        `async def`. Otherwise it runs on whichever thread calls `dispatch`.
-        Either way it gets the actions once each, in the order they arrived,
-        one call at a time. An exception it raises is logged.
+        `async def`. Otherwise it runs on whichever thread calls `dispatch`,
+        as `run` does. Either way it gets the actions once each, in the order
+        they arrived, one call at a time. An exception it raises is logged.
+
+        Raises:
+            TypeError: `callback` is neither callable nor None.
         """
+        if callback is _UNSET:
+            return lambda fn: self.on_actions(fn, loop=loop)
         if callback is None:
             self._route = None
-            return
+            return None
+        if not callable(callback):
+            raise TypeError(f"on_actions(): the callback must be callable, not {callback!r}")
         if loop is None:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = None
         self._route = (callback, loop)
+        return callback
+
+    def camera(self, name: str, reader: CameraReader | None = None) -> Any:
+        """Read camera `name` with `reader` at each tick of `run` or `start`,
+        replacing the reader it had.
+
+        Called with the reader, it registers it and returns it; called
+        without, it returns a decorator that does::
+
+            robot.camera("scene", camera.read)
+
+            @robot.camera("wrist")
+            def wrist():
+                return wrist_camera.read()
+
+        The reader takes no argument and returns the camera's newest RGB8
+        frame, an array of shape ``(height, width, 3)`` of uint8, or None when
+        it has none this tick. It runs on a thread of the library of its own,
+        one read at a time, and must return within half a period, or its
+        frame is left out of that tick. Its frame is copied as soon as it
+        returns. A reader that raises is logged, and asked again at the next
+        tick.
+
+        Registered before `connect`, the camera is checked as the robot
+        connects, which fails with `UnknownCameraError` for one the model does
+        not declare or the robot does not publish. Registered after, it is
+        checked by `start`. A run already started keeps its readers.
+
+        Raises:
+            ValueError: `name` is empty.
+            TypeError: `reader` is not callable.
+            RuntimeError: The robot is closed while connecting.
+        """
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"camera(): a camera needs a name, got {name!r}")
+        if reader is None:
+
+            def register(fn: R) -> R:
+                self.camera(name, fn)
+                return fn
+
+            return register
+        if not callable(reader):
+            raise TypeError(f"camera(): the reader of {name!r} must be callable, not {reader!r}")
+        with self._lock:
+            self._readers[name] = reader
+            if self._handle is not None:
+                self._give_camera(self._lib, self._handle, name, reader)
+        return reader
+
+    def state(self, reader: StateReader | None = None) -> Any:
+        """Read the robot's state with `reader` at each tick of `run` or
+        `start`, replacing the reader it had.
+
+        Called with the reader, it registers it and returns it, so it also
+        works as a decorator, ``@robot.state``; called without, as
+        ``@robot.state()``, it returns the decorator.
+
+        The reader takes no argument and returns the state, a
+        JSON-serializable mapping, or None when it has none this tick. It runs
+        as a camera's reader does (`camera`).
+
+        Raises:
+            TypeError: `reader` is not callable.
+        """
+        if reader is None:
+
+            def register(fn: R) -> R:
+                self.state(fn)
+                return fn
+
+            return register
+        if not callable(reader):
+            raise TypeError(f"state(): the reader must be callable, not {reader!r}")
+        with self._lock:
+            self._state = reader
+            if self._handle is not None:
+                self._give_state(self._lib, self._handle, reader)
+        return reader
+
+    def set(self, **fields: Any) -> RobotFuture[None]:
+        """Set fields of the model: each as its ``set_<field>`` command, with
+        ``{<field>: value}``, the way a model's inputs are set::
+
+            robot.set(task_description="pick the cube")
+
+        The fields are kept, each replacing the value it had, and set at
+        every `connect`, once the robot joined and before its cameras are
+        published. While connected, those given here are also set now, on the
+        robot's set thread, one call after another in the order they were
+        made: the future ends once the model took them. While not, it ends at
+        once, and they wait for the connect. Cancelling the future cancels the
+        set: it stops waiting at once, and no field after the one on its way
+        is sent; the fields stay kept. A set the robot closes under settles
+        as one while not connected.
+
+        The future fails with:
+            RobotError: The robot's role may not set a field, as for one the
+                model does not have, or the model refused it; the fields after
+                it are not set, and all stay kept, so the next connect fails
+                on it the same way.
+            NotConnectedError: The robot lost its session.
+
+        Raises:
+            TypeError: A value is not JSON-serializable; nothing is kept.
+        """
+        encoded = json.dumps(fields).encode()
+        future: RobotFuture[None] = RobotFuture()
+        # Recorded and queued in one critical section, so the order of the
+        # queue is the order the fields were recorded in, and the model ends
+        # with the value `fields` holds.
+        with self._lock:
+            self._fields.update(fields)
+            if self._handle is not None and fields:
+                self._queue_set(encoded, future)
+                return future
+        future._resolve(None)
+        return future
+
+    def _queue_set(self, encoded: bytes, future: RobotFuture[None]) -> None:
+        """Queue a connected set for the set thread, started if need be;
+        under `_lock`. One thread sends them in the order they were queued."""
+        self._sets.put((encoded, future))
+        if self._set_worker is None:
+            self._set_worker = threading.Thread(
+                target=Robot._send_sets,
+                args=(weakref.ref(self), self._sets),
+                name="reactor-robot-set",
+                daemon=True,
+            )
+            self._set_worker.start()
+
+    def _take_set_worker(self) -> tuple[threading.Thread, queue.SimpleQueue[Any]] | None:
+        """Take the set thread and its queue from the robot, for
+        `_end_set_worker`; under `_lock`. A later set starts another."""
+        if self._set_worker is None:
+            return None
+        taken = (self._set_worker, self._sets)
+        self._set_worker = None
+        self._sets = queue.SimpleQueue()
+        return taken
+
+    @staticmethod
+    def _end_set_worker(taken: tuple[threading.Thread, queue.SimpleQueue[Any]] | None) -> None:
+        """End the set thread `taken`, once the sets queued before are settled,
+        and wait for it; outside `_lock`, which a set takes."""
+        if taken is None:
+            return
+        worker, sets = taken
+        sets.put(_STOP_SETS)
+        if worker is not threading.current_thread():
+            worker.join()
+
+    @staticmethod
+    def _send_sets(robot: weakref.ref[Robot], sets: queue.SimpleQueue[Any]) -> None:
+        """The set thread: each connected set in call order, until
+        `_STOP_SETS`. Holds the robot only while it sends, so a robot no
+        longer used can still be freed."""
+        while True:
+            item = sets.get()
+            if item is _STOP_SETS:
+                return
+            encoded, future = item
+            alive = robot()
+            if alive is None:
+                future._resolve(None)
+                continue
+            alive._run_set(encoded, future)
+            del alive
+
+    def _run_set(self, encoded: bytes, future: RobotFuture[None]) -> None:
+        """Send one connected set and settle its future: on a cancel, the
+        native set is cancelled, and sends no field after the one on its way.
+        One closed meanwhile, or before its turn, settles as a set while not
+        connected does: its fields wait for the next connect."""
+        if future.done():
+            return  # cancelled before its turn
+        try:
+            lib = self._lib
+            pending = ctypes.c_void_p()
+            error = ctypes.c_void_p()
+            with self._lock:
+                handle = self._handle
+                if handle is None:
+                    future._resolve(None)
+                    return
+                status = lib.reactor_robot_set_begin(
+                    ctypes.c_void_p(handle), encoded, ctypes.byref(pending), ctypes.byref(error)
+                )
+            _check(lib, status, error)
+            native = ctypes.c_void_p(pending.value)
+            try:
+                future._on_cancel(lambda: lib.reactor_robot_set_cancel(native))
+                while True:
+                    error = ctypes.c_void_p()
+                    status = lib.reactor_robot_set_wait(
+                        native, ctypes.c_int64(_SET_POLL_MS), ctypes.byref(error)
+                    )
+                    if status != _ffi.ROBOT_PENDING:
+                        break
+                    _check(lib, _ffi.ROBOT_OK, error)
+                    if self._handle != handle:
+                        # Closed while it waits: nothing answers it any more.
+                        lib.reactor_robot_set_cancel(native)
+            finally:
+                future._on_cancel(None)
+                lib.reactor_robot_set_free(native)
+            if status == _ffi.ROBOT_CANCELLED:
+                _check(lib, _ffi.ROBOT_OK, error)
+                # Cancelled by its caller, it is cancelled already; by a close,
+                # its fields wait for the next connect.
+                future._resolve(None)
+                return
+            _check(lib, status, error)
+            future._resolve(None)
+        except Exception as error:
+            future._fail(error)
+
+    @property
+    def fields(self) -> dict[str, Any]:
+        """The fields given to `set`, each with its newest value: what every
+        connect sets."""
+        with self._lock:
+            return dict(self._fields)
+
+    def start(self, hz: float | None = None) -> None:
+        """Start the robot's loop on a thread of the library, and return at
+        once.
+
+        At `hz` ticks a second (default: the `hz` the robot was built with, or
+        else the rate the model states), each tick stamps one capture, reads
+        every camera and the state into it in parallel with their readers,
+        each within half a period, and sends it as `send` does. The ticks
+        never drift: a late one never pushes the next, and those the loop fell
+        a whole period behind on are skipped. The actions reach `on_actions`.
+        It runs until `stop` or `close`.
+
+        Raises:
+            InvalidArgumentError: `hz` is not above zero, the model states no
+                rate and none was given, there is no reader, or a run already
+                runs.
+            UnknownCameraError: A reader of a camera the robot did not publish.
+            NotConnectedError: The robot lost its session.
+            RuntimeError: The robot is closed or not connected.
+        """
+        rate = _check_hz(hz) if hz is not None else self._hz
+        lib = self._lib
+        error = ctypes.c_void_p()
+        with self._lock:
+            handle = self._require_handle("start()")
+            status = lib.reactor_robot_start(
+                ctypes.c_void_p(handle), ctypes.c_double(rate or 0.0), ctypes.byref(error)
+            )
+        _check(lib, status, error)
+
+    def stop(self) -> None:
+        """Stop the robot's loop, if it runs, without waiting: no tick fires
+        after the one in flight. Safe from any thread, and from a signal
+        handler's thread; does nothing on a robot closed or not running."""
+        with self._lock:
+            if self._handle is not None:
+                self._lib.reactor_robot_stop(ctypes.c_void_p(self._handle))
+
+    @property
+    def run_stats(self) -> RunStats | None:
+        """What the robot's newest run did so far; None before it ever ran,
+        and once the robot is closed."""
+        lib = self._lib
+        out = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        with self._lock:
+            if self._handle is None:
+                return None
+            status = lib.reactor_robot_run_stats(
+                ctypes.c_void_p(self._handle), ctypes.byref(out), ctypes.byref(error)
+            )
+        _check(lib, status, error)
+        try:
+            raw = json.loads(ctypes.string_at(out.value).decode())
+        finally:
+            lib.reactor_free_string(out)
+        return None if raw is None else RunStats._from_json(raw)
+
+    def run(self, hz: float | None = None) -> RunStats | None:
+        """Run the robot's loop as `start` does, and block until it ends; return
+        what it did.
+
+        A robot not connected yet is connected first, and closed on the way
+        out. Meanwhile this thread runs the actions callbacks, as `dispatch`
+        does, for a callback set without an event loop. The run ends with
+        `stop` from another thread, `close`, or Ctrl-C, which stops it and is
+        raised again once it stopped. From async code, use `start` and `stop`.
+
+        Returns:
+            What the run did, or None when the robot was closed before it
+            could tell.
+
+        Raises:
+            The errors of `connect` and `start`, and KeyboardInterrupt.
+        """
+        opened = self._handle is None
+        # Kept, so Ctrl-C while it connects cancels it: a connect that goes on
+        # could attach a session after run() is gone.
+        connecting = self.connect() if opened else None
+        stats: RunStats | None = None
+        try:
+            if connecting is not None:
+                connecting.result()
+            self.start(hz)
+            while True:
+                current = self.run_stats
+                if current is None:
+                    return stats
+                stats = current
+                if self._run_exited():
+                    # Read again once the loop left its last tick: its
+                    # counters are final only now.
+                    return self.run_stats or stats
+                self.dispatch(timeout=_RUN_POLL_S)
+        except KeyboardInterrupt:
+            if connecting is not None:
+                connecting.cancel()
+            self.stop()
+            raise
+        finally:
+            if opened:
+                self.close()
+
+    def _run_exited(self) -> bool:
+        """Whether the robot's newest run has ended: its loop left its last
+        tick, not only was asked to stop. True once the robot is closed."""
+        lib = self._lib
+        error = ctypes.c_void_p()
+        with self._lock:
+            if self._handle is None:
+                return True
+            status = lib.reactor_robot_run_wait(
+                ctypes.c_void_p(self._handle), ctypes.c_int64(0), ctypes.byref(error)
+            )
+        if status == _ffi.ROBOT_PENDING:
+            _check(lib, _ffi.ROBOT_OK, error)
+            return False
+        _check(lib, status, error)
+        return True
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
         """Run the actions callbacks waiting for a thread, on this one.
@@ -1690,18 +2344,22 @@ class Robot:
         """Disconnect and release the robot, or cancel its connect. Idempotent;
         the robot may connect again after.
 
-        Blocks while an actions delivery in flight returns, then while the
-        session ends. Actions queued for `dispatch()` or an event loop and not
-        run yet never run. Captures still open stay usable only to `close()`.
+        Stops the run, if one runs. Blocks while an actions delivery or a read
+        in flight returns, then while the session ends. Actions queued for
+        `dispatch()` or an event loop and not run yet never run. Captures still
+        open stay usable only to `close()`.
         """
         with self._lock:
             handle, self._handle = self._handle, None
             # A connect still running sees it is no longer this robot's, and
             # releases only what it connected itself.
             connecting, self._connecting = self._connecting, None
+            # Ended below, once the sets queued before it are settled.
+            worker = self._take_set_worker()
         if connecting is not None:
             connecting.cancel()
         if handle is None:
+            self._end_set_worker(worker)
             return
         # Actions queued for a thread or a loop and not run yet are dropped;
         # a callback already running finishes.
@@ -1711,10 +2369,8 @@ class Robot:
                 self._pending.get_nowait()
             except queue.Empty:
                 break
-        if self._lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
-            # The library may still call it: keep it alive for good.
-            _WEDGED.extend((self._trampoline, self._settle_trampoline))
-            _log.warning("robot closed while an actions delivery was still running")
+        self._release(self._lib, handle)
+        self._end_set_worker(worker)
         # The library hands back no outcome once destroyed: the waits still
         # open end here.
         with self._waiting_lock:

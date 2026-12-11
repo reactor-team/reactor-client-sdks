@@ -372,6 +372,17 @@ ROBOT_EPISODE_RUN_FUNCTIONS = (
     "reactor_episode_run_free",
     "reactor_robot_episode_steps",
     "reactor_robot_episode_record",
+    "reactor_robot_camera",
+    "reactor_robot_state",
+    "reactor_robot_set",
+    "reactor_robot_set_begin",
+    "reactor_robot_set_wait",
+    "reactor_robot_set_cancel",
+    "reactor_robot_set_free",
+    "reactor_robot_start",
+    "reactor_robot_stop",
+    "reactor_robot_run_stats",
+    "reactor_robot_run_wait",
 )
 
 #: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_ffi.h).
@@ -553,6 +564,60 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
         ctypes.c_uint64,  # episode_id
         ctypes.c_char_p,  # dir
         ctypes.POINTER(ctypes.c_void_p),  # recording_json_out (free with reactor_free_string)
+        error_out,
+    ]
+    lib.reactor_robot_camera.restype = ctypes.c_int
+    lib.reactor_robot_camera.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_char_p,  # name
+        ctypes.c_void_p,  # callback (ROBOT_READ_FRAME_FN)
+        ctypes.c_void_p,  # user_data
+        error_out,
+    ]
+    lib.reactor_robot_state.restype = ctypes.c_int
+    lib.reactor_robot_state.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_void_p,  # callback (ROBOT_READ_STATE_FN)
+        ctypes.c_void_p,  # user_data
+        error_out,
+    ]
+    lib.reactor_robot_set.restype = ctypes.c_int
+    lib.reactor_robot_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p, error_out]
+    lib.reactor_robot_set_begin.restype = ctypes.c_int
+    lib.reactor_robot_set_begin.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_char_p,  # fields_json
+        ctypes.POINTER(ctypes.c_void_p),  # set_out (free with reactor_robot_set_free)
+        error_out,
+    ]
+    lib.reactor_robot_set_wait.restype = ctypes.c_int
+    lib.reactor_robot_set_wait.argtypes = [
+        ctypes.c_void_p,  # set
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
+        error_out,
+    ]
+    lib.reactor_robot_set_cancel.restype = None
+    lib.reactor_robot_set_cancel.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_set_free.restype = None
+    lib.reactor_robot_set_free.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_start.restype = ctypes.c_int
+    lib.reactor_robot_start.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_double,  # hz (0 = the model's rate)
+        error_out,
+    ]
+    lib.reactor_robot_stop.restype = ctypes.c_int
+    lib.reactor_robot_stop.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_run_stats.restype = ctypes.c_int
+    lib.reactor_robot_run_stats.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.POINTER(ctypes.c_void_p),  # stats_json_out (free with reactor_free_string)
+        error_out,
+    ]
+    lib.reactor_robot_run_wait.restype = ctypes.c_int
+    lib.reactor_robot_run_wait.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
         error_out,
     ]
 
@@ -944,6 +1009,33 @@ class ReactorPendingOutcome(ctypes.Structure):
 
 # (const ReactorPendingOutcome*, void*) -> void
 ROBOT_ON_PENDING_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorPendingOutcome), ctypes.c_void_p)
+
+
+class ReactorRobotFrame(ctypes.Structure):
+    """A camera frame a reader set with `reactor_robot_camera` hands back.
+
+    `data` stays the reader's own; the library copies it as soon as the reader
+    returns.
+    """
+
+    _fields_ = [
+        ("format", ctypes.c_uint32),  # PIXEL_FORMAT_*
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("data", ctypes.c_void_p),  # width * height * 3 bytes in RGB8
+        ("len", ctypes.c_size_t),
+    ]
+
+
+# (ReactorRobotFrame*, void*) -> int: 1 = a frame, 0 = none this tick, < 0 = failed
+ROBOT_READ_FRAME_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.POINTER(ReactorRobotFrame), ctypes.c_void_p
+)
+
+# (const char** state_json_out, void*) -> int: 1 = a state, 0 = none, < 0 = failed
+ROBOT_READ_STATE_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p
+)
 
 
 class ReactorViewFrame(ctypes.Structure):

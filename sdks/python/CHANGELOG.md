@@ -9,6 +9,19 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`reactor_robot.Robot` runs the robot's loop.** `robot.camera(name, reader)`
+  and `robot.state(reader)` register what to read, as calls or decorators, and
+  `robot.run()` (or `start()` and `stop()`) ticks at `hz` without drift, one
+  stamp per tick, every reader in parallel within half a period; Ctrl-C stops it.
+  `Robot(model, hz=..., cameras={...}, state=..., on_actions=...)` does it all in
+  one call, and `@robot.on_actions` works as a decorator. A camera with a reader
+  that the model does not declare, or the robot does not publish, fails
+  `connect()` with `UnknownCameraError`. `run_stats` tells what the run did.
+- **`robot.set(**fields)`** sets the model's fields with their `set_<field>`
+  commands at every connect, and at once while connected.
+
 ## [1.15.0] - 2026-11-19
 
 ### Added
