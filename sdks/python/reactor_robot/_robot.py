@@ -16,7 +16,7 @@ import queue
 import threading
 import weakref
 from collections.abc import Callable, Coroutine, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from reactor_sdk import _ffi
@@ -197,6 +197,46 @@ class Episode:
     task: str | None
     seed: int | None
     metadata: dict[str, Any]
+    _robot: Robot | None = field(default=None, repr=False, compare=False)
+
+    def run(self, max_steps: int | None = None) -> EpisodeSummary:
+        """Run this episode until it ends, and return how it turned out.
+
+        The same as ``robot.run_episode(self, max_steps)``.
+
+        Raises:
+            RuntimeError: The episode was not started by a `Robot`.
+        """
+        if self._robot is None:
+            raise RuntimeError("run(): the episode was not started by a Robot")
+        return self._robot.run_episode(self, max_steps)
+
+
+@dataclass(frozen=True)
+class EpisodeSummary:
+    """How an episode a robot ran turned out: one per episode of
+    `Robot.run_episodes`.
+
+    Attributes:
+        episode: The episode.
+        result: How it turned out, as the model announced it: ``success``,
+            ``failure`` or ``aborted``.
+        steps: How many steps the policy ran in it, as the model counted them.
+            May exceed the ``max_steps`` it ran for by the steps already on
+            their way when the robot ended it.
+        duration_ms: Milliseconds from its start to its end, on the runtime's
+            clock.
+        reached_max_steps: Whether this run ended it on its ``max_steps``-th
+            chunk, rather than the model, another client or another run of
+            the same episode; of several runs of one episode, only the one
+            whose ``end_episode`` ended it says so.
+    """
+
+    episode: Episode
+    result: str
+    steps: int
+    duration_ms: float
+    reached_max_steps: bool
 
 
 class EpisodeScope:
@@ -763,7 +803,112 @@ class Robot:
             task=task,
             seed=seed,
             metadata=dict(metadata) if metadata is not None else {},
+            _robot=self,
         )
+
+    def run_episode(self, episode: Episode, max_steps: int | None = None) -> EpisodeSummary:
+        """Run `episode` until it ends, and return how it turned out.
+
+        It ends by the model (its step limit, a reset), by another client (an
+        operator declaring success or failure), or by the robot: once the
+        robot handed on `max_steps` chunks of it, it ends it with
+        `end_episode`, which the model reports as aborted. With `max_steps`
+        None, only the model or another client ends it. An episode that
+        already ended, if it is the newest that did, returns at once.
+
+        Blocks until then, without holding the robot: captures sent from
+        another thread, or from the actions callback on an event loop, are
+        what make the policy step meanwhile. A callback run with `dispatch`
+        needs another thread to call it. From async code, run it with
+        `asyncio.to_thread`. `close()` from another thread ends the wait with
+        `NotConnectedError`.
+
+        Args:
+            episode: The episode, as `start_episode` returned it.
+            max_steps: The most chunks of it to hand on before ending it; 0 or
+                more, or None for no limit of the robot's own.
+
+        Raises:
+            InvalidArgumentError: `episode` neither runs nor is the newest that
+                ended, or `max_steps` is negative.
+            NotConnectedError: The robot is not connected, or lost its session
+                before the episode ended.
+            RobotError: Ending it at `max_steps` failed, or the library
+                predates episode runs.
+            RuntimeError: The robot is closed.
+        """
+        if not _ffi.has_robot_episode_runs(self._lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                "run_episode() needs a newer libreactor_ffi than the one loaded",
+            )
+        if max_steps is not None and max_steps < 0:
+            raise InvalidArgumentError(
+                _ffi.ROBOT_INVALID_ARGUMENT, f"max_steps must be 0 or more, got {max_steps}"
+            )
+        lib = self._lib
+        with self._lock:
+            handle = self._require_handle("run_episode()")
+            run = lib.reactor_robot_episode_run(
+                ctypes.c_void_p(handle),
+                ctypes.c_uint64(episode.id),
+                ctypes.c_int64(-1 if max_steps is None else max_steps),
+            )
+        if not run:
+            raise RobotError(_ffi.ROBOT_CORE_ERROR, "could not run the episode")
+        result = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        try:
+            status = lib.reactor_episode_run_wait(
+                ctypes.c_void_p(run), ctypes.byref(result), ctypes.byref(error)
+            )
+        finally:
+            lib.reactor_episode_run_free(ctypes.c_void_p(run))
+        _check(lib, status, error)
+        try:
+            raw = json.loads(ctypes.string_at(result.value).decode())
+        finally:
+            lib.reactor_free_string(result)
+        return EpisodeSummary(
+            episode=episode,
+            result=str(raw["result"]),
+            steps=int(raw["steps"]),
+            duration_ms=float(raw["duration_ms"]),
+            reached_max_steps=bool(raw["reached_max_steps"]),
+        )
+
+    def run_episodes(
+        self,
+        task: str | None,
+        count: int,
+        before_each: Callable[[int], object] | None = None,
+        max_steps: int | None = None,
+    ) -> list[EpisodeSummary]:
+        """Run `count` episodes of `task` in a row, and return how each turned
+        out, in order: for an evaluation::
+
+            results = robot.run_episodes("pick the cube", 10, reset_scene, max_steps=200)
+            print(sum(r.result == "success" for r in results), "of", len(results))
+
+        Before each, `before_each` is called with its index, from 0, to set
+        the scene; the episode starts once it returns. Each then runs as
+        `run_episode` runs it, for at most `max_steps` steps.
+
+        Raises:
+            ValueError: `count` is negative.
+            Exception: The first error of `before_each`, `start_episode` or
+                `run_episode`; the episodes after it are not run, and one
+                `before_each` interrupted is never started.
+        """
+        if count < 0:
+            raise ValueError(f"run_episodes(): count must be 0 or more, got {count}")
+        results: list[EpisodeSummary] = []
+        for index in range(count):
+            if before_each is not None:
+                before_each(index)
+            episode = self.start_episode(task=task)
+            results.append(self.run_episode(episode, max_steps))
+        return results
 
     def end_episode(self, episode: Episode | int, *, aborted: bool = False) -> bool:
         """End `episode`, as aborted when the attempt was given up, if it

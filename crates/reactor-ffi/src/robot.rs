@@ -239,7 +239,10 @@ fn send_failure(error: SendError) -> Failure {
 fn episode_failure(error: EpisodeError) -> Failure {
     use reactor_robot::CommandError;
     let status = match error {
-        EpisodeError::Command(CommandError::NotConnected) => REACTOR_ROBOT_NOT_CONNECTED,
+        EpisodeError::Command(CommandError::NotConnected) | EpisodeError::Disconnected { .. } => {
+            REACTOR_ROBOT_NOT_CONNECTED
+        }
+        EpisodeError::NotRunning { .. } => REACTOR_ROBOT_INVALID_ARGUMENT,
         _ => REACTOR_ROBOT_CORE_ERROR,
     };
     (status, error.to_string())
@@ -282,6 +285,10 @@ pub fn connect_with_media(
     });
     let reactor = robot.reactor().clone();
     spawn_tracked(&tasks, async move { reactor.run_ice_flush().await });
+    // The robot's background work, such as ending an episode a dropped run
+    // left running, runs with the handle's other tasks and stops with them.
+    let spawned = Arc::clone(&tasks);
+    robot.set_spawner(Arc::new(move |future| spawn_tracked(&spawned, future)));
 
     let handle = Box::new(ReactorRobot {
         robot,
@@ -781,6 +788,127 @@ pub unsafe extern "C" fn reactor_robot_end_episode(
     match result {
         Ok(()) => REACTOR_ROBOT_OK,
         Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// An episode of a robot to run until it ends, from
+/// [`reactor_robot_episode_run`].
+///
+/// It holds the robot on its own, so waiting on it with
+/// [`reactor_episode_run_wait`] needs no lock on the [`ReactorRobot`] handle:
+/// the host goes on sending captures from another thread meanwhile, and a
+/// [`reactor_robot_destroy`] ends the wait.
+pub struct ReactorEpisodeRun {
+    robot: Arc<Robot>,
+    episode_id: u64,
+    max_steps: Option<u64>,
+}
+
+/// What [`reactor_episode_run_wait`] reports of an episode, as JSON.
+#[derive(serde::Serialize)]
+struct EpisodeSummaryJson<'a> {
+    episode_id: u64,
+    result: &'a str,
+    steps: u64,
+    duration_ms: f64,
+    reached_max_steps: bool,
+}
+
+/// Prepare to run episode `episode_id` of `robot` until it ends, for at most
+/// `max_steps` steps when it is 0 or more, or with no limit of the robot's
+/// own when it is negative. Nothing is sent until
+/// [`reactor_episode_run_wait`].
+///
+/// Returns null when `robot` is null. Release the run with
+/// [`reactor_episode_run_free`]; it may outlive the robot.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_episode_run(
+    robot: *mut ReactorRobot,
+    episode_id: u64,
+    max_steps: i64,
+) -> *mut ReactorEpisodeRun {
+    let Some(robot) = robot.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(ReactorEpisodeRun {
+        robot: Arc::clone(&robot.robot),
+        episode_id,
+        max_steps: u64::try_from(max_steps).ok(),
+    }))
+}
+
+/// Run the episode of `run` until it ends, and store how it turned out in
+/// `*result_json_out`, a JSON object the caller releases with
+/// [`reactor_free_string`](crate::reactor_free_string): `episode_id`,
+/// `result` (as the model announced it), `steps` (as the model counted
+/// them), `duration_ms` and `reached_max_steps`.
+///
+/// The episode ends by the model, another client, or the robot: once the
+/// actions callback returned from the episode's `max_steps`-th chunk, the
+/// robot ends it with `end_episode`, not as aborted. Captures the host sends
+/// meanwhile are what make the policy step. An episode that already ended,
+/// if it is the newest that did, returns at once.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `run` or `result_json_out`,
+/// or an episode that neither runs nor is the newest that ended.
+/// `REACTOR_ROBOT_NOT_CONNECTED` when the robot is not connected or loses its
+/// session first, as [`reactor_robot_destroy`] makes it.
+/// `REACTOR_ROBOT_CORE_ERROR` when ending it at `max_steps` failed.
+/// `*result_json_out` is untouched on error.
+///
+/// # Safety
+///
+/// `run` must be null or a live run, not waited on by another thread.
+/// `result_json_out` and `error_out` must be null or writable. Must not be
+/// called from a thread of this library's async runtime, nor from inside a
+/// callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_episode_run_wait(
+    run: *mut ReactorEpisodeRun,
+    result_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let run = run.as_ref().ok_or_else(|| invalid("run is null"))?;
+        if result_json_out.is_null() {
+            return Err(invalid("result_json_out is null"));
+        }
+        let result = runtime()
+            .block_on(run.robot.run_episode(run.episode_id, run.max_steps))
+            .map_err(episode_failure)?;
+        let json = serde_json::to_string(&EpisodeSummaryJson {
+            episode_id: result.episode.id,
+            result: &result.result,
+            steps: result.steps,
+            duration_ms: result.duration_ms,
+            reached_max_steps: result.reached_max_steps,
+        })
+        .expect("an episode result serializes");
+        *result_json_out = CString::new(json).expect("JSON has no NUL").into_raw();
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Release a run. Null is accepted.
+///
+/// # Safety
+///
+/// `run` must be null or a live run, not in use on another thread, and must
+/// not be used again.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_episode_run_free(run: *mut ReactorEpisodeRun) {
+    if !run.is_null() {
+        drop(Box::from_raw(run));
     }
 }
 

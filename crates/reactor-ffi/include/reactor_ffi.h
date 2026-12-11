@@ -1291,8 +1291,9 @@ void reactor_push_audio_frame(
  * returns 0 — the same teardown rule as reactor_destroy().
  */
 
-typedef struct ReactorRobot   ReactorRobot;
-typedef struct ReactorCapture ReactorCapture;
+typedef struct ReactorRobot      ReactorRobot;
+typedef struct ReactorCapture    ReactorCapture;
+typedef struct ReactorEpisodeRun ReactorEpisodeRun;
 
 #define REACTOR_ROBOT_OK               0
 /* A null pointer, a string that is not UTF-8, JSON that does not parse, a
@@ -1454,6 +1455,40 @@ int reactor_robot_start_episode(ReactorRobot *robot, const char *start_json, uin
  * Do not call from inside a callback of this library.
  */
 int reactor_robot_end_episode(ReactorRobot *robot, uint64_t episode_id, int aborted, int *ended_out, char **error_out);
+
+/*
+ * Prepare to run episode episode_id of robot until it ends, for at most
+ * max_steps steps when it is 0 or more, or with no limit of the robot's own
+ * when it is negative.  Nothing is sent until reactor_episode_run_wait().
+ * NULL when robot is NULL.  The run holds the robot on its own: wait on it
+ * with no lock on the robot handle, and release it with
+ * reactor_episode_run_free(); it may outlive the robot.
+ */
+ReactorEpisodeRun *reactor_robot_episode_run(ReactorRobot *robot, uint64_t episode_id, int64_t max_steps);
+
+/*
+ * Run the episode until it ends, and store how it turned out in
+ * *result_json_out, a JSON object to release with reactor_free_string():
+ * episode_id, result (as the model announced it), steps (as the model
+ * counted them), duration_ms and reached_max_steps.  It ends by the model,
+ * another client, or the robot: once the actions callback returned from the
+ * episode's max_steps-th chunk, the robot ends it with end_episode, not as
+ * aborted.  Of several runs of one episode, only the first to reach its
+ * max_steps sends end_episode, and only it reports reached_max_steps, when
+ * that command ended the episode.  Captures sent meanwhile, from another thread, are what make the
+ * policy step.  An episode that already ended, if it is the newest that did,
+ * returns at once.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL run or result_json_out, or an
+ * episode that neither runs nor is the newest that ended;
+ * REACTOR_ROBOT_NOT_CONNECTED when the robot is not connected or loses its
+ * session first (reactor_robot_destroy() ends the wait so);
+ * REACTOR_ROBOT_CORE_ERROR when ending it at max_steps failed.
+ * Do not call from inside a callback of this library.
+ */
+int reactor_episode_run_wait(ReactorEpisodeRun *run, char **result_json_out, char **error_out);
+
+/* Release a run.  NULL is accepted. */
+void reactor_episode_run_free(ReactorEpisodeRun *run);
 
 /*
  * Disconnect and release a robot.  Blocks while a callback in flight returns,

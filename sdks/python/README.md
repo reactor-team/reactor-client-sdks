@@ -494,6 +494,24 @@ with robot.episode(task="pick the cube", seed=7, metadata={"scene": "a"}) as ep:
 - `robot.start_episode(...)` and `robot.end_episode(ep, aborted=...)` do the same
   without a block.
 
+For an evaluation, `ep.run(max_steps)` runs an episode until it ends, and
+`run_episodes` runs a number of them in a row, with a hook before each to set
+the scene, and returns one `EpisodeSummary` per episode:
+
+```python
+results = robot.run_episodes("pick the cube", 10, before_each=reset_scene, max_steps=200)
+for r in results:
+    print(r.episode.id, r.result, r.steps, r.duration_ms, r.reached_max_steps)
+```
+
+- An episode ends by the model (its step limit, a reset), by another client (an
+  operator declaring `success` or `failure`), or by the robot once it handed on
+  `max_steps` chunks of it, which the model reports as `aborted`. `result`,
+  `steps` and `duration_ms` are the model's.
+- The run blocks without holding the robot: keep sending captures from another
+  thread, or from an actions callback on an event loop, since they are what make
+  the policy step. From async code, use `asyncio.to_thread`.
+
 An `Operator` joins the session a robot started, by its id, and watches what the
 model shows. A model shows each camera it reads on an output of its own, the
 camera's view, `<camera>_view`:

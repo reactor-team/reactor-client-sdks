@@ -31,7 +31,9 @@ use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::RobotConfig;
-use crate::episode::{self, Episode, EpisodeEnded, EpisodeError, EpisodeStart};
+use crate::episode::{
+    self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
+};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
@@ -79,6 +81,8 @@ pub struct Robot {
     status: StatusDelivery,
     /// The clock offset last reported to the model, while connected.
     clock_offset: Mutex<OffsetSlot>,
+    /// Runs the robot's background work on the host's executor, once set.
+    spawner: Mutex<Option<Spawner>>,
 }
 
 /// The clock offset of the current connection, and which connection that is.
@@ -115,6 +119,7 @@ impl Robot {
             joined: Mutex::new(None),
             status,
             clock_offset: Mutex::default(),
+            spawner: Mutex::default(),
         }
     }
 
@@ -405,6 +410,84 @@ impl Robot {
     ) -> Result<Option<EpisodeEnded>, EpisodeError> {
         let tracker = self.actions.episodes();
         episode::end(&self.reactor, self.joined(), tracker, id, aborted).await
+    }
+
+    /// Sets how the robot runs background work on the host's executor.
+    ///
+    /// The robot has no executor of its own. With one set, a
+    /// [`Robot::run_episode`] that took on the close of its episode at its
+    /// `max_steps`, and is dropped before that `end_episode` completes, or
+    /// whose `end_episode` failed, still ends the episode: one more
+    /// `end_episode` runs in the background. Without one, the episode is
+    /// left running, and the caller ends it.
+    pub fn set_spawner(&self, spawner: Spawner) {
+        *self.spawner.lock().unwrap() = Some(spawner);
+    }
+
+    /// Runs episode `id` until it ends, and returns how it turned out.
+    ///
+    /// It ends by the model (its step limit, a reset), by another client, or
+    /// by the robot: once [`Robot::on_actions`] returned from its
+    /// `max_steps`-th chunk of the episode, the robot ends it with
+    /// `end_episode`, not as aborted. With `max_steps` `None`, only the model
+    /// or another client ends it. An episode that already ended, if it is the
+    /// newest that did, returns at once.
+    ///
+    /// The robot keeps doing what it does meanwhile: captures sent from
+    /// elsewhere are what make the policy step.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::NotRunning`] when episode `id` is neither running nor
+    /// the newest that ended. [`EpisodeError::Disconnected`] when the robot
+    /// is not connected, or loses its session before the episode ends. The
+    /// errors of [`Robot::end_episode`] when ending it at `max_steps` fails;
+    /// with a spawner set ([`Robot::set_spawner`]), one more `end_episode`
+    /// then runs in the background, as it does when the run is dropped first.
+    pub async fn run_episode(
+        &self,
+        id: u64,
+        max_steps: Option<u64>,
+    ) -> Result<EpisodeSummary, EpisodeError> {
+        let tracker = self.actions.episodes();
+        let spawner = self.spawner.lock().unwrap().clone();
+        episode::run(
+            &self.reactor,
+            self.joined(),
+            tracker,
+            id,
+            max_steps,
+            spawner,
+        )
+        .await
+    }
+
+    /// Runs `count` episodes in a row, each started with `start`, and
+    /// returns how each turned out, in order: for an evaluation.
+    ///
+    /// Before each, `before_each` is called with its index, from 0, to set
+    /// the scene; it runs on the caller's task, so the episode starts once it
+    /// returns. Each episode then runs as [`Robot::run_episode`] runs it, for
+    /// at most `max_steps` steps.
+    ///
+    /// # Errors
+    ///
+    /// The first error of [`Robot::start_episode`] or
+    /// [`Robot::run_episode`]; the episodes after it are not run.
+    pub async fn run_episodes(
+        &self,
+        start: &EpisodeStart,
+        count: usize,
+        mut before_each: impl FnMut(usize),
+        max_steps: Option<u64>,
+    ) -> Result<Vec<EpisodeSummary>, EpisodeError> {
+        let mut results = Vec::with_capacity(count);
+        for index in 0..count {
+            before_each(index);
+            let episode = self.start_episode(start).await?;
+            results.push(self.run_episode(episode.id, max_steps).await?);
+        }
+        Ok(results)
     }
 
     /// The episode running, as the robot last heard from the model; `None`

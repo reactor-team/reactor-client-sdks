@@ -26,6 +26,12 @@ ends it as aborted, and no chunk of another episode reaches the callback::
     with robot.episode(task="pick the cube", seed=7) as ep:
         ...
 
+For an evaluation, `run_episodes` runs a number of episodes in a row, each
+until the model, an operator or its own step limit ends it, and returns how
+each turned out::
+
+    results = robot.run_episodes("pick the cube", 10, reset_scene, max_steps=200)
+
 An `Operator` joins the session a robot started and watches what the model
 shows: a camera by its name, which resumes the camera's view
 (``<camera>_view``), or any other output. Everything else stays paused::
@@ -46,6 +52,7 @@ from ._robot import (
     Capture,
     Episode,
     EpisodeScope,
+    EpisodeSummary,
     InvalidArgumentError,
     MediaReceived,
     NotConnectedError,
@@ -64,6 +71,7 @@ __all__ = [
     "Capture",
     "Actions",
     "Episode",
+    "EpisodeSummary",
     "EpisodeScope",
     "MediaReceived",
     "now_us",
