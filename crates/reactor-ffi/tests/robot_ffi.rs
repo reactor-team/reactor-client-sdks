@@ -38,9 +38,11 @@ use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_ffi::robot::{
-    connect_with_deps, connect_with_media, MediaReceived, REACTOR_PIXEL_FORMAT_RGB8,
-    REACTOR_ROBOT_CANCELLED, REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED,
-    REACTOR_ROBOT_OK, REACTOR_ROBOT_PENDING, REACTOR_ROBOT_UNKNOWN_CAMERA,
+    connect_with_deps, connect_with_media, MediaReceived, REACTOR_PENDING_ACTIONS,
+    REACTOR_PENDING_DISCONNECTED, REACTOR_PENDING_FAILED, REACTOR_PENDING_OTHER_EPISODE,
+    REACTOR_PENDING_SKIPPED, REACTOR_PIXEL_FORMAT_RGB8, REACTOR_ROBOT_CANCELLED,
+    REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK,
+    REACTOR_ROBOT_PENDING, REACTOR_ROBOT_UNKNOWN_CAMERA,
 };
 use reactor_ffi::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
@@ -50,8 +52,9 @@ use reactor_ffi::{
     reactor_robot_connect_wait, reactor_robot_destroy, reactor_robot_end_episode,
     reactor_robot_episode_record, reactor_robot_episode_run, reactor_robot_episode_steps,
     reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_send,
-    reactor_robot_session_id, reactor_robot_start_episode, ReactorEpisodeRun, ReactorRobot,
-    ReactorRobotActions, ReactorRobotConnect,
+    reactor_robot_send_pending, reactor_robot_session_id, reactor_robot_start_episode,
+    ReactorEpisodeRun, ReactorPendingOutcome, ReactorRobot, ReactorRobotActions,
+    ReactorRobotConnect,
 };
 use reactor_robot::RobotConfig;
 use serde_json::{json, Value};
@@ -1343,5 +1346,157 @@ fn a_null_connect_or_robot_out_is_refused() {
         assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
         assert!(take_message(error).contains("robot_out is null"));
         reactor_robot_connect_free(connect);
+    }
+}
+
+/// What a capture's `on_done` was handed, copied out of the callback.
+#[derive(Debug, Clone, PartialEq)]
+struct Outcome {
+    capture_time_us: i64,
+    outcome: c_int,
+    actions_capture_time_us: Option<i64>,
+    answered_capture_time_us: i64,
+    step: u64,
+    episode_id: u64,
+    message: String,
+}
+
+unsafe extern "C" fn record_outcome(raw: *const ReactorPendingOutcome, user_data: *mut c_void) {
+    let outcomes = &*(user_data as *const Mutex<Vec<Outcome>>);
+    let raw = &*raw;
+    outcomes.lock().unwrap().push(Outcome {
+        capture_time_us: raw.capture_time_us,
+        outcome: raw.outcome,
+        actions_capture_time_us: raw.actions.as_ref().map(|a| a.capture_time_us),
+        answered_capture_time_us: raw.answered_capture_time_us,
+        step: raw.step,
+        episode_id: raw.episode_id,
+        message: CStr::from_ptr(raw.message).to_str().unwrap().to_owned(),
+    });
+}
+
+/// Sends an empty capture with `reactor_robot_send_pending`, its outcome
+/// recorded in `outcomes`, and returns its stamp.
+unsafe fn send_pending(robot: *mut ReactorRobot, outcomes: &Mutex<Vec<Outcome>>) -> i64 {
+    let capture = reactor_robot_capture_begin(robot);
+    let stamp = reactor_capture_time_us(capture);
+    let mut error = ptr::null_mut();
+    assert_eq!(
+        reactor_robot_send_pending(
+            robot,
+            capture,
+            Some(record_outcome),
+            outcomes as *const _ as *mut c_void,
+            &mut error,
+        ),
+        REACTOR_ROBOT_OK
+    );
+    stamp
+}
+
+fn outcome_of(outcomes: &Mutex<Vec<Outcome>>, stamp: i64) -> Outcome {
+    wait_for("the capture's outcome", || {
+        outcomes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|o| o.capture_time_us == stamp)
+    });
+    let outcomes = outcomes.lock().unwrap();
+    let mine: Vec<_> = outcomes
+        .iter()
+        .filter(|o| o.capture_time_us == stamp)
+        .collect();
+    assert_eq!(mine.len(), 1, "on_done is called once per capture");
+    mine[0].clone()
+}
+
+#[test]
+fn each_capture_sent_pending_gets_its_native_outcome_through_the_c_abi() {
+    let (robot, transport) = connected();
+    // Leaked: the library may hold it until destroy returns.
+    let outcomes: &'static Mutex<Vec<Outcome>> = Box::leak(Box::default());
+    unsafe {
+        // The model answers the newer of two captures: the older is skipped.
+        let older = send_pending(robot, outcomes);
+        thread::sleep(Duration::from_millis(1));
+        let answered = send_pending(robot, outcomes);
+        let mut message = actions(1);
+        message["data"]["capture_time_us"] = json!(answered);
+        transport.broadcast(message);
+        let got = outcome_of(outcomes, answered);
+        assert_eq!(got.outcome, REACTOR_PENDING_ACTIONS);
+        assert_eq!(got.actions_capture_time_us, Some(answered));
+        assert_eq!(got.message, "");
+        let got = outcome_of(outcomes, older);
+        assert_eq!(got.outcome, REACTOR_PENDING_SKIPPED);
+        assert_eq!(got.answered_capture_time_us, answered);
+        assert_eq!(got.actions_capture_time_us, None);
+
+        // The policy fails on a capture's step.
+        let failed = send_pending(robot, outcomes);
+        transport.broadcast(json!({"type": "actions_failed", "data": {
+            "step": 2, "capture_time_us": failed, "reason": "boom",
+        }}));
+        let got = outcome_of(outcomes, failed);
+        assert_eq!(got.outcome, REACTOR_PENDING_FAILED);
+        assert_eq!(got.step, 2);
+        assert_eq!(got.message, "boom");
+
+        // A chunk of an episode other than the one running is dropped.
+        transport.broadcast(json!({"type": "episode_started", "data": {
+            "episode_id": 1, "task": null, "seed": null, "metadata": {},
+        }}));
+        let other = send_pending(robot, outcomes);
+        let mut message = actions(3);
+        message["data"]["capture_time_us"] = json!(other);
+        message["data"]["episode_id"] = json!(7);
+        transport.broadcast(message);
+        let got = outcome_of(outcomes, other);
+        assert_eq!(got.outcome, REACTOR_PENDING_OTHER_EPISODE);
+        assert_eq!(got.episode_id, 7);
+
+        // A robot that loses its transport ends the captures still waiting.
+        let lost = send_pending(robot, outcomes);
+        transport
+            .events
+            .unbounded_send(PeerEvent::ConnectionStateChanged(
+                PeerConnectionState::Failed,
+            ))
+            .unwrap();
+        let got = outcome_of(outcomes, lost);
+        assert_eq!(got.outcome, REACTOR_PENDING_DISCONNECTED);
+
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn send_pending_refuses_what_send_refuses_and_then_never_calls_back() {
+    let (robot, _transport) = connected();
+    let outcomes: &'static Mutex<Vec<Outcome>> = Box::leak(Box::default());
+    unsafe {
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_send_pending(
+                robot,
+                ptr::null_mut(),
+                Some(record_outcome),
+                outcomes as *const _ as *mut c_void,
+                &mut error,
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        reactor_free_string(error);
+
+        // Sent, then the robot is destroyed: nothing calls back after that.
+        let stamp = send_pending(robot, outcomes);
+        assert_eq!(reactor_robot_destroy(robot), 0);
+        thread::sleep(Duration::from_millis(50));
+        assert!(outcomes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|o| o.capture_time_us != stamp));
     }
 }

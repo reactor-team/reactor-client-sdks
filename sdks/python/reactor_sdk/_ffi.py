@@ -342,6 +342,7 @@ ROBOT_FUNCTIONS = (
     "reactor_capture_state_json",
     "reactor_capture_free",
     "reactor_robot_send",
+    "reactor_robot_send_pending",
     "reactor_robot_on_actions",
     "reactor_robot_destroy",
 )
@@ -385,6 +386,14 @@ ROBOT_CANCELLED = 7
 
 #: A frame's pixel layout: three bytes per pixel, rows top to bottom, no padding.
 PIXEL_FORMAT_RGB8 = 0
+
+#: What became of a capture sent with `reactor_robot_send_pending`
+#: (REACTOR_PENDING_* in reactor_ffi.h).
+PENDING_ACTIONS = 0
+PENDING_SKIPPED = 1
+PENDING_FAILED = 2
+PENDING_OTHER_EPISODE = 3
+PENDING_DISCONNECTED = 4
 
 
 def has_robot(lib: object) -> bool:
@@ -455,6 +464,14 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     lib.reactor_capture_free.argtypes = [ctypes.c_void_p]
     lib.reactor_robot_send.restype = ctypes.c_int
     lib.reactor_robot_send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, error_out]
+    lib.reactor_robot_send_pending.restype = ctypes.c_int
+    lib.reactor_robot_send_pending.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_void_p,  # capture (consumed)
+        ctypes.c_void_p,  # on_done (ROBOT_ON_PENDING_FN, NULL = as reactor_robot_send)
+        ctypes.c_void_p,  # user_data
+        error_out,
+    ]
     lib.reactor_robot_on_actions.restype = ctypes.c_int
     lib.reactor_robot_on_actions.argtypes = [
         ctypes.c_void_p,  # robot
@@ -904,6 +921,29 @@ class ReactorRobotActions(ctypes.Structure):
 
 # (const ReactorRobotActions*, void*) -> void
 ROBOT_ON_ACTIONS_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotActions), ctypes.c_void_p)
+
+
+class ReactorPendingOutcome(ctypes.Structure):
+    """What became of one capture, as `reactor_robot_send_pending` hands it
+    to its callback.
+
+    Borrowed for the duration of the callback: every pointer in it is invalid
+    once the callback returns.
+    """
+
+    _fields_ = [
+        ("capture_time_us", ctypes.c_int64),
+        ("outcome", ctypes.c_int),  # PENDING_*
+        ("actions", ctypes.POINTER(ReactorRobotActions)),  # with PENDING_ACTIONS, else NULL
+        ("answered_capture_time_us", ctypes.c_int64),  # with PENDING_SKIPPED
+        ("step", ctypes.c_uint64),  # with PENDING_FAILED
+        ("episode_id", ctypes.c_uint64),  # with PENDING_OTHER_EPISODE; 0 = none
+        ("message", ctypes.c_char_p),  # why there are no actions; never NULL
+    ]
+
+
+# (const ReactorPendingOutcome*, void*) -> void
+ROBOT_ON_PENDING_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorPendingOutcome), ctypes.c_void_p)
 
 
 class ReactorViewFrame(ctypes.Structure):

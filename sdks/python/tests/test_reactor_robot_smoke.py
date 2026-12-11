@@ -164,6 +164,11 @@ class FakeRobotLib:
         self.sent.append(cap)
         return _ffi.ROBOT_OK
 
+    def reactor_robot_send_pending(self, robot, capture, on_done, user_data, error_out) -> int:
+        # The outcome of each capture is the send-observation suite's; here a
+        # send is only a send.
+        return self.reactor_robot_send(robot, capture, error_out)
+
     def reactor_robot_on_actions(self, robot, callback, user_data) -> int:
         self.callback = callback
         return _ffi.ROBOT_OK
@@ -1308,6 +1313,9 @@ class TestRealLibrary:
         assert status == _ffi.ROBOT_INVALID_ARGUMENT
         error = ctypes.c_void_p()
         status = lib.reactor_robot_send(None, None, ctypes.byref(error))
+        with pytest.raises(RobotError, match="null"):
+            reactor_robot._robot._check(lib, status, error)
+        status = lib.reactor_robot_send_pending(None, None, None, None, ctypes.byref(error))
         with pytest.raises(RobotError, match="null"):
             reactor_robot._robot._check(lib, status, error)
         assert lib.reactor_robot_episode_run(None, 1, -1) is None

@@ -72,6 +72,63 @@ class UnknownTrackError(RobotError, LookupError):
     its outputs."""
 
 
+class CaptureSkippedError(Exception):
+    """A capture got no actions: the model answered a newer one first.
+
+    In streamed mode the model steps on the newest observation it has, so a
+    capture it never stepped on is answered by none.
+
+    Attributes:
+        capture_time_us: The stamp of the capture that got no actions.
+        answered_capture_time_us: The stamp of the newer capture answered.
+    """
+
+    def __init__(self, capture_time_us: int, answered_capture_time_us: int) -> None:
+        super().__init__(
+            f"capture {capture_time_us} us was skipped: the model answered capture "
+            f"{answered_capture_time_us} us first"
+        )
+        self.capture_time_us = capture_time_us
+        self.answered_capture_time_us = answered_capture_time_us
+
+
+class CaptureFailedError(Exception):
+    """A capture got no actions: the policy failed on the step that observed
+    it.
+
+    Attributes:
+        step: The step that failed, counted from 0 in the session.
+        capture_time_us: The stamp of the capture.
+        reason: The error the policy raised.
+    """
+
+    def __init__(self, step: int, capture_time_us: int, reason: str) -> None:
+        super().__init__(
+            f"the policy failed on step {step} (capture {capture_time_us} us): {reason}"
+        )
+        self.step = step
+        self.capture_time_us = capture_time_us
+        self.reason = reason
+
+
+class CaptureOtherEpisodeError(Exception):
+    """A capture got no actions: the model answered it in an episode other
+    than the one running, and the chunk was dropped, as every such chunk is.
+
+    Attributes:
+        capture_time_us: The stamp of the capture.
+        episode_id: The episode the chunk was computed in, or None.
+    """
+
+    def __init__(self, capture_time_us: int, episode_id: int | None) -> None:
+        super().__init__(
+            f"the actions of capture {capture_time_us} us belong to episode "
+            f"{episode_id!r}, not the one running"
+        )
+        self.capture_time_us = capture_time_us
+        self.episode_id = episode_id
+
+
 _ERRORS: dict[int, type[RobotError]] = {
     _ffi.ROBOT_INVALID_ARGUMENT: InvalidArgumentError,
     _ffi.ROBOT_NOT_CONNECTED: NotConnectedError,
@@ -886,6 +943,12 @@ class Robot:
         # Touched only on the loop the callback was set with.
         self._on_loop: collections.deque[tuple[int, ActionsCallback, Actions]] = collections.deque()
         self._drain: asyncio.Task[None] | None = None
+        # The captures sent whose outcome the library has not handed back
+        # yet, by the key passed to it as user_data. Held weakly: a future
+        # nobody keeps is not kept alive for the outcome.
+        self._waiting: dict[int, weakref.ref[RobotFuture[Actions]]] = {}
+        self._next_wait = 0
+        self._waiting_lock = threading.Lock()
         weak = weakref.ref(self)
 
         def deliver(raw: Any, _user_data: Any) -> None:
@@ -898,6 +961,17 @@ class Robot:
                 _log.exception("could not deliver actions")
 
         self._trampoline = _ffi.ROBOT_ON_ACTIONS_FN(deliver)
+
+        def settle(raw: Any, user_data: Any) -> None:
+            # On a thread of the library: never raise into it.
+            try:
+                robot = weak()
+                if robot is not None:
+                    robot._settle(int(user_data or 0), raw.contents)
+            except Exception:
+                _log.exception("could not settle a capture's actions")
+
+        self._settle_trampoline = _ffi.ROBOT_ON_PENDING_FN(settle)
 
     def connect(self) -> RobotFuture[Robot]:
         """Connect to the model and publish its cameras, on a thread of its
@@ -1012,7 +1086,7 @@ class Robot:
                 return
             self._handle = None
         if self._lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
-            _WEDGED.append(self._trampoline)
+            _WEDGED.extend((self._trampoline, self._settle_trampoline))
 
     def __enter__(self) -> Robot:
         """Connect, blocking until the robot is connected or the connect
@@ -1102,13 +1176,26 @@ class Robot:
             raise RobotError(_ffi.ROBOT_INVALID_ARGUMENT, "could not begin a capture")
         return Capture(self, ptr)
 
-    def send(self, capture: Capture) -> None:
+    def send(self, capture: Capture) -> RobotFuture[Actions]:
         """Send `capture` to the model without waiting; it is consumed whether
         or not the send succeeds.
 
         Each frame is queued for its camera's encoder (two per camera; a full
         queue drops its oldest frame) and the state goes as an observation, all
         under the capture's stamp. Never blocks on an encoder.
+
+        Returns a future of the capture's actions, the first whose
+        ``capture_time_us`` is its stamp, to await or to block on with
+        ``result(timeout)``; they reach `on_actions` all the same, and a robot
+        that takes them from there may drop the future: nothing keeps it
+        alive, and its outcome is let go when it comes.
+        The future fails with `CaptureSkippedError` once a newer capture is
+        answered first, as a model stepping on the newest observation does,
+        with `CaptureFailedError` when the policy failed on its step, with
+        `CaptureOtherEpisodeError` when its chunk belonged to an episode other
+        than the one running, and with `NotConnectedError` when the robot
+        disconnects or closes first: the outcomes of the native
+        `PendingActions`, handed over by the library.
 
         Raises:
             NotConnectedError: The session is no longer ready; nothing was sent.
@@ -1122,13 +1209,80 @@ class Robot:
             raise ValueError("send(): the capture belongs to another robot")
         lib = self._lib
         error = ctypes.c_void_p()
+        future: RobotFuture[Actions] = RobotFuture()
         with self._lock:
             handle = self._require_handle("send()")
             ptr = capture._take()
-            status = lib.reactor_robot_send(
-                ctypes.c_void_p(handle), ctypes.c_void_p(ptr), ctypes.byref(error)
+            # Noted before anything leaves, so no outcome can come first.
+            with self._waiting_lock:
+                self._next_wait += 1
+                key = self._next_wait
+                self._waiting[key] = weakref.ref(future)
+            status = lib.reactor_robot_send_pending(
+                ctypes.c_void_p(handle),
+                ctypes.c_void_p(ptr),
+                self._settle_trampoline,
+                ctypes.c_void_p(key),
+                ctypes.byref(error),
             )
+        if status != _ffi.ROBOT_OK:
+            with self._waiting_lock:
+                self._waiting.pop(key, None)
         _check(lib, status, error)
+        return future
+
+    def send_observation(
+        self,
+        frames: Mapping[str, Any] | None = None,
+        state: Mapping[str, Any] | None = None,
+    ) -> RobotFuture[Actions]:
+        """Send one observation: `frames`, by camera, and `state`, as one
+        capture stamped now on the robot's clock.
+
+        A shortcut over `capture`, `Capture.frame`, `Capture.state` and
+        `send`, with nothing of its own: it sends what they would, never
+        waits, and returns the future `send` does::
+
+            actions = robot.send_observation({"scene": image}, {"q": q}).result(timeout=1)
+
+        Args:
+            frames: RGB8 images of shape ``(height, width, 3)``, by camera
+                track; each is copied once before this returns. A frame with
+                a hardware stamp, or without a shape, needs `capture`.
+            state: The robot's state, a JSON-serializable mapping.
+
+        Raises:
+            The errors of `Capture.frame` and `Capture.state`, with nothing
+            sent, and those of `send`.
+        """
+        with self.capture() as cap:
+            for camera, image in (frames or {}).items():
+                cap.frame(camera, image)
+            if state is not None:
+                cap.state(state)
+        return self.send(cap)
+
+    def _settle(self, key: int, raw: Any) -> None:
+        """Finish the future of the capture sent under `key` with `raw`, the
+        outcome the library handed back for it."""
+        with self._waiting_lock:
+            ref = self._waiting.pop(key, None)
+        future = ref() if ref is not None else None
+        if future is None:
+            return
+        stamp = int(raw.capture_time_us)
+        message = (raw.message or b"").decode("utf-8", "replace")
+        outcome = raw.outcome
+        if outcome == _ffi.PENDING_ACTIONS and raw.actions:
+            future._resolve(Actions._from_native(raw.actions.contents))
+        elif outcome == _ffi.PENDING_SKIPPED:
+            future._fail(CaptureSkippedError(stamp, int(raw.answered_capture_time_us)))
+        elif outcome == _ffi.PENDING_FAILED:
+            future._fail(CaptureFailedError(int(raw.step), stamp, message))
+        elif outcome == _ffi.PENDING_OTHER_EPISODE:
+            future._fail(CaptureOtherEpisodeError(stamp, int(raw.episode_id) or None))
+        else:
+            future._fail(NotConnectedError(_ffi.ROBOT_NOT_CONNECTED, message))
 
     def episode(
         self,
@@ -1559,8 +1713,20 @@ class Robot:
                 break
         if self._lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
             # The library may still call it: keep it alive for good.
-            _WEDGED.append(self._trampoline)
+            _WEDGED.extend((self._trampoline, self._settle_trampoline))
             _log.warning("robot closed while an actions delivery was still running")
+        # The library hands back no outcome once destroyed: the waits still
+        # open end here.
+        with self._waiting_lock:
+            waiting, self._waiting = self._waiting, {}
+        for ref in waiting.values():
+            future = ref()
+            if future is not None:
+                future._fail(
+                    NotConnectedError(
+                        _ffi.ROBOT_NOT_CONNECTED, "the robot closed before the capture got actions"
+                    )
+                )
 
     def __del__(self) -> None:
         try:
