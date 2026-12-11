@@ -111,14 +111,21 @@ on its own after a loss, with `on_connection`::
 Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
 """
 
-from ._operator import Operator, OperatorActions, OperatorEpisode, ViewFrame
-from ._robot import (
-    ActionRow,
-    Actions,
-    Capture,
+from ._actions import ActionRow, Actions
+from ._capture import Capture
+from ._errors import (
     CaptureFailedError,
     CaptureOtherEpisodeError,
     CaptureSkippedError,
+    InvalidArgumentError,
+    NotConnectedError,
+    RobotError,
+    UnknownCameraError,
+    UnknownTrackError,
+)
+from ._future import RobotFuture
+from ._operator import Operator, OperatorActions, OperatorEpisode, ViewFrame
+from ._robot import (
     ConnectionEvent,
     Episode,
     EpisodeEnded,
@@ -126,17 +133,11 @@ from ._robot import (
     EpisodeScope,
     EpisodeStep,
     Hold,
-    InvalidArgumentError,
     MediaReceived,
-    NotConnectedError,
     ReaderStats,
     Robot,
-    RobotError,
-    RobotFuture,
     RunStats,
     StepFile,
-    UnknownCameraError,
-    UnknownTrackError,
     now_us,
 )
 
