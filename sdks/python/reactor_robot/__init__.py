@@ -20,9 +20,19 @@ stamp of the capture it answers. Example::
     finally:
         robot.close()
 
+An `Operator` joins the session a robot started and watches what the model
+shows: a camera by its name, which resumes the camera's view
+(``<camera>_view``), or any other output. Everything else stays paused::
+
+    from reactor_robot import Operator
+
+    op = Operator.connect(session_id, token)
+    op.watch(["scene"])
+
 Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
 """
 
+from ._operator import Operator
 from ._robot import (
     Actions,
     Capture,
@@ -31,11 +41,13 @@ from ._robot import (
     Robot,
     RobotError,
     UnknownCameraError,
+    UnknownTrackError,
     now_us,
 )
 
 __all__ = [
     "Robot",
+    "Operator",
     "Capture",
     "Actions",
     "now_us",
@@ -43,4 +55,5 @@ __all__ = [
     "InvalidArgumentError",
     "NotConnectedError",
     "UnknownCameraError",
+    "UnknownTrackError",
 ]
