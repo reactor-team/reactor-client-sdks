@@ -24,9 +24,11 @@ use futures::channel::mpsc::UnboundedReceiver;
 use futures::executor::block_on;
 use futures::StreamExt;
 use reactor_core::events::ReactorEvent;
+use reactor_core::state::ReactorStatus;
 use serde_json::{Map, Value};
 
 use crate::episode::{EpisodeMessage, EpisodeTracker};
+use crate::pending::PendingCaptures;
 
 /// The message a step's actions arrive as.
 pub const ACTIONS: &str = "actions";
@@ -385,12 +387,16 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// `actions_failed` are logged and not handed on. Each episode boundary is
 /// told to the episode tracker as it comes, and actions the tracker does not
 /// admit, of an episode that ended or of one before the running one, are
-/// dropped; those it admits are counted as steps of their episode. A callback
+/// dropped; those it admits are counted as steps of their episode. Each
+/// message also answers the captures sent with
+/// [`Robot::send`](crate::Robot::send) that wait for it, before the callback
+/// runs, and the session ending ends every capture still waiting. A callback
 /// that panics is logged and delivery goes on with the next message. The
 /// thread ends when the core client is dropped.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     episodes: Arc<EpisodeTracker>,
+    pending: Arc<PendingCaptures>,
 }
 
 impl ActionsDelivery {
@@ -403,12 +409,24 @@ impl ActionsDelivery {
     pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
         let episodes = Arc::new(EpisodeTracker::default());
+        let pending = Arc::new(PendingCaptures::default());
         let (slot, tracker) = (Arc::clone(&callback), Arc::clone(&episodes));
+        let captures = Arc::clone(&pending);
         thread::Builder::new()
             .name("reactor-robot-actions".into())
-            .spawn(move || deliver(events, &slot, &tracker))
+            .spawn(move || deliver(events, &slot, &tracker, &captures))
             .expect("failed to start the robot's actions thread");
-        ActionsDelivery { callback, episodes }
+        ActionsDelivery {
+            callback,
+            episodes,
+            pending,
+        }
+    }
+
+    /// The captures waiting for their actions, for the robot to note each one
+    /// it sends.
+    pub(crate) fn pending(&self) -> &Arc<PendingCaptures> {
+        &self.pending
     }
 
     /// The episodes as this thread follows them, for the robot to tell of a
@@ -438,10 +456,26 @@ fn deliver(
     mut events: UnboundedReceiver<ReactorEvent>,
     callback: &Mutex<Option<ActionsCallback>>,
     episodes: &EpisodeTracker,
+    pending: &PendingCaptures,
 ) {
+    // Whether this thread saw the session ready and not lost since.
+    let mut ready = false;
     while let Some(event) = block_on(events.next()) {
-        let ReactorEvent::Message(message) = event else {
-            continue;
+        let message = match event {
+            ReactorEvent::Message(message) => message,
+            ReactorEvent::StatusChanged(ReactorStatus::Ready) => {
+                ready = true;
+                continue;
+            }
+            ReactorEvent::StatusChanged(_) => {
+                // Only the loss of a session that was ready ends the captures
+                // sent on it: a status of its connect, read late, ends none.
+                if std::mem::take(&mut ready) {
+                    pending.disconnect();
+                }
+                continue;
+            }
+            _ => continue,
         };
         match EpisodeMessage::parse(&message) {
             Some(Ok(boundary)) => episodes.observe(&boundary),
@@ -451,6 +485,7 @@ fn deliver(
         match PolicyMessage::parse(&message) {
             None => {}
             Some(Ok(PolicyMessage::Actions(actions))) if !episodes.admits(actions.episode_id) => {
+                pending.drop_other_episode(&actions);
                 log::debug!(
                     "dropped the actions of step {}: episode {:?} is not the one running ({:?})",
                     actions.step,
@@ -459,6 +494,7 @@ fn deliver(
                 );
             }
             Some(Ok(PolicyMessage::Actions(actions))) => {
+                pending.answer(&actions);
                 // Taken out of the lock, so the callback may set another.
                 let current = callback.lock().unwrap().clone();
                 let episode_id = actions.episode_id;
@@ -472,15 +508,19 @@ fn deliver(
                     }
                 }
             }
-            Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(
-                "the policy failed on step {} (capture {} us): {}",
-                failed.step,
-                failed.capture_time_us,
-                failed.reason
-            ),
+            Some(Ok(PolicyMessage::Failed(failed))) => {
+                pending.fail(&failed);
+                log::warn!(
+                    "the policy failed on step {} (capture {} us): {}",
+                    failed.step,
+                    failed.capture_time_us,
+                    failed.reason
+                );
+            }
             Some(Err(error)) => log::warn!("refused a message from the policy: {error}"),
         }
     }
+    pending.disconnect();
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ use crate::episode::{
 };
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
+use crate::pending::{PendingActions, PendingCaptures};
 use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
@@ -227,8 +228,15 @@ impl Robot {
     /// Never blocks on an encoder: each camera holds at most
     /// [`FRAME_QUEUE_DEPTH`](crate::send::FRAME_QUEUE_DEPTH) frames, and a
     /// frame sent to a full queue drops the oldest one waiting, counted in
-    /// [`Robot::send_stats`]. Nothing tells yet which actions answered the
-    /// capture.
+    /// [`Robot::send_stats`].
+    ///
+    /// Returns the [`PendingActions`] of the capture: the first actions the
+    /// policy computes from it, to await, to block on with
+    /// [`PendingActions::result`], or to drop when the robot takes its
+    /// actions from [`Robot::on_actions`] instead. Those actions reach that
+    /// callback all the same. A capture the model never steps on, as it
+    /// skips older ones for the newest, is told so once a newer capture is
+    /// answered; see [`pending`](crate::pending).
     ///
     /// # Errors
     ///
@@ -240,7 +248,7 @@ impl Robot {
     /// capture was sent. [`SendError::Core`] when the data channel refused the
     /// state, or it is larger than a message may be; the state is sent before
     /// the frames are queued, so none of them was either.
-    pub fn send(&self, capture: Capture) -> Result<(), SendError> {
+    pub fn send(&self, capture: Capture) -> Result<PendingActions, SendError> {
         let guard = self.queues.lock().unwrap();
         let queues = match guard.as_ref() {
             Some(queues) if self.reactor.status() == ReactorStatus::Ready => queues,
@@ -263,6 +271,10 @@ impl Robot {
             }
         }
         let capture_time_us = capture.capture_time_us();
+        // Noted before anything leaves, so no answer can come first.
+        let pending = register_while_ready(self.actions.pending(), capture_time_us, || {
+            self.reactor.status() == ReactorStatus::Ready
+        })?;
         let (frames, state) = capture.into_parts();
         // The state goes first: its send is the one step left that can fail,
         // and a failure then leaves none of the capture's frames queued.
@@ -273,7 +285,14 @@ impl Robot {
             queues.enqueue(frame);
         }
         drop(guard);
-        Ok(())
+        Ok(pending)
+    }
+
+    /// How many captures sent with [`Robot::send`] still wait for their
+    /// actions: those whose [`PendingActions`] is kept, not cancelled, and
+    /// not answered yet.
+    pub fn waiting_captures(&self) -> usize {
+        self.actions.pending().waiting()
     }
 
     /// What each camera's send queue has done since the robot connected: the
@@ -740,8 +759,12 @@ impl Robot {
     }
 
     /// Ends the session this robot created, or leaves the one it joined.
+    ///
+    /// Every capture still waiting for its actions ends with
+    /// [`PendingError::Disconnected`](crate::pending::PendingError::Disconnected).
     pub async fn disconnect(&self) {
         self.queues.lock().unwrap().take();
+        self.actions.pending().disconnect();
         self.joined.lock().unwrap().take();
         self.clock_offset.lock().unwrap().next_connection();
         let _ = self.reactor.disconnect(false).await;
@@ -788,6 +811,28 @@ fn select_cameras(
         .collect())
 }
 
+/// Notes a capture stamped `capture_time_us` among those waiting for their
+/// actions, as long as the session is still `ready` once it is noted.
+///
+/// The actions thread ends every capture waiting when the session stops
+/// being ready, without the lock [`Robot::send`] holds; a capture noted just
+/// after that would wait for an answer, or a disconnect, that never comes.
+/// The status changes before the thread hears of it, so reading it again
+/// after the capture is noted closes that gap: a capture noted too late is
+/// let go of, and the send fails as [`SendError::NotConnected`].
+fn register_while_ready(
+    captures: &Arc<PendingCaptures>,
+    capture_time_us: i64,
+    ready: impl Fn() -> bool,
+) -> Result<PendingActions, SendError> {
+    let pending = captures.register(capture_time_us);
+    if !ready() {
+        // Dropping the wait frees its place among those waiting.
+        return Err(SendError::NotConnected);
+    }
+    Ok(pending)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +843,36 @@ mod tests {
             kind,
             direction,
         }
+    }
+
+    #[test]
+    fn a_capture_noted_after_the_session_stopped_being_ready_is_let_go_of() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::pending::PendingError;
+
+        let captures = Arc::new(PendingCaptures::default());
+        let ready = AtomicBool::new(true);
+        // `send` finds the session ready...
+        assert!(ready.load(Ordering::SeqCst));
+        // ...and before it notes the capture, the session drops and the
+        // actions thread ends every capture then waiting.
+        ready.store(false, Ordering::SeqCst);
+        captures.disconnect();
+
+        let sent = register_while_ready(&captures, 10, || ready.load(Ordering::SeqCst));
+        assert!(matches!(sent, Err(SendError::NotConnected)));
+        assert_eq!(captures.waiting(), 0, "no capture is left to wait");
+
+        // While the session stays ready, the capture is noted and waits.
+        ready.store(true, Ordering::SeqCst);
+        let pending = register_while_ready(&captures, 20, || ready.load(Ordering::SeqCst)).unwrap();
+        assert_eq!(captures.waiting(), 1);
+        captures.disconnect();
+        assert_eq!(
+            pending.result(Some(Duration::ZERO)),
+            Err(PendingError::Disconnected)
+        );
     }
 
     fn contract() -> Vec<TrackCapability> {

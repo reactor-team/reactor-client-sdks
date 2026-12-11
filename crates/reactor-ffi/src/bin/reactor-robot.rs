@@ -407,7 +407,7 @@ fn replay_on(
     }
 
     let report = replay::play(recording, schedule, &robot.clock(), |scheduled, capture| {
-        send_counted(&sent, scheduled, || robot.send(capture))
+        send_counted(&sent, scheduled, || robot.send(capture).map(drop))
     })
     .map_err(|error| format!("the replay stopped: {error}"))?;
 

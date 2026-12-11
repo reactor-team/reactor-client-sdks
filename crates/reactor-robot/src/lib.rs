@@ -39,6 +39,8 @@
 //! from async code, or blocked on with [`RobotFuture::result`] and a timeout,
 //! and cancelled with [`RobotFuture::cancel`]. [`Robot::connect`] is one,
 //! and tries again until the session is ready ([`future`](crate::future)).
+//! So is what [`Robot::send`] returns, [`PendingActions`]: the first actions
+//! the policy computes from that capture ([`pending`](crate::pending)).
 //!
 //! A robot runs its attempts at a task as episodes, started with
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
@@ -71,6 +73,7 @@ pub mod future;
 pub mod join;
 pub mod join_role;
 pub mod operator;
+pub mod pending;
 pub mod replay;
 pub mod results;
 pub mod robot;
@@ -98,6 +101,7 @@ pub use operator::{
     OperatorError, ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE,
     VIEW_SUFFIX,
 };
+pub use pending::{PendingActions, PendingError};
 pub use results::{
     EpisodeRecord, EpisodeRecording, EpisodeStep, ResultsError, StepFileInfo, StepRecord,
     StepResults, STEP_RESULTS_RETENTION,
