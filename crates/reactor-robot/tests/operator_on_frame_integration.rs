@@ -115,6 +115,8 @@ struct Connection {
     /// Outputs whose resume, or pause, the control channel refuses.
     fail_resume: Mutex<Vec<String>>,
     fail_pause: Mutex<Vec<String>>,
+    /// Whether its data channel negotiated chunking.
+    chunked: bool,
 }
 
 impl Connection {
@@ -141,9 +143,10 @@ impl Connection {
 
 #[reactor_core::async_trait]
 impl PeerTransport for Connection {
-    /// Messages travel whole in-process, so a stepped session may run on it.
+    /// Messages travel whole in-process; a test may still say the channel
+    /// did not negotiate chunking, as an older transport does.
     fn data_channel_chunked(&self) -> bool {
-        true
+        self.chunked
     }
 
     async fn prepare(
@@ -244,12 +247,21 @@ async fn joined() -> (Operator, Arc<Connection>, Received) {
 /// An operator joined to a session the runtime reports as run in
 /// `generation`, with its callback set.
 async fn joined_to(generation: Option<&'static str>) -> (Operator, Arc<Connection>, Received) {
+    joined_over(generation, true).await
+}
+
+/// [`joined_to`], over a data channel that negotiated chunking or not.
+async fn joined_over(
+    generation: Option<&'static str>,
+    chunked: bool,
+) -> (Operator, Arc<Connection>, Received) {
     let (tx, mut rx) = mpsc::unbounded();
     let connection = Arc::new(Connection {
         events: tx,
         sending: Mutex::default(),
         fail_resume: Mutex::default(),
         fail_pause: Mutex::default(),
+        chunked,
     });
     let deps = ReactorDeps {
         http: Arc::new(Runtime { generation }) as SharedHttp,
@@ -719,7 +731,19 @@ async fn a_session_that_starts_over_joins_none_of_the_frames_of_the_one_before()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operator_joins_a_stepped_session_and_watches_a_view_with_its_stamps() {
-    let (operator, connection, received) = joined_to(Some("stepped")).await;
+    watches_a_stepped_session_over(true).await;
+}
+
+/// An operator sends no step and receives no step result, only the
+/// broadcast actions, so it observes a stepped session over a data channel
+/// that did not negotiate chunking.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_watches_a_stepped_session_over_an_unchunked_data_channel() {
+    watches_a_stepped_session_over(false).await;
+}
+
+async fn watches_a_stepped_session_over(chunked: bool) {
+    let (operator, connection, received) = joined_over(Some("stepped"), chunked).await;
     let mut model = Model::default();
     operator.watch(["scene"]).await.unwrap();
 
@@ -748,6 +772,7 @@ async fn an_operator_refuses_a_session_in_a_mode_it_does_not_know() {
         sending: Mutex::default(),
         fail_resume: Mutex::default(),
         fail_pause: Mutex::default(),
+        chunked: true,
     });
     let deps = ReactorDeps {
         http: Arc::new(Runtime {
@@ -765,9 +790,22 @@ async fn an_operator_refuses_a_session_in_a_mode_it_does_not_know() {
         matches!(
             result,
             Err(reactor_robot::OperatorError::Core(
-                CoreError::GenerationModeMismatch { .. }
+                CoreError::UnsupportedSessionGeneration { .. }
             ))
         ),
         "{result:?}"
+    );
+    let Err(reactor_robot::OperatorError::Core(error)) = result else {
+        unreachable!()
+    };
+    assert_eq!(
+        error.code(),
+        reactor_core::error::codes::GENERATION_MODE_MISMATCH
+    );
+    let message = error.to_string();
+    assert!(message.contains("batched"), "{message}");
+    assert!(
+        !message.contains("streamed"),
+        "the operator requested no mode: {message}"
     );
 }

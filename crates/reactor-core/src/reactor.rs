@@ -107,7 +107,8 @@ pub struct ReactorOptions {
     /// [`CoreError::GenerationModeMismatch`] when the runtime does not report
     /// starting in the requested mode, and a stepped one with
     /// [`CoreError::ChunkingRequired`] when the data channel did not negotiate
-    /// chunking.
+    /// chunking. A connection that adopts the session's mode
+    /// ([`ConnectOptions::adopt_session_generation`]) needs no chunking.
     pub generation: GenerationMode,
     /// How long to wait for the transport readiness gate (peer connected +
     /// both channels open) after applying the SDP answer.
@@ -320,15 +321,15 @@ thread_local! {
 ///
 /// # Errors
 ///
-/// [`CoreError::GenerationModeMismatch`] for a mode this client does not know.
+/// [`CoreError::UnsupportedSessionGeneration`] for a mode this client does
+/// not know.
 fn session_generation(session: &SessionResponse) -> Result<GenerationMode, CoreError> {
     match session.generation() {
         None => Ok(GenerationMode::Streamed),
         Some(mode) if mode == GenerationMode::Streamed.as_str() => Ok(GenerationMode::Streamed),
         Some(mode) if mode == GenerationMode::Stepped.as_str() => Ok(GenerationMode::Stepped),
-        Some(other) => Err(CoreError::GenerationModeMismatch {
-            requested: GenerationMode::Streamed,
-            echoed: Some(other.to_string()),
+        Some(other) => Err(CoreError::UnsupportedSessionGeneration {
+            echoed: other.to_string(),
         }),
     }
 }
@@ -351,6 +352,11 @@ pub struct Reactor {
     /// generation`] unless the last `connect()` adopted the session's own.
     /// A lock of its own, so it is read under the state's.
     generation: Mutex<GenerationMode>,
+    /// Whether the last `connect()` adopted the session's generation mode
+    /// ([`ConnectOptions::adopt_session_generation`]): a client that only
+    /// observes, sends no steps and so needs no data-channel chunking. Sticky
+    /// for the reconnects that follow, like the mode itself.
+    adopted_generation: std::sync::atomic::AtomicBool,
     dispatcher: Dispatcher,
     control: ControlCorrelator,
     data: DataCorrelator,
@@ -476,6 +482,7 @@ impl Reactor {
             input_encoders,
             message_times: MessageTimes::new(),
             generation: Mutex::new(options.generation),
+            adopted_generation: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(State {
                 auto_resume_tracks: options.auto_resume_tracks,
                 sdp_max_attempts: options.sdp_poll.max_attempts,
@@ -584,6 +591,10 @@ impl Reactor {
             }
         }
         *self.generation.lock().unwrap() = self.options.generation;
+        let adopts =
+            connect_options.adopt_session_generation && connect_options.session_id.is_some();
+        self.adopted_generation
+            .store(adopts, std::sync::atomic::Ordering::Relaxed);
         // Frames timed before this connection belong to no batch of it. Cleared
         // here, at the boundary, not when the reporter task first runs: the host
         // can push frames before that.
@@ -626,8 +637,9 @@ impl Reactor {
 
         // The offer depends on the generation mode, so a connection that
         // adopts the session's mode learns it before building one.
-        let adopts =
-            connect_options.adopt_session_generation && connect_options.session_id.is_some();
+        let adopts = self
+            .adopted_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
         let preset_tracks = self.options.preset_tracks.clone().filter(|_| !adopts);
         if let Some(preset) = preset_tracks {
             // Parallel path: the caller already knows the model's tracks, so
@@ -937,8 +949,10 @@ impl Reactor {
         {
             // A step's inputs and result each ride one data-channel message:
             // without chunking a single camera frame outgrows it, so a stepped
-            // session fails here rather than at its first step.
-            Ok(()) if self.is_stepped() && !self.peer.data_channel_chunked() => {
+            // session fails here rather than at its first step. A client that
+            // adopted the session's mode only observes: it sends no step and
+            // receives no step result, so it needs no chunking.
+            Ok(()) if self.sends_steps() && !self.peer.data_channel_chunked() => {
                 Err(CoreError::ChunkingRequired)
             }
             Ok(()) => Ok(()),
@@ -2105,6 +2119,15 @@ impl Reactor {
     /// reported.
     fn is_stepped(&self) -> bool {
         *self.generation.lock().unwrap() == GenerationMode::Stepped
+    }
+
+    /// Whether the current connection is a stepped one this client steps:
+    /// stepped, and not adopted from a session another client steps.
+    fn sends_steps(&self) -> bool {
+        self.is_stepped()
+            && !self
+                .adopted_generation
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether a pushed input frame goes to the runtime now, in a
