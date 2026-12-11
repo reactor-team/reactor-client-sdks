@@ -75,7 +75,7 @@ use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::run::{self, CameraFrame, Readers, RunError, RunHandle, RunStats};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
-use crate::stepped::{Slotted, StepDone, StepStats, Stepper};
+use crate::stepped::{deliver_step_actions, Slotted, StepStats, Stepper};
 
 /// Why a [`Robot`] did not connect.
 ///
@@ -936,7 +936,10 @@ impl Robot {
     ///
     /// It takes the capture [`Robot::send`] left in the step slot, sends it
     /// as a step request, waits for the step's result, then takes the next,
-    /// one step at a time ([`stepped`](crate::stepped)). A step that fails,
+    /// one step at a time ([`stepped`](crate::stepped)). The actions in each
+    /// step's result reach [`Robot::on_actions`], [`Robot::execute`] and the
+    /// capture's [`PendingActions`] as a streamed session's do; a policy that
+    /// failed on the step starts a hold. A step that fails,
     /// refused by the model or lost with the connection, is logged, and the
     /// next capture steps all the same. Without it running, no step runs.
     ///
@@ -946,21 +949,12 @@ impl Robot {
         let stepped = self.config.mode == Mode::Stepped;
         let driver = self.stepper.driver();
         let reactor = Arc::clone(&self.reactor);
+        let actions = self.actions.step_actions();
         async move {
             if !stepped {
                 return;
             }
-            let done: StepDone = Box::new(|capture_time_us, outcome| match outcome {
-                Ok(output) => log::debug!(
-                    "step {} of capture {capture_time_us} us took {:.3} s",
-                    output.step,
-                    output.elapsed
-                ),
-                Err(error) => {
-                    log::warn!("the step of capture {capture_time_us} us failed: {error}")
-                }
-            });
-            driver.drive(&reactor, done).await;
+            driver.drive(&reactor, deliver_step_actions(actions)).await;
         }
     }
 

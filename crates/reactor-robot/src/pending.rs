@@ -19,6 +19,11 @@
 //! [`Robot::on_actions`](crate::Robot::on_actions); and a robot that
 //! disconnects, or loses its session, ends every capture still waiting.
 //!
+//! In stepped mode a capture's step ends one way or another, and its capture
+//! is told how even when no actions come of it: a result with no actions, a
+//! result whose actions were refused, and a request that was refused or
+//! whose result never came each end the wait with an error of its own.
+//!
 //! Sending stays free of waiting: [`Robot::send`](crate::Robot::send) only
 //! notes the capture's stamp, and a robot that never looks at what it
 //! returns drops it, which stops the wait at once.
@@ -33,7 +38,7 @@ use std::time::Duration;
 use futures::channel::oneshot;
 use futures::future::{select, Either};
 
-use crate::actions::{Actions, ActionsFailed};
+use crate::actions::{Actions, ActionsError, ActionsFailed};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 
 /// Why a [`PendingActions`] gave no actions.
@@ -59,6 +64,33 @@ pub enum PendingError {
         capture_time_us: i64,
         /// The episode the chunk was computed in.
         episode_id: Option<u64>,
+    },
+    /// In stepped mode, the step requested with the capture ran and its
+    /// result held no actions, as a step of an episode that ended before
+    /// its chunk was sent.
+    #[error("the step of capture {capture_time_us} us ended with no actions")]
+    NoActions {
+        /// The stamp of the capture.
+        capture_time_us: i64,
+    },
+    /// In stepped mode, the result of the step requested with the capture
+    /// held actions this robot refused, as it refuses a malformed `actions`
+    /// message.
+    #[error("the result of the step of capture {capture_time_us} us was refused: {error}")]
+    InvalidResponse {
+        /// The stamp of the capture.
+        capture_time_us: i64,
+        /// Why the actions were refused.
+        error: ActionsError,
+    },
+    /// In stepped mode, the step request of the capture was refused, or its
+    /// result never came.
+    #[error("the step of capture {capture_time_us} us failed: {reason}")]
+    RequestFailed {
+        /// The stamp of the capture.
+        capture_time_us: i64,
+        /// Why the step failed.
+        reason: String,
     },
     /// The robot disconnected, or lost its session, before the capture got
     /// an answer.
@@ -255,6 +287,13 @@ impl PendingCaptures {
                 episode_id,
             })
         });
+    }
+
+    /// Ends every capture stamped `capture_time_us` with `error`, as the
+    /// step requested with it ended without actions, and tells each older
+    /// one it was skipped.
+    pub fn end_without_actions(&self, capture_time_us: i64, error: PendingError) {
+        self.settle(capture_time_us, || Err(error.clone()));
     }
 
     /// Ends every capture still waiting with [`PendingError::Disconnected`].

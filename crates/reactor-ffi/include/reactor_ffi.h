@@ -1351,7 +1351,8 @@ typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, 
 /* What became of a capture sent with reactor_robot_send_pending(). */
 #define REACTOR_PENDING_ACTIONS       0  /* its actions came */
 #define REACTOR_PENDING_SKIPPED       1  /* a newer capture was answered first */
-#define REACTOR_PENDING_FAILED        2  /* the policy failed on its step */
+#define REACTOR_PENDING_FAILED        2  /* the policy failed on its step; stepped:
+                                            its step request or result failed */
 #define REACTOR_PENDING_OTHER_EPISODE 3  /* its chunk was of another episode */
 #define REACTOR_PENDING_DISCONNECTED  4  /* the robot disconnected first */
 

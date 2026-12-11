@@ -24,6 +24,12 @@
 //! A capture's frames reach the runtime as its step begins, just before its
 //! request, never while it waits: a capture replaced in the slot sends
 //! nothing at all.
+//!
+//! A step's result answers its capture: its data holds the fields of the
+//! `actions` message every other connection receives for the step, and
+//! [`deliver_step_actions`] hands them to the robot's actions thread, so the
+//! robot gets the same [`Actions`](crate::Actions) as in a streamed session,
+//! through the same callback and pending captures.
 
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +42,7 @@ use reactor_core::reactor::Reactor;
 use reactor_core::step::{StepCommand, StepOutput};
 use serde_json::{json, Value};
 
+use crate::actions::StepActions;
 use crate::capture::Capture;
 use crate::send::{to_bgra, OBSERVE};
 
@@ -130,6 +137,28 @@ pub struct StepStats {
 /// What is called with each step's outcome, on the task that drives the
 /// steps: the stamp of its capture, and its result.
 pub type StepDone = Box<dyn FnMut(i64, Result<StepOutput, CoreError>) + Send>;
+
+/// The [`StepDone`] of a robot: hands the actions in each step's result to
+/// `actions`, which delivers them as an `actions` message of a streamed
+/// session ([`PolicyMessage::from_step`](crate::PolicyMessage::from_step)),
+/// and logs a step that did not run or whose result never came and tells
+/// `actions` of it, which ends the wait of its capture.
+pub fn deliver_step_actions(actions: StepActions) -> StepDone {
+    Box::new(move |capture_time_us, outcome| match outcome {
+        Ok(output) => {
+            log::debug!(
+                "step {} of capture {capture_time_us} us took {:.3} s",
+                output.step,
+                output.elapsed
+            );
+            actions.deliver(capture_time_us, &output);
+        }
+        Err(error) => {
+            log::warn!("the step of capture {capture_time_us} us failed: {error}");
+            actions.fail(capture_time_us, &error);
+        }
+    })
+}
 
 /// The steps of a stepped robot: at most one in flight, and a slot of one for
 /// the capture that waits for it.

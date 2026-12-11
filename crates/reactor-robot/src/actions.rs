@@ -19,20 +19,32 @@
 //! tells the robot's holds, in that order too, of every chunk handed on and
 //! of every reason to hold that arrives with the session's events
 //! ([`hold`](crate::hold)).
+//!
+//! In a stepped session the robot reads its actions in each step's result
+//! instead ([`PolicyMessage::from_step`]): the result's data holds the same
+//! fields as the `actions` message every other connection, an operator's
+//! among them, receives for that step, so both give the same [`Actions`], and
+//! the same a streamed step gives. [`StepActions`] hands each result to the
+//! same thread, which delivers it as it does an `actions` message. A step
+//! that ends without actions, with none in its result, with actions refused,
+//! or with its request failed, ends the wait of its capture there too
+//! ([`PendingError`]).
 
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
-use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::executor::block_on;
-use futures::StreamExt;
+use futures::{future, stream, StreamExt};
+use reactor_core::error::CoreError;
 use reactor_core::events::ReactorEvent;
 use reactor_core::state::ReactorStatus;
+use reactor_core::step::StepOutput;
 use serde_json::{Map, Value};
 
 use crate::episode::{EpisodeMessage, EpisodeState, EpisodeTracker};
 use crate::hold::{policy_disabled, HoldMonitor, HoldReason};
-use crate::pending::PendingCaptures;
+use crate::pending::{PendingCaptures, PendingError};
 
 /// The message a step's actions arrive as.
 pub const ACTIONS: &str = "actions";
@@ -185,6 +197,38 @@ impl PolicyMessage {
             _ => None,
         }
     }
+
+    /// Reads the result of a stepped step requested with the capture stamped
+    /// `capture_time_us`: the robot's side of a stepped session.
+    ///
+    /// The result's `data` is the `data` object of the `actions` message that
+    /// every other connection receives for the same step, so it parses into
+    /// the same [`Actions`] that message does, and the same a streamed step
+    /// gives. A step whose policy failed carries the reason as its error
+    /// instead, read as [`ActionsFailed`], whose `step` is the result's
+    /// number counted from 0, as the policy counts its steps. Returns `None`
+    /// for a step that ran and has no actions, as one of an episode that
+    /// ended before its chunk was sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`PolicyMessage::parse`]; also when `data` is not JSON, and when its
+    /// `capture_time_us` is not `capture_time_us`, as the actions then answer
+    /// another capture.
+    pub fn from_step(
+        capture_time_us: i64,
+        output: &StepOutput,
+    ) -> Option<Result<PolicyMessage, ActionsError>> {
+        if let Some(reason) = &output.error {
+            return Some(Ok(PolicyMessage::Failed(ActionsFailed {
+                step: output.step.saturating_sub(1),
+                capture_time_us,
+                reason: reason.clone(),
+            })));
+        }
+        let data = output.data.as_deref()?;
+        Some(Actions::from_step_data(capture_time_us, data).map(PolicyMessage::Actions))
+    }
 }
 
 impl Actions {
@@ -217,6 +261,32 @@ impl Actions {
             generate_ms: fields.number("generate_ms")?,
             observation_age_ms: fields.number("observation_age_ms")?,
         })
+    }
+
+    /// Parses the `data` of a stepped step's result, the JSON of an `actions`
+    /// message's `data`, for the step requested with the capture stamped
+    /// `capture_time_us`.
+    fn from_step_data(capture_time_us: i64, data: &[u8]) -> Result<Actions, ActionsError> {
+        let invalid = |field, expected, got: String| ActionsError::Invalid {
+            message: ACTIONS,
+            field,
+            expected,
+            got,
+        };
+        let data: Value = serde_json::from_slice(data)
+            .map_err(|error| invalid("data", "a JSON object", error.to_string()))?;
+        let actions = Actions::parse(&data)?;
+        if actions.capture_time_us != capture_time_us {
+            return Err(invalid(
+                "capture_time_us",
+                "the stamp of the capture the step was requested with",
+                format!(
+                    "{} for a step of {capture_time_us}",
+                    actions.capture_time_us
+                ),
+            ));
+        }
+        Ok(actions)
     }
 }
 
@@ -402,6 +472,10 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// ([`hold`](crate::hold)). A callback that panics is logged and delivery
 /// goes on with the next message. The thread ends when the core client is
 /// dropped.
+///
+/// The actions of a stepped step, read from its result and handed in through
+/// [`ActionsDelivery::step_actions`], are delivered in turn with the events,
+/// under the same rules.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
     player: Arc<Mutex<Player>>,
@@ -409,6 +483,77 @@ pub struct ActionsDelivery {
     newest_step: Arc<Mutex<Option<u64>>>,
     episodes: Arc<EpisodeTracker>,
     pending: Arc<PendingCaptures>,
+    steps: StepActions,
+}
+
+/// Hands the results of a stepped robot's steps to its actions thread, which
+/// delivers the actions each one holds as it does an `actions` message.
+#[derive(Clone)]
+pub struct StepActions {
+    sender: UnboundedSender<StepCompletion>,
+}
+
+/// A policy message as read, or why it was refused.
+type PolicyResult = Result<PolicyMessage, ActionsError>;
+
+/// How a stepped step ended, for the capture it was requested with.
+struct StepCompletion {
+    /// The stamp of the capture the step was requested with.
+    capture_time_us: i64,
+    outcome: StepOutcome,
+}
+
+/// What a stepped step ended with.
+enum StepOutcome {
+    /// Its result, read as the policy's message, or why it was refused.
+    Policy(PolicyResult),
+    /// Its result held no actions.
+    NoActions,
+    /// Its request was refused, or its result never came.
+    RequestFailed(String),
+}
+
+impl StepActions {
+    /// Reads the result of the step requested with the capture stamped
+    /// `capture_time_us` ([`PolicyMessage::from_step`]) and hands what it
+    /// holds to the actions thread: its actions or its failure, or, for a
+    /// result with none or with actions refused, that the capture gets none.
+    /// Once the thread ended, with its core client, nothing is handed on.
+    pub fn deliver(&self, capture_time_us: i64, output: &StepOutput) {
+        let outcome = match PolicyMessage::from_step(capture_time_us, output) {
+            Some(policy) => StepOutcome::Policy(policy),
+            None => StepOutcome::NoActions,
+        };
+        self.send(capture_time_us, outcome);
+    }
+
+    /// Tells the actions thread that the step requested with the capture
+    /// stamped `capture_time_us` failed with `error`: refused, or lost
+    /// before its result came, so the capture gets no actions.
+    pub fn fail(&self, capture_time_us: i64, error: &CoreError) {
+        self.send(
+            capture_time_us,
+            StepOutcome::RequestFailed(error.to_string()),
+        );
+    }
+
+    fn send(&self, capture_time_us: i64, outcome: StepOutcome) {
+        // Fails only once the thread is gone, with nobody left to tell.
+        let _ = self.sender.unbounded_send(StepCompletion {
+            capture_time_us,
+            outcome,
+        });
+    }
+}
+
+/// What the actions thread reads, in the order it arrived.
+enum Incoming {
+    /// An event of the core client.
+    Event(ReactorEvent),
+    /// How a stepped step ended.
+    Step(StepCompletion),
+    /// The core client is gone.
+    Closed,
 }
 
 impl ActionsDelivery {
@@ -438,9 +583,10 @@ impl ActionsDelivery {
         };
         let tracker = Arc::clone(&episodes);
         let captures = Arc::clone(&pending);
+        let (sender, steps) = mpsc::unbounded();
         thread::Builder::new()
             .name("reactor-robot-actions".into())
-            .spawn(move || deliver(events, &slots, &tracker, &captures))
+            .spawn(move || deliver(events, steps, &slots, &tracker, &captures))
             .expect("failed to start the robot's actions thread");
         ActionsDelivery {
             callback,
@@ -449,7 +595,13 @@ impl ActionsDelivery {
             newest_step,
             episodes,
             pending,
+            steps: StepActions { sender },
         }
+    }
+
+    /// What hands the results of a stepped robot's steps to this thread.
+    pub fn step_actions(&self) -> StepActions {
+        self.steps.clone()
     }
 
     /// The captures waiting for their actions, for the robot to note each one
@@ -561,16 +713,38 @@ fn call_guarded(callback: &ActionsCallback, actions: Actions) {
     }
 }
 
-/// The actions thread: one event at a time, until the core client is gone.
+/// The actions thread: one event or step at a time, until the core client is
+/// gone.
 fn deliver(
-    mut events: UnboundedReceiver<ReactorEvent>,
+    events: UnboundedReceiver<ReactorEvent>,
+    steps: UnboundedReceiver<StepCompletion>,
     slots: &Slots,
     episodes: &EpisodeTracker,
     pending: &PendingCaptures,
 ) {
+    let events = events
+        .map(Incoming::Event)
+        .chain(stream::once(future::ready(Incoming::Closed)));
+    let mut incoming = stream::select(events, steps.map(Incoming::Step));
     // Whether this thread saw the session ready and not lost since.
     let mut ready = false;
-    while let Some(event) = block_on(events.next()) {
+    while let Some(incoming) = block_on(incoming.next()) {
+        let event = match incoming {
+            Incoming::Event(event) => event,
+            Incoming::Step(step) => {
+                // Step results come on a stream of their own, so one can be
+                // read after the disconnect that followed it: it is dropped,
+                // as a lost session never plays a chunk, and the disconnect
+                // already ended the wait of its capture.
+                if ready {
+                    complete_step(step, slots, episodes, pending);
+                } else {
+                    log::debug!("dropped a step's result read while the session was not ready");
+                }
+                continue;
+            }
+            Incoming::Closed => break,
+        };
         let message = match event {
             ReactorEvent::Message(message) => message,
             ReactorEvent::StatusChanged(ReactorStatus::Ready) => {
@@ -624,68 +798,108 @@ fn deliver(
         if policy_disabled(&message) {
             slots.hold(HoldReason::PolicyDisabled, None);
         }
-        match PolicyMessage::parse(&message) {
-            None => {}
-            Some(Ok(PolicyMessage::Actions(actions))) if !episodes.admits(actions.episode_id) => {
-                pending.drop_other_episode(&actions);
-                log::debug!(
-                    "dropped the actions of step {}: episode {:?} is not the one running ({:?})",
-                    actions.step,
-                    actions.episode_id,
-                    episodes.state()
-                );
-            }
-            Some(Ok(PolicyMessage::Actions(actions))) => {
-                pending.answer(&actions);
-                // The newest step of the session, as the model only takes a
-                // report on its newest: a late or repeated older chunk keeps it.
-                let mut newest = slots.newest_step.lock().unwrap();
-                *newest = Some(newest.map_or(actions.step, |n| n.max(actions.step)));
-                drop(newest);
-                if let Some(holds) = slots.holds.upgrade() {
-                    holds.chunk(&actions);
-                }
-                // Called under the lock, so once close_player returns no chunk
-                // reaches the player until it is opened again.
-                let played = {
-                    let player = slots.player.lock().unwrap();
-                    match (&player.play, player.gate) {
-                        (Some(play), Gate::Open) => {
-                            play(actions.clone());
-                            true
-                        }
-                        _ => false,
-                    }
-                };
-                // Taken out of the lock, so the callback may set another.
-                let current = slots.callback.lock().unwrap().clone();
-                let episode_id = actions.episode_id;
-                let taken = played || current.is_some();
-                if let Some(current) = current {
-                    call_guarded(&current, actions);
-                }
-                // Counted once the callback returned, so a robot waiting for
-                // an episode's last step finds it played; actions neither the
-                // player nor a callback took were not played, and do not count.
-                if let (true, Some(id)) = (taken, episode_id) {
-                    episodes.count_step(id);
-                }
-            }
-            Some(Ok(PolicyMessage::Failed(failed))) => {
-                pending.fail(&failed);
-                let detail = format!("step {}: {}", failed.step, failed.reason);
-                slots.hold(HoldReason::ActionsFailed, Some(detail));
-                log::warn!(
-                    "the policy failed on step {} (capture {} us): {}",
-                    failed.step,
-                    failed.capture_time_us,
-                    failed.reason
-                );
-            }
-            Some(Err(error)) => log::warn!("refused a message from the policy: {error}"),
+        if let Some(policy) = PolicyMessage::parse(&message) {
+            hand_on(policy, slots, episodes, pending);
         }
     }
     pending.disconnect();
+}
+
+/// Hands on how a stepped step ended: what its result said, as a message
+/// would, or, when it gave no actions, why, to the capture it was requested
+/// with.
+fn complete_step(
+    step: StepCompletion,
+    slots: &Slots,
+    episodes: &EpisodeTracker,
+    pending: &PendingCaptures,
+) {
+    let capture_time_us = step.capture_time_us;
+    let error = match step.outcome {
+        StepOutcome::Policy(Err(error)) => {
+            log::warn!("refused the result of the step of capture {capture_time_us} us: {error}");
+            PendingError::InvalidResponse {
+                capture_time_us,
+                error,
+            }
+        }
+        StepOutcome::Policy(policy) => return hand_on(policy, slots, episodes, pending),
+        StepOutcome::NoActions => PendingError::NoActions { capture_time_us },
+        StepOutcome::RequestFailed(reason) => PendingError::RequestFailed {
+            capture_time_us,
+            reason,
+        },
+    };
+    pending.end_without_actions(capture_time_us, error);
+}
+
+/// Hands on what the policy said of one step, whether it arrived as a
+/// message or in a step's result.
+fn hand_on(
+    policy: PolicyResult,
+    slots: &Slots,
+    episodes: &EpisodeTracker,
+    pending: &PendingCaptures,
+) {
+    match policy {
+        Ok(PolicyMessage::Actions(actions)) if !episodes.admits(actions.episode_id) => {
+            pending.drop_other_episode(&actions);
+            log::debug!(
+                "dropped the actions of step {}: episode {:?} is not the one running ({:?})",
+                actions.step,
+                actions.episode_id,
+                episodes.state()
+            );
+        }
+        Ok(PolicyMessage::Actions(actions)) => {
+            pending.answer(&actions);
+            // The newest step of the session, as the model only takes a
+            // report on its newest: a late or repeated older chunk keeps it.
+            let mut newest = slots.newest_step.lock().unwrap();
+            *newest = Some(newest.map_or(actions.step, |n| n.max(actions.step)));
+            drop(newest);
+            if let Some(holds) = slots.holds.upgrade() {
+                holds.chunk(&actions);
+            }
+            // Called under the lock, so once close_player returns no chunk
+            // reaches the player until it is opened again.
+            let played = {
+                let player = slots.player.lock().unwrap();
+                match (&player.play, player.gate) {
+                    (Some(play), Gate::Open) => {
+                        play(actions.clone());
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            // Taken out of the lock, so the callback may set another.
+            let current = slots.callback.lock().unwrap().clone();
+            let episode_id = actions.episode_id;
+            let taken = played || current.is_some();
+            if let Some(current) = current {
+                call_guarded(&current, actions);
+            }
+            // Counted once the callback returned, so a robot waiting for
+            // an episode's last step finds it played; actions neither the
+            // player nor a callback took were not played, and do not count.
+            if let (true, Some(id)) = (taken, episode_id) {
+                episodes.count_step(id);
+            }
+        }
+        Ok(PolicyMessage::Failed(failed)) => {
+            pending.fail(&failed);
+            let detail = format!("step {}: {}", failed.step, failed.reason);
+            slots.hold(HoldReason::ActionsFailed, Some(detail));
+            log::warn!(
+                "the policy failed on step {} (capture {} us): {}",
+                failed.step,
+                failed.capture_time_us,
+                failed.reason
+            );
+        }
+        Err(error) => log::warn!("refused a message from the policy: {error}"),
+    }
 }
 
 #[cfg(test)]
@@ -825,6 +1039,111 @@ mod tests {
         }
         thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(delivery.newest_step(), Some(5));
+    }
+
+    /// The wait of a capture whose step ended with `end`, told to a ready
+    /// actions thread.
+    fn step_ends(stamp: i64, end: impl FnOnce(&StepActions)) -> Result<Actions, PendingError> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = ActionsDelivery::start(rx, Weak::new());
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Ready))
+            .unwrap();
+        // A chunk of an older capture, read once the thread read the session
+        // ready: step outcomes come on a stream of their own, and one read
+        // before that would be dropped.
+        let mut older = actions();
+        older["data"]["capture_time_us"] = json!(stamp - 1);
+        tx.unbounded_send(ReactorEvent::Message(older)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while delivery.newest_step().is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let waiting = delivery.pending().register(stamp);
+        end(&delivery.step_actions());
+        waiting.result(Some(std::time::Duration::from_secs(5)))
+    }
+
+    #[test]
+    fn a_step_whose_result_holds_no_actions_ends_its_captures_wait() {
+        let stamp = 1_712_345_678_901;
+        assert_eq!(
+            step_ends(stamp, |steps| steps
+                .deliver(stamp, &step_output(None, None))),
+            Err(PendingError::NoActions {
+                capture_time_us: stamp
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_whose_actions_are_refused_ends_its_captures_wait() {
+        // The result answers another capture than the one it was requested with.
+        let message = actions();
+        let stamp = message["data"]["capture_time_us"].as_i64().unwrap() + 1;
+        let outcome = step_ends(stamp, |steps| {
+            steps.deliver(stamp, &step_output(Some(&message["data"]), None))
+        });
+        assert!(
+            matches!(
+                outcome,
+                Err(PendingError::InvalidResponse {
+                    capture_time_us,
+                    error: ActionsError::Invalid {
+                        field: "capture_time_us",
+                        ..
+                    },
+                }) if capture_time_us == stamp
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_whose_request_failed_ends_its_captures_wait() {
+        let stamp = 1_712_345_678_901;
+        let error = CoreError::InvalidState("not connected".into());
+        assert_eq!(
+            step_ends(stamp, |steps| steps.fail(stamp, &error)),
+            Err(PendingError::RequestFailed {
+                capture_time_us: stamp,
+                reason: error.to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_result_read_after_the_session_was_lost_is_not_played() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = ActionsDelivery::start(rx, Weak::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let played = Arc::clone(&seen);
+        delivery.set_player(Arc::new(move |actions: Actions| {
+            played
+                .lock()
+                .unwrap()
+                .push(format!("play {}", actions.step));
+        }));
+        let stopped = Arc::clone(&seen);
+        delivery.set_stop_player(Arc::new(move || {
+            stopped.lock().unwrap().push("stop".into())
+        }));
+
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Ready))
+            .unwrap();
+        tx.unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Disconnected))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let message = actions();
+        let stamp = message["data"]["capture_time_us"].as_i64().unwrap();
+        delivery
+            .step_actions()
+            .deliver(stamp, &step_output(Some(&message["data"]), None));
+        thread::sleep(std::time::Duration::from_millis(50));
+
+        assert_eq!(*seen.lock().unwrap(), ["stop"]);
     }
 
     fn with(field: &str, value: Value) -> Value {
@@ -1036,6 +1355,154 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    /// The result of a stepped step as the robot that requested it reads it:
+    /// `data` is the JSON of the `actions` message's `data`, as the runtime
+    /// encodes it.
+    fn step_output(data: Option<&Value>, error: Option<&str>) -> StepOutput {
+        StepOutput {
+            step: 8,
+            tracks: Vec::new(),
+            elapsed: 0.041,
+            files: Vec::new(),
+            error: error.map(str::to_owned),
+            data: data.map(|data| serde_json::to_vec(data).unwrap()),
+        }
+    }
+
+    fn from_step(capture_time_us: i64, output: &StepOutput) -> Result<Actions, ActionsError> {
+        match PolicyMessage::from_step(capture_time_us, output).expect("a step with actions") {
+            Ok(PolicyMessage::Actions(actions)) => Ok(actions),
+            Ok(other) => panic!("expected actions, got {other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[test]
+    fn a_step_result_and_the_broadcast_give_the_actions_of_a_streamed_step() {
+        // Streamed: every connection gets the `actions` message. Stepped: the
+        // requester reads its data in the step's result, and everyone else,
+        // an operator among them, gets that same message.
+        let message = actions();
+        let streamed = parse_actions(&message).unwrap();
+        let stamp = streamed.capture_time_us;
+        let stepped = from_step(stamp, &step_output(Some(&message["data"]), None)).unwrap();
+        let broadcast = parse_actions(&message).unwrap();
+        assert_eq!(stepped, streamed);
+        assert_eq!(broadcast, streamed);
+        // The step is the policy's, from the data, not the result's number.
+        assert_eq!(stepped.step, 7);
+    }
+
+    #[test]
+    fn a_step_results_data_follows_the_rules_of_an_actions_message() {
+        // Integers arriving as JSON numbers, as in the message.
+        let mut message = with("step", json!(7.0));
+        message["data"]["capture_time_us"] = json!(1_712_345_678_901.0);
+        let read = from_step(
+            1_712_345_678_901,
+            &step_output(Some(&message["data"]), None),
+        );
+        assert_eq!(read.unwrap().step, 7);
+
+        let ragged = with("chunk", json!([[1.0], [2.0, 3.0]]));
+        assert!(matches!(
+            from_step(1_712_345_678_901, &step_output(Some(&ragged["data"]), None)),
+            Err(ActionsError::Invalid { field: "chunk", .. })
+        ));
+        let mut missing = actions();
+        missing["data"].as_object_mut().unwrap().remove("dt_ms");
+        assert_eq!(
+            from_step(
+                1_712_345_678_901,
+                &step_output(Some(&missing["data"]), None)
+            ),
+            Err(ActionsError::Missing {
+                message: "actions",
+                field: "dt_ms"
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_result_that_is_not_json_or_answers_another_capture_is_refused() {
+        let mut output = step_output(None, None);
+        output.data = Some(b"\x00not json".to_vec());
+        assert!(matches!(
+            from_step(1, &output),
+            Err(ActionsError::Invalid { field: "data", .. })
+        ));
+        let output = step_output(Some(&actions()["data"]), None);
+        assert!(matches!(
+            from_step(1_712_345_678_902, &output),
+            Err(ActionsError::Invalid {
+                field: "capture_time_us",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_step_whose_policy_failed_is_read_as_actions_failed() {
+        let output = step_output(None, Some("RuntimeError: out of memory"));
+        assert_eq!(
+            PolicyMessage::from_step(1_712_345_678_934, &output),
+            Some(Ok(PolicyMessage::Failed(ActionsFailed {
+                step: 7,
+                capture_time_us: 1_712_345_678_934,
+                reason: "RuntimeError: out of memory".into(),
+            })))
+        );
+    }
+
+    #[test]
+    fn a_step_with_no_actions_hands_nothing_on() {
+        assert_eq!(PolicyMessage::from_step(1, &step_output(None, None)), None);
+    }
+
+    #[test]
+    fn the_actions_thread_delivers_a_step_result_as_it_does_an_actions_message() {
+        let (events, receiver) = mpsc::unbounded();
+        let delivery = ActionsDelivery::start(receiver, Weak::new());
+        let (sender, delivered) = std::sync::mpsc::channel();
+        delivery.set(Arc::new(move |actions| sender.send(actions).unwrap()));
+        let pending = delivery.pending().register(1_712_345_678_901);
+        // Step results are read while the session is ready, as they only come then.
+        events
+            .unbounded_send(ReactorEvent::StatusChanged(ReactorStatus::Ready))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let message = actions();
+        delivery.step_actions().deliver(
+            1_712_345_678_901,
+            &step_output(Some(&message["data"]), None),
+        );
+        let wait = std::time::Duration::from_secs(5);
+        let stepped = delivered.recv_timeout(wait).unwrap();
+        assert_eq!(stepped, parse_actions(&message).unwrap());
+        assert_eq!(delivery.newest_step(), Some(7));
+        assert_eq!(pending.result(Some(wait)), Ok(stepped.clone()));
+
+        // A message on the events arrives at the same callback, the same.
+        events
+            .unbounded_send(ReactorEvent::Message(message))
+            .unwrap();
+        assert_eq!(delivered.recv_timeout(wait).unwrap(), stepped);
+
+        // Once the core client is gone, the thread ends and a step's result
+        // is no longer handed on.
+        drop(events);
+        let steps = delivery.step_actions();
+        let deadline = std::time::Instant::now() + wait;
+        while !steps.sender.is_closed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the thread never ended"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
