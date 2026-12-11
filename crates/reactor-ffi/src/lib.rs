@@ -2399,7 +2399,8 @@ pub extern "C" fn reactor_frame_delivered() {
 /// The connection a frame push belongs to. A binding reads it as the app
 /// hands it a frame, before its own work, and passes it to
 /// [`reactor_push_video_frame_timed`], so a reconnect during that work leaves
-/// the frame with the connection it was pushed on. 0 for a null handle.
+/// the frame with the connection it was pushed on: the frame is dropped
+/// rather than sent into the new connection. 0 for a null handle.
 ///
 /// # Safety
 ///

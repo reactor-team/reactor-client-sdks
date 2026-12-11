@@ -115,6 +115,45 @@ impl FrameSink for Reactor {
     }
 }
 
+/// The core client, for the frames of one of its connections only: once a
+/// newer connection began, a frame of this one is dropped instead of reaching
+/// the new session. A push already handed to the transport finishes before
+/// the next connection starts ([`Reactor::push_video_frame_of`]).
+pub(crate) struct ConnectionSink {
+    reactor: Arc<Reactor>,
+    connection: u64,
+}
+
+impl ConnectionSink {
+    /// A sink for `reactor`'s current connection.
+    pub(crate) fn current(reactor: &Arc<Reactor>) -> Arc<dyn FrameSink> {
+        Arc::new(ConnectionSink {
+            reactor: Arc::clone(reactor),
+            connection: reactor.push_begin(),
+        })
+    }
+}
+
+impl FrameSink for ConnectionSink {
+    fn push(&self, frame: EncoderFrame<'_>) {
+        let pushed = self.reactor.push_video_frame_of(
+            self.connection,
+            frame.track,
+            frame.bgra,
+            frame.width,
+            frame.height,
+            &[],
+            frame.capture_time_us,
+        );
+        if !pushed {
+            log::debug!(
+                "dropped a frame of {} from a connection that ended",
+                frame.track
+            );
+        }
+    }
+}
+
 /// The queues of a connected robot's cameras, one thread each.
 ///
 /// Dropping it closes the queues: frames still waiting are discarded, and

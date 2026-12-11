@@ -73,7 +73,7 @@ use crate::reconnect::{ConnectionDelivery, ConnectionEvent, ConnectionState, Lin
 use crate::registry::{set_command, set_data, CameraMismatch, Registry, SetError};
 use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::run::{self, CameraFrame, Readers, RunError, RunHandle, RunStats};
-use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
+use crate::send::{send_observe, CameraSendStats, ConnectionSink, FrameQueues, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
 use crate::stepped::{deliver_step_actions, Slotted, StepStats, Stepper};
 
@@ -1385,6 +1385,14 @@ impl Robot {
     /// [`Robot::run_clock_offset`] once this returns, so the model's metrics
     /// never hold up the connection.
     ///
+    /// Starting a connection, or reestablishing one, waits for every camera
+    /// frame push already handed to the transport to return, so no frame of
+    /// one connection reaches the next. That wait has no bound: if a push
+    /// never returns from the encoder or the transport, connection startup
+    /// waits indefinitely. The wait is synchronous, so cancelling this future,
+    /// or its timeout, does not interrupt it, and on a shared runtime it holds
+    /// the worker thread it runs on.
+    ///
     /// # Errors
     ///
     /// [`RobotError::Core`] when the session, the transport or a publish
@@ -1488,7 +1496,9 @@ impl Robot {
     /// [`RobotError::Core`] when the operating system cannot start a camera's
     /// send thread.
     fn connected_with(&self, cameras: Vec<String>) -> Result<(), RobotError> {
-        let sink = Arc::clone(&self.reactor) as Arc<dyn FrameSink>;
+        // Bound to this connection: a frame still on its way when the robot
+        // reconnects never reaches the next session.
+        let sink = ConnectionSink::current(&self.reactor);
         let queues = FrameQueues::try_start(&cameras, sink).map_err(|error| {
             RobotError::Core(CoreError::InvalidState(format!(
                 "could not start a camera's send thread: {error}"
