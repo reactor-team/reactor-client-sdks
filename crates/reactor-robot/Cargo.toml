@@ -24,6 +24,10 @@ parquet      = { version = "57", default-features = false, optional = true }
 # Uncompressed chunks; no zstd or lz4.
 mcap         = { version = "0.24", default-features = false, optional = true }
 
+# The V4L2 source's system calls (`sources::v4l2`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 prost = { workspace = true }
 tokio = { workspace = true }

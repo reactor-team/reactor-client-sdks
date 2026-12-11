@@ -204,6 +204,55 @@ impl PushSource {
     /// the newest pushed before. The source is left as it was.
     pub fn push(&self, image: Image<'_>, capture_time_us: i64) -> Result<(), PushError> {
         let checked = check(&image, capture_time_us);
+        self.store(checked, capture_time_us, || CameraFrame {
+            width: image.width,
+            height: image.height,
+            format: image.format,
+            data: image.data.to_vec(),
+            capture_time_us: Some(capture_time_us),
+        })
+    }
+
+    /// [`push`](Self::push) for a frame the caller owns, kept without a
+    /// copy: for a source that converts each frame into a buffer of its own.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_pointer_width = "64")),
+        allow(dead_code, reason = "only the Linux V4L2 source pushes owned frames")
+    )]
+    pub(crate) fn push_owned(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        data: Vec<u8>,
+        capture_time_us: i64,
+    ) -> Result<(), PushError> {
+        let checked = check(
+            &Image {
+                width,
+                height,
+                format,
+                data: &data,
+            },
+            capture_time_us,
+        );
+        self.store(checked, capture_time_us, move || CameraFrame {
+            width,
+            height,
+            format,
+            data,
+            capture_time_us: Some(capture_time_us),
+        })
+    }
+
+    /// Keeps the frame `frame` makes as the newest, once `checked` and the
+    /// stamp passed, or counts it refused.
+    fn store(
+        &self,
+        checked: Result<(), PushError>,
+        capture_time_us: i64,
+        frame: impl FnOnce() -> CameraFrame,
+    ) -> Result<(), PushError> {
         let mut slot = self.lock();
         if let Err(error) = checked {
             slot.stats.refused += 1;
@@ -224,14 +273,7 @@ impl PushSource {
                 newest_us,
             });
         }
-        let frame = CameraFrame {
-            width: image.width,
-            height: image.height,
-            format: image.format,
-            data: image.data.to_vec(),
-            capture_time_us: Some(capture_time_us),
-        };
-        if slot.frame.replace(frame).is_some() {
+        if slot.frame.replace(frame()).is_some() {
             slot.stats.overwritten += 1;
         }
         slot.newest_us = Some(capture_time_us);
@@ -314,4 +356,31 @@ fn check(image: &Image<'_>, capture_time_us: i64) -> Result<(), PushError> {
         return Err(PushError::NegativeStamp { capture_time_us });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_pushed_owned_is_kept_without_a_copy() {
+        let source = PushSource::new();
+        let data = vec![7u8; 2 * 2 * 3];
+        let pointer = data.as_ptr();
+        source
+            .push_owned(2, 2, PixelFormat::Rgb8, data, Clock::new().now_us())
+            .unwrap();
+        let frame = source.take().expect("the frame waits");
+        assert_eq!(frame.data.as_ptr(), pointer);
+        assert!(matches!(
+            source.push_owned(
+                2,
+                2,
+                PixelFormat::Rgb8,
+                vec![0; 3],
+                Clock::new().now_us() + 1
+            ),
+            Err(PushError::WrongBufferSize { .. })
+        ));
+    }
 }
