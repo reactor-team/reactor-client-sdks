@@ -7,8 +7,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-11
+
 ### Added
 
+- `Reactor(..., extraHeaders: [...])` sends extra HTTP headers on every
+  coordinator and signaling request the client makes, including those of a
+  stepped client. Reserved header names are rejected when the client connects.
+- `Reactor.TokenOptions(extraHeaders: [...])` sends extra HTTP headers on the
+  token request. Reserved header names fail the call.
 - tvOS 17, experimental and receive-only. The package declares tvOS and the
   sources compile for it: `Reactor`, `ReactorVideoView` and `Speaker` are
   available, `Camera` and `Microphone` are marked unavailable on tvOS. The

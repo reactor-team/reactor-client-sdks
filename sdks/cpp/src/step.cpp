@@ -277,6 +277,9 @@ ReactorHandle* ClientImpl::create_handle_with_options(const ReactorCallbacks& ca
   if (step_timeout_seconds_) {
     options["step_timeout_seconds"] = *step_timeout_seconds_;
   }
+  if (!extra_headers_json_.empty()) {
+    options["extra_headers"] = Json::parse(extra_headers_json_);
+  }
   if (max_message_size_) {
     options["max_message_size"] = *max_message_size_;
   }
