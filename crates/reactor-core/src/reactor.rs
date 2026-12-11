@@ -297,6 +297,14 @@ fn check_generation(requested: GenerationMode, session: &SessionResponse) -> Res
     }
 }
 
+thread_local! {
+    /// The error events each [`Reactor`] raised on this thread while it held
+    /// its step input locks, keyed by the reactor's address, to dispatch once
+    /// it released them ([`Reactor::deferring_events`]).
+    static DEFERRED_EVENTS: std::cell::RefCell<Vec<(usize, Vec<ReactorEvent>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A step [`Reactor::begin_step`] checked, gave its input frames and wrote
 /// to the data channel (or failed to), for [`Reactor::send_step`] to await.
 /// Always hand it to `send_step`: that is what forgets the request once its
@@ -490,6 +498,15 @@ impl Reactor {
 
     pub fn subscribe(&self) -> futures::channel::mpsc::UnboundedReceiver<ReactorEvent> {
         self.dispatcher.subscribe()
+    }
+
+    /// [`Reactor::subscribe`], with `tap` called with each event on the
+    /// thread that dispatches it, before it is queued for the receiver.
+    pub fn subscribe_tapped(
+        &self,
+        tap: crate::events::EventTap,
+    ) -> futures::channel::mpsc::UnboundedReceiver<ReactorEvent> {
+        self.dispatcher.subscribe_tapped(tap)
     }
 
     // ------------------------------------------------------------------
@@ -1540,22 +1557,25 @@ impl Reactor {
     ) -> Result<StepRequest, CoreError> {
         let mut request = self.build_step(state, commands)?;
         // The encoders first, then the push lock: the order a frame being
-        // encoded takes them in, as it hands itself on.
-        self.holding_input_encoders(|| {
-            let _serialized = self.push_lock.lock().unwrap();
-            request.media_input = self.step_inputs.take()?;
-            // The frames belong to this attempt: a send that fails takes them
-            // with it, and their encoded tracks start again at keyframes. What
-            // the channel accepts, it delivers; the SDK resends nothing.
-            let encoded_tracks = StepInputs::encoded_tracks(&request.media_input);
-            let pending = self
-                .data
-                .begin(data_client_message::Payload::RequestStep(request));
-            let sent = self.send_pending("step", &pending);
-            if sent.is_err() {
-                self.step_inputs.request_keyframes(&encoded_tracks);
-            }
-            Ok(StepRequest(sent.map(|()| pending)))
+        // encoded takes them in, as it hands itself on. An error raised while
+        // they are held is dispatched once both are released.
+        self.deferring_events(|| {
+            self.holding_input_encoders(|| {
+                let _serialized = self.push_lock.lock().unwrap();
+                request.media_input = self.step_inputs.take()?;
+                // The frames belong to this attempt: a send that fails takes them
+                // with it, and their encoded tracks start again at keyframes. What
+                // the channel accepts, it delivers; the SDK resends nothing.
+                let encoded_tracks = StepInputs::encoded_tracks(&request.media_input);
+                let pending = self
+                    .data
+                    .begin(data_client_message::Payload::RequestStep(request));
+                let sent = self.send_pending("step", &pending);
+                if sent.is_err() {
+                    self.step_inputs.request_keyframes(&encoded_tracks);
+                }
+                Ok(StepRequest(sent.map(|()| pending)))
+            })
         })
     }
 
@@ -1657,6 +1677,54 @@ impl Reactor {
             return encoders.hold(f);
         }
         f()
+    }
+
+    /// Run `f`, which takes the step input locks (the input encoders and
+    /// the push lock), with the error events it raises held back and
+    /// dispatched once it returned and released them, in the order raised.
+    ///
+    /// An event tap runs on the dispatching thread, and may call back into
+    /// this reactor, [`Reactor::begin_step`] or a push among others, which
+    /// take those same locks: dispatched while they are held, it would
+    /// deadlock. Nested calls on the same thread dispatch at the outermost.
+    /// A panic in `f` drops what it raised, as the call it came from failed.
+    fn deferring_events<R>(&self, f: impl FnOnce() -> R) -> R {
+        let key = self as *const Self as usize;
+        let outermost = DEFERRED_EVENTS.with(|deferred| {
+            let mut deferred = deferred.borrow_mut();
+            let nested = deferred.iter().any(|(k, _)| *k == key);
+            if !nested {
+                deferred.push((key, Vec::new()));
+            }
+            !nested
+        });
+        if !outermost {
+            return f();
+        }
+        // Leaves this reactor's queue behind however `f` ends.
+        struct Forget(usize);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                DEFERRED_EVENTS.with(|deferred| {
+                    deferred.borrow_mut().retain(|(k, _)| *k != self.0);
+                });
+            }
+        }
+        let forget = Forget(key);
+        let result = f();
+        let events = DEFERRED_EVENTS.with(|deferred| {
+            let mut deferred = deferred.borrow_mut();
+            deferred
+                .iter_mut()
+                .find(|(k, _)| *k == key)
+                .map(|(_, events)| std::mem::take(events))
+                .unwrap_or_default()
+        });
+        drop(forget);
+        for event in events {
+            self.dispatcher.dispatch(event);
+        }
+        result
     }
 
     pub fn ping(&self) -> Result<(), CoreError> {
@@ -1963,7 +2031,9 @@ impl Reactor {
                 return;
             }
             match raw_audio_frame(data, num_channels) {
-                Some(frame) => self.push_step_input(track_name, WireTrackKind::Audio, frame),
+                Some(frame) => self.deferring_events(|| {
+                    self.push_step_input(track_name, WireTrackKind::Audio, frame)
+                }),
                 None => log::warn!(
                     "dropping audio frame for '{track_name}': {} samples do not divide into {num_channels} channels",
                     data.len()
@@ -2181,9 +2251,9 @@ impl Reactor {
                 };
                 #[cfg(feature = "webrtc-codecs")]
                 if let Some(encoders) = &self.input_encoders {
-                    return encoders.restart(track_name, push);
+                    return self.deferring_events(|| encoders.restart(track_name, push));
                 }
-                push()
+                self.deferring_events(push)
             }
             None => log::warn!(
                 "dropping encoded video frame for '{track_name}': {} bytes of {encoding:?} at {width}x{height} is not a frame",
@@ -2203,30 +2273,34 @@ impl Reactor {
         metadata: Option<&[u8]>,
         capture_time_us: Option<i64>,
     ) {
-        if !self.takes_step_input(track_name, SessionTrackKind::Video) {
-            return;
-        }
-        #[cfg(feature = "webrtc-codecs")]
-        if self.encode_video_frame(
-            track_name,
-            &PushedPicture {
-                pixels: data,
-                width,
-                height,
-                layout,
-                metadata,
-                capture_time_us,
-            },
-        ) {
-            return;
-        }
-        match raw_video_frame(data, width, height, layout, metadata, capture_time_us) {
-            Some(frame) => self.push_step_input(track_name, WireTrackKind::Video, frame),
-            None => log::warn!(
-                "dropping video frame for '{track_name}': {} bytes is not {width}x{height} {layout:?}",
-                data.len()
-            ),
-        }
+        // Pushed with the step input locks held: an error raised meanwhile
+        // is dispatched once they are released.
+        self.deferring_events(|| {
+            if !self.takes_step_input(track_name, SessionTrackKind::Video) {
+                return;
+            }
+            #[cfg(feature = "webrtc-codecs")]
+            if self.encode_video_frame(
+                track_name,
+                &PushedPicture {
+                    pixels: data,
+                    width,
+                    height,
+                    layout,
+                    metadata,
+                    capture_time_us,
+                },
+            ) {
+                return;
+            }
+            match raw_video_frame(data, width, height, layout, metadata, capture_time_us) {
+                Some(frame) => self.push_step_input(track_name, WireTrackKind::Video, frame),
+                None => log::warn!(
+                    "dropping video frame for '{track_name}': {} bytes is not {width}x{height} {layout:?}",
+                    data.len()
+                ),
+            }
+        })
     }
 
     /// Stepped: encode `picture` as the next frame of `track_name`'s stream and
@@ -2905,7 +2979,17 @@ impl Reactor {
             timestamp_ms: self.platform.now_ms(),
         };
         self.state.lock().unwrap().last_error = Some(error.clone());
-        self.dispatcher.dispatch(ReactorEvent::Error(error));
+        // Held back while this thread holds the step input locks.
+        let key = self as *const Self as usize;
+        let mut event = Some(ReactorEvent::Error(error));
+        DEFERRED_EVENTS.with(|deferred| {
+            if let Some((_, events)) = deferred.borrow_mut().iter_mut().find(|(k, _)| *k == key) {
+                events.extend(event.take());
+            }
+        });
+        if let Some(event) = event {
+            self.dispatcher.dispatch(event);
+        }
     }
 }
 
