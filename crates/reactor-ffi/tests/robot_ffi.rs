@@ -1,0 +1,701 @@
+//! The robot's C ABI, called as a host calls it, against a runtime played
+//! in-process.
+//!
+//! [`LocalRuntime`] answers the local HTTP API and the WebRTC signaling, and
+//! [`PolicyTransport`] stands in for the peer connection, answering the
+//! control channel as the runtime does and sending the model's messages on
+//! the data channel. The robot under test is connected through
+//! `connect_with_deps`, the core of `reactor_robot_connect` with the
+//! transport left to the caller; everything after that goes through the C
+//! entry points.
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc;
+use prost::Message as _;
+use reactor_core::error::CoreError;
+use reactor_core::http::{HttpClient, HttpRequest, HttpResponse, Method, StaticAuth};
+use reactor_core::peer::{PeerConnectionState, PeerEvent, PeerTransport, PreparedOffer};
+use reactor_core::protocol::session::TrackCapability;
+use reactor_core::protocol::webrtc::IceServer;
+use reactor_core::protocol::wire::struct_convert::{struct_to_value, value_to_struct};
+use reactor_core::protocol::wire::v1::common::MessageKind;
+use reactor_core::protocol::wire::v1::control::{
+    control_client_message, control_server_message, ControlClientMessage, ControlServerMessage,
+};
+use reactor_core::protocol::wire::v1::data::{
+    data_client_message, data_server_message, DataClientMessage, DataServerMessage,
+};
+use reactor_core::protocol::wire::v1::model::ModelMessage;
+use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
+use reactor_core::reactor::ReactorDeps;
+use reactor_core::runtime::TokioPlatform;
+use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
+use reactor_ffi::robot::{
+    connect_with_deps, REACTOR_PIXEL_FORMAT_RGB8, REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_OK,
+    REACTOR_ROBOT_UNKNOWN_CAMERA,
+};
+use reactor_ffi::{
+    reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
+    reactor_capture_time_us, reactor_free_string, reactor_robot_capture_begin,
+    reactor_robot_clock_now_us, reactor_robot_connect, reactor_robot_destroy,
+    reactor_robot_on_actions, reactor_robot_send, ReactorRobot, ReactorRobotActions,
+};
+use reactor_robot::RobotConfig;
+use serde_json::{json, Value};
+
+const API_URL: &str = "http://localhost:8080";
+
+/// A local runtime's HTTP API and signaling, serving one session of a model
+/// with one camera, `scene`.
+struct LocalRuntime;
+
+#[reactor_core::async_trait]
+impl HttpClient for LocalRuntime {
+    async fn request(&self, req: HttpRequest) -> Result<HttpResponse, CoreError> {
+        let ok = |body: Value| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_string().into_bytes(),
+            })
+        };
+        let path = req.url.strip_prefix(API_URL).unwrap_or(&req.url);
+        let transport = "/sessions/sess_1/transport/webrtc";
+        match (req.method, path) {
+            (Method::Post, "/start_session") => ok(json!({
+                "session_id": "sess_1",
+                "state": "ACTIVE",
+                "selected_transport": {"protocol": "webrtc", "version": "1.0"},
+                "capabilities": {"protocol_version": "1.0", "tracks": [
+                    {"name": "scene", "kind": "video", "direction": "sendonly"},
+                ]},
+            })),
+            (Method::Post, "/stop_session") => ok(json!({})),
+            (Method::Get, p) if p == format!("{transport}/ice_servers") => {
+                ok(json!({"ice_servers": []}))
+            }
+            (Method::Post, p) if p == format!("{transport}/connections") => {
+                ok(json!({"connection_id": 1}))
+            }
+            (Method::Post, p) if p == format!("{transport}/connections/1/sdp_params") => {
+                ok(json!({}))
+            }
+            (Method::Get, p) if p == format!("{transport}/connections/1/sdp_params") => {
+                ok(json!({"sdp_answer": "answer"}))
+            }
+            (Method::Post, p) if p == format!("{transport}/connections/1/ice_candidates") => {
+                ok(json!({}))
+            }
+            _ => Err(CoreError::Http(format!(
+                "local runtime: no route for {:?} {}",
+                req.method, req.url
+            ))),
+        }
+    }
+}
+
+/// The peer connection to the runtime.
+struct PolicyTransport {
+    events: mpsc::UnboundedSender<PeerEvent>,
+    /// Model messages the robot sent on the data channel.
+    sent: Mutex<Vec<Value>>,
+    /// Each camera frame handed to its encoder, with its capture stamp.
+    frames: Mutex<Vec<(String, i64)>>,
+}
+
+impl PolicyTransport {
+    /// Sends `message` from the model, as the runtime broadcasts it.
+    fn broadcast(&self, message: Value) {
+        let encoded = DataServerMessage {
+            request_id: String::new(),
+            kind: MessageKind::Notification as i32,
+            payload: Some(data_server_message::Payload::Message(ModelMessage {
+                r#type: message["type"].as_str().unwrap().into(),
+                data: value_to_struct(message["data"].clone()),
+            })),
+        }
+        .encode_to_vec();
+        // Once the robot is destroyed nobody reads this end any more.
+        let _ = self
+            .events
+            .unbounded_send(PeerEvent::DataChannelMessage(encoded));
+    }
+}
+
+#[reactor_core::async_trait]
+impl PeerTransport for PolicyTransport {
+    async fn prepare(
+        &self,
+        _: &[IceServer],
+        _: &[TrackCapability],
+    ) -> Result<PreparedOffer, CoreError> {
+        Ok(PreparedOffer {
+            sdp_offer: "offer".into(),
+            track_mapping: vec![],
+        })
+    }
+
+    async fn set_remote_description(&self, _: &str) -> Result<(), CoreError> {
+        for event in [
+            PeerEvent::ConnectionStateChanged(PeerConnectionState::Connected),
+            PeerEvent::DataChannelOpen,
+            PeerEvent::ControlChannelOpen,
+        ] {
+            let _ = self.events.unbounded_send(event);
+        }
+        Ok(())
+    }
+
+    fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
+        if let Ok(message) = DataClientMessage::decode(payload) {
+            if let Some(data_client_message::Payload::Command(command)) = message.payload {
+                let data = command.data.map(struct_to_value).unwrap_or(Value::Null);
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push(json!({"type": command.r#type, "data": data}));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
+        let message = ControlClientMessage::decode(payload).expect("a control message");
+        if let Some(control_client_message::Payload::PublishTrack(publish)) = message.payload {
+            let reply = ControlServerMessage {
+                request_id: message.request_id,
+                kind: MessageKind::Response as i32,
+                payload: Some(control_server_message::Payload::PublishTrack(
+                    PublishTrackResponse { name: publish.name },
+                )),
+            };
+            let _ = self
+                .events
+                .unbounded_send(PeerEvent::ControlChannelMessage(reply.encode_to_vec()));
+        }
+        Ok(())
+    }
+
+    async fn set_track_direction(&self, _: &str, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn push_video_frame(&self, _: &str, _: &[u8], _: u32, _: u32) {}
+
+    fn push_video_frame_with_metadata_at(
+        &self,
+        track_name: &str,
+        _: &[u8],
+        _: u32,
+        _: u32,
+        _: &[u8],
+        capture_time_us: i64,
+    ) {
+        self.frames
+            .lock()
+            .unwrap()
+            .push((track_name.to_owned(), capture_time_us));
+    }
+}
+
+/// Connects a robot of `config` to the in-process runtime.
+fn connect(
+    config: RobotConfig,
+) -> (
+    Result<*mut ReactorRobot, (c_int, String)>,
+    Arc<PolicyTransport>,
+) {
+    let (tx, rx) = mpsc::unbounded();
+    let transport = Arc::new(PolicyTransport {
+        events: tx,
+        sent: Mutex::default(),
+        frames: Mutex::default(),
+    });
+    let deps = ReactorDeps {
+        http: Arc::new(LocalRuntime) as SharedHttp,
+        auth: Arc::new(StaticAuth(None)) as SharedAuth,
+        platform: Arc::new(TokioPlatform::new()) as SharedPlatform,
+        peer: transport.clone() as SharedPeer,
+    };
+    let robot = connect_with_deps(config, deps, rx).map(Box::into_raw);
+    (robot, transport)
+}
+
+fn connected() -> (*mut ReactorRobot, Arc<PolicyTransport>) {
+    let (robot, transport) = connect(RobotConfig::new(API_URL, "robot-echo").with_local(true));
+    (robot.expect("the robot connects"), transport)
+}
+
+fn actions(step: u64) -> Value {
+    json!({"type": "actions", "data": {
+        "step": step,
+        "capture_time_us": 1_000_000 + step * 33_000,
+        "chunk": [[step as f64, 0.5], [step as f64 + 0.25, 0.75]],
+        "dt_ms": 20.0,
+        "names": ["j0", "j1"],
+        "extra": {"gripper": "open"},
+        "generate_ms": 4.0,
+        "observation_age_ms": 6.0,
+    }})
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Takes the message a call stored in `error_out`, releasing it.
+unsafe fn take_message(error: *mut c_char) -> String {
+    assert!(!error.is_null(), "a failed call stores a message");
+    let message = CStr::from_ptr(error).to_str().unwrap().to_owned();
+    reactor_free_string(error);
+    message
+}
+
+/// What the C callback copied out of each call.
+#[derive(Default)]
+struct Seen {
+    actions: Mutex<Vec<Value>>,
+    /// Set while a call is inside the callback.
+    inside: AtomicBool,
+    /// Set by the test to let a blocked call return.
+    release: AtomicBool,
+    /// Whether calls block until `release`.
+    block: AtomicBool,
+    calls: AtomicUsize,
+}
+
+unsafe extern "C" fn record(actions: *const ReactorRobotActions, user_data: *mut c_void) {
+    let seen = &*(user_data as *const Seen);
+    let a = &*actions;
+    let chunk = std::slice::from_raw_parts(a.chunk, a.rows * a.columns).to_vec();
+    let names: Option<Vec<String>> = (!a.names.is_null()).then(|| {
+        std::slice::from_raw_parts(a.names, a.columns)
+            .iter()
+            .map(|n| CStr::from_ptr(*n).to_str().unwrap().to_owned())
+            .collect()
+    });
+    let extra: Value =
+        serde_json::from_str(CStr::from_ptr(a.extra_json).to_str().unwrap()).unwrap();
+    seen.actions.lock().unwrap().push(json!({
+        "step": a.step,
+        "capture_time_us": a.capture_time_us,
+        "rows": a.rows,
+        "columns": a.columns,
+        "chunk": chunk,
+        "dt_ms": a.dt_ms,
+        "names": names,
+        "extra": extra,
+        "generate_ms": a.generate_ms,
+        "observation_age_ms": a.observation_age_ms,
+    }));
+    seen.inside.store(true, Ordering::SeqCst);
+    while seen.block.load(Ordering::SeqCst) && !seen.release.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    seen.calls.fetch_add(1, Ordering::SeqCst);
+    seen.inside.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn the_actions_reach_the_c_callback_with_every_field_and_the_user_data() {
+    let (robot, transport) = connected();
+    let seen = Box::new(Seen::default());
+    let user_data = &*seen as *const Seen as *mut c_void;
+    unsafe {
+        assert_eq!(
+            reactor_robot_on_actions(robot, Some(record), user_data),
+            REACTOR_ROBOT_OK
+        );
+    }
+    transport.broadcast(actions(0));
+    transport.broadcast(actions(1));
+    wait_for("two actions", || seen.calls.load(Ordering::SeqCst) == 2);
+
+    let got = seen.actions.lock().unwrap().clone();
+    assert_eq!(got[0]["step"], 0);
+    assert_eq!(got[1]["step"], 1);
+    assert_eq!(got[1]["capture_time_us"], 1_033_000);
+    assert_eq!(
+        (got[1]["rows"].clone(), got[1]["columns"].clone()),
+        (json!(2), json!(2))
+    );
+    assert_eq!(got[1]["chunk"], json!([1.0, 0.5, 1.25, 0.75]));
+    assert_eq!(got[1]["dt_ms"], 20.0);
+    assert_eq!(got[1]["names"], json!(["j0", "j1"]));
+    assert_eq!(got[1]["extra"], json!({"gripper": "open"}));
+    assert_eq!(got[1]["generate_ms"], 4.0);
+    assert_eq!(got[1]["observation_age_ms"], 6.0);
+
+    // Unnamed columns arrive as a null pointer.
+    let mut unnamed = actions(2);
+    unnamed["data"]["names"] = Value::Null;
+    transport.broadcast(unnamed);
+    wait_for("the unnamed actions", || {
+        seen.calls.load(Ordering::SeqCst) == 3
+    });
+    assert_eq!(seen.actions.lock().unwrap()[2]["names"], Value::Null);
+
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+}
+
+#[test]
+fn destroy_waits_for_the_callback_in_flight_and_none_runs_after() {
+    let (robot, transport) = connected();
+    let seen = Arc::new(Seen::default());
+    seen.block.store(true, Ordering::SeqCst);
+    unsafe {
+        reactor_robot_on_actions(robot, Some(record), Arc::as_ptr(&seen) as *mut c_void);
+    }
+    transport.broadcast(actions(0));
+    wait_for("the callback to be entered", || {
+        seen.inside.load(Ordering::SeqCst)
+    });
+
+    let robot_addr = robot as usize;
+    let returned = Arc::new(AtomicBool::new(false));
+    let flag = returned.clone();
+    let destroyer = thread::spawn(move || {
+        let status = unsafe { reactor_robot_destroy(robot_addr as *mut ReactorRobot) };
+        flag.store(true, Ordering::SeqCst);
+        status
+    });
+    // More actions while destroy is waiting: none of them may start a call.
+    transport.broadcast(actions(1));
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !returned.load(Ordering::SeqCst),
+        "destroy returned while a callback was still running"
+    );
+
+    seen.release.store(true, Ordering::SeqCst);
+    assert_eq!(destroyer.join().unwrap(), 0);
+    assert!(!seen.inside.load(Ordering::SeqCst));
+    let calls = seen.calls.load(Ordering::SeqCst);
+    assert_eq!(calls, 1);
+
+    // After a 0, nothing calls back, whatever the transport still delivers.
+    transport.broadcast(actions(2));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(seen.calls.load(Ordering::SeqCst), calls);
+}
+
+/// The robot a callback destroys from inside itself, and what destroy said.
+struct Reentrant {
+    robot: AtomicUsize,
+    status: Mutex<Option<c_int>>,
+}
+
+unsafe extern "C" fn destroy_from_inside(_: *const ReactorRobotActions, user_data: *mut c_void) {
+    let reentrant = &*(user_data as *const Reentrant);
+    let robot = reentrant.robot.swap(0, Ordering::SeqCst);
+    if robot != 0 {
+        let status = reactor_robot_destroy(robot as *mut ReactorRobot);
+        *reentrant.status.lock().unwrap() = Some(status);
+    }
+}
+
+#[test]
+fn destroy_from_inside_the_callback_returns_minus_one_without_waiting_on_itself() {
+    let (robot, transport) = connected();
+    let reentrant = Arc::new(Reentrant {
+        robot: AtomicUsize::new(robot as usize),
+        status: Mutex::default(),
+    });
+    unsafe {
+        reactor_robot_on_actions(
+            robot,
+            Some(destroy_from_inside),
+            Arc::as_ptr(&reentrant) as *mut c_void,
+        );
+    }
+    transport.broadcast(actions(0));
+    wait_for("destroy to return", || {
+        reentrant.status.lock().unwrap().is_some()
+    });
+    assert_eq!(*reentrant.status.lock().unwrap(), Some(-1));
+}
+
+#[test]
+fn a_capture_sends_its_state_under_its_stamp() {
+    let (robot, transport) = connected();
+    unsafe {
+        let before = reactor_robot_clock_now_us();
+        let capture = reactor_robot_capture_begin(robot);
+        assert!(!capture.is_null());
+        let stamp = reactor_capture_time_us(capture);
+        assert!(before <= stamp && stamp <= reactor_robot_clock_now_us());
+
+        let scene = CString::new("scene").unwrap();
+        let mut pixels = [7u8; 4 * 2 * 3];
+        let mut error = ptr::null_mut();
+        let status = reactor_capture_frame(
+            capture,
+            scene.as_ptr(),
+            REACTOR_PIXEL_FORMAT_RGB8,
+            4,
+            2,
+            pixels.as_ptr(),
+            pixels.len(),
+            ptr::null(),
+            &mut error,
+        );
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        assert!(error.is_null());
+        // The capture copied the frame; the buffer is the caller's again.
+        pixels.fill(0);
+
+        let state = CString::new(r#"{"joints": [0.1, 0.2]}"#).unwrap();
+        assert_eq!(
+            reactor_capture_state_json(capture, state.as_ptr(), &mut error),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_robot_send(robot, capture, &mut error),
+            REACTOR_ROBOT_OK
+        );
+
+        wait_for("the observe message", || {
+            transport
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m["type"] == "observe")
+        });
+        let observe = transport
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m["type"] == "observe")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            observe["data"]["capture_time_us"].as_f64(),
+            Some(stamp as f64)
+        );
+        assert_eq!(observe["data"]["state"], json!({"joints": [0.1, 0.2]}));
+
+        // A frame with no stamp of its own carries the capture's; one stamped
+        // in hardware carries that stamp, to the encoder.
+        let second = reactor_robot_capture_begin(robot);
+        let hardware: i64 = reactor_capture_time_us(second) + 1_500;
+        let status = reactor_capture_frame(
+            second,
+            scene.as_ptr(),
+            REACTOR_PIXEL_FORMAT_RGB8,
+            4,
+            2,
+            pixels.as_ptr(),
+            pixels.len(),
+            &hardware,
+            &mut error,
+        );
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        assert_eq!(
+            reactor_robot_send(robot, second, &mut error),
+            REACTOR_ROBOT_OK
+        );
+        wait_for("both frames at the encoder", || {
+            transport.frames.lock().unwrap().len() == 2
+        });
+        assert_eq!(
+            *transport.frames.lock().unwrap(),
+            [
+                ("scene".to_string(), stamp),
+                ("scene".to_string(), hardware)
+            ]
+        );
+
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn refused_arguments_return_a_status_and_a_message() {
+    let (robot, _transport) = connected();
+    unsafe {
+        let scene = CString::new("scene").unwrap();
+        let pixels = [0u8; 4 * 2 * 3];
+        let capture = reactor_robot_capture_begin(robot);
+        let mut error = ptr::null_mut();
+
+        // A buffer of the wrong size.
+        let status = reactor_capture_frame(
+            capture,
+            scene.as_ptr(),
+            REACTOR_PIXEL_FORMAT_RGB8,
+            4,
+            3,
+            pixels.as_ptr(),
+            pixels.len(),
+            ptr::null(),
+            &mut error,
+        );
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(take_message(error).contains("24 bytes"));
+
+        // An unknown pixel format.
+        error = ptr::null_mut();
+        let status = reactor_capture_frame(
+            capture,
+            scene.as_ptr(),
+            99,
+            4,
+            2,
+            pixels.as_ptr(),
+            pixels.len(),
+            ptr::null(),
+            &mut error,
+        );
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(take_message(error).contains("pixel format"));
+
+        // A negative hardware stamp.
+        error = ptr::null_mut();
+        let negative = -5i64;
+        let status = reactor_capture_frame(
+            capture,
+            scene.as_ptr(),
+            REACTOR_PIXEL_FORMAT_RGB8,
+            4,
+            2,
+            pixels.as_ptr(),
+            pixels.len(),
+            &negative,
+            &mut error,
+        );
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(take_message(error).contains("negative"));
+
+        // A state that is not JSON, and one that is not an object.
+        for (raw, expected) in [("{nope", "not JSON"), ("[1, 2]", "array")] {
+            error = ptr::null_mut();
+            let state = CString::new(raw).unwrap();
+            let status = reactor_capture_state_json(capture, state.as_ptr(), &mut error);
+            assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+            assert!(take_message(error).contains(expected), "{raw}");
+        }
+
+        // Null pointers. A null error_out only loses the message.
+        error = ptr::null_mut();
+        let status = reactor_capture_state_json(ptr::null_mut(), scene.as_ptr(), &mut error);
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(take_message(error).contains("capture is null"));
+        assert_eq!(
+            reactor_capture_state_json(capture, ptr::null(), ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        error = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_send(robot, ptr::null_mut(), &mut error),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(take_message(error).contains("capture is null"));
+        assert_eq!(
+            reactor_robot_on_actions(ptr::null_mut(), None, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(reactor_robot_capture_begin(ptr::null_mut()).is_null());
+        assert_eq!(reactor_capture_time_us(ptr::null()), -1);
+        reactor_capture_free(ptr::null_mut());
+        assert_eq!(reactor_robot_destroy(ptr::null_mut()), 0);
+
+        // A frame of a camera the robot did not publish: nothing is sent, and
+        // the capture is consumed all the same.
+        let wrist = CString::new("wrist").unwrap();
+        assert_eq!(
+            reactor_capture_frame(
+                capture,
+                wrist.as_ptr(),
+                REACTOR_PIXEL_FORMAT_RGB8,
+                4,
+                2,
+                pixels.as_ptr(),
+                pixels.len(),
+                ptr::null(),
+                ptr::null_mut(),
+            ),
+            REACTOR_ROBOT_OK
+        );
+        error = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_send(robot, capture, &mut error),
+            REACTOR_ROBOT_UNKNOWN_CAMERA
+        );
+        assert!(take_message(error).contains("wrist"));
+
+        // A capture that is never sent is freed.
+        reactor_capture_free(reactor_robot_capture_begin(robot));
+
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn a_camera_the_model_does_not_declare_fails_connect_with_its_status() {
+    let (robot, _transport) = connect(
+        RobotConfig::new(API_URL, "robot-echo")
+            .with_local(true)
+            .with_cameras(["elbow"]),
+    );
+    let (status, message) = robot.expect_err("connect fails");
+    assert_eq!(status, REACTOR_ROBOT_UNKNOWN_CAMERA);
+    assert!(message.contains("elbow"), "{message}");
+}
+
+#[test]
+fn a_config_that_does_not_parse_fails_connect_before_any_network() {
+    for (raw, expected) in [
+        ("{not json", "not JSON"),
+        ("[]", "JSON object"),
+        (r#"{"api_url": "http://localhost"}"#, "model"),
+        (
+            r#"{"api_url": "http://localhost", "model": "m", "colour": 1}"#,
+            "colour",
+        ),
+        (
+            r#"{"api_url": "http://localhost", "model": "m", "mode": "stepped"}"#,
+            "stepped",
+        ),
+    ] {
+        let config = CString::new(raw).unwrap();
+        let mut robot = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        unsafe {
+            let status = reactor_robot_connect(config.as_ptr(), &mut robot, &mut error);
+            assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT, "{raw}");
+            assert!(robot.is_null());
+            let message = take_message(error);
+            assert!(message.contains(expected), "{raw}: {message}");
+        }
+    }
+    unsafe {
+        let mut error = ptr::null_mut();
+        let config = CString::new(r#"{"api_url": "x", "model": "m"}"#).unwrap();
+        assert_eq!(
+            reactor_robot_connect(config.as_ptr(), ptr::null_mut(), &mut error),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(take_message(error).contains("robot_out"));
+        assert_eq!(
+            reactor_robot_connect(ptr::null(), ptr::null_mut(), ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+    }
+}
