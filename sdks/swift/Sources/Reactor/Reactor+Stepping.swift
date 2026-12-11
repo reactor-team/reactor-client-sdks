@@ -282,6 +282,7 @@ extension Reactor {
         var generation: String
         var stepTimeoutSeconds: Double?
         var maxMessageSize: UInt64?
+        var extraHeaders: [String: String]?
         // Named rather than defaulted, for the reason createWithADM passes 0.
         let adm = "synthetic"
         let sdkVersion = ReactorSDK.version
@@ -292,6 +293,7 @@ extension Reactor {
             case autoResumeTracks = "auto_resume_tracks"
             case stepTimeoutSeconds = "step_timeout_seconds"
             case maxMessageSize = "max_message_size"
+            case extraHeaders = "extra_headers"
             case adm
             case sdkVersion = "sdk_version"
             case sdkType = "sdk_type"

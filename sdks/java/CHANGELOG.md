@@ -9,6 +9,19 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-11
+
+### Added
+
+- `ReactorOptions.Builder.extraHeaders(...)` sends extra HTTP headers on every
+  coordinator and signaling request, including those of a stepped client. The
+  SDK's own headers are reserved, and a reserved name fails `connect`.
+- `Reactor.fetchJwt(apiUrl, apiKey, options, extraHeaders, local)`, and the same
+  overload on `ReactorClient.fetchJwt`, sends extra HTTP headers on the token
+  exchange. They go on the request, not into its body, and a reserved name
+  fails the call. A client built with `ReactorOptions.apiKey` sends its
+  `extraHeaders` on the exchanges it makes too.
+
 ## [1.5.0] - 2026-11-19
 
 ### Added
