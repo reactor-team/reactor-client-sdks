@@ -70,22 +70,11 @@ state_of() {
   curl -sf "http://127.0.0.1:$1/health" 2>/dev/null | sed -n 's/.*"state":"\([a-z]*\)".*/\1/p'
 }
 
-# Installs reactor-runtime into the robot venv, built from source at the
-# commit integration-tests/robot-echo/runtime-commit names: the robot app is in
-# no release yet. The build needs the generated wire bindings, which the
-# runtime's own scripts/fetch-wire.py vendors from their pinned release.
+# Installs the robot policy's requirements, its reactor-runtime release among
+# them, into the robot venv. A venv of its own: the robot app needs a newer
+# runtime than integration-tests/echo pins.
 install_robot_runtime() {
-  local commit src
-  commit="$(tr -d '[:space:]' <"$ROOT/integration-tests/robot-echo/runtime-commit")"
-  src="$STATE/reactor-runtime-$commit"
-  if [[ ! -d "$src" ]]; then
-    rm -rf "$src.partial"
-    git clone --quiet --filter=blob:none https://github.com/reactor-team/reactor-runtime "$src.partial"
-    git -C "$src.partial" checkout --quiet "$commit"
-    "$ROBOT_VENV/bin/python" "$src.partial/scripts/fetch-wire.py"
-    mv "$src.partial" "$src"
-  fi
-  VIRTUAL_ENV="$ROBOT_VENV" uv pip install --quiet "$src" \
+  VIRTUAL_ENV="$ROBOT_VENV" uv pip install --quiet \
     -r "$ROOT/integration-tests/robot-echo/requirements.txt"
 }
 

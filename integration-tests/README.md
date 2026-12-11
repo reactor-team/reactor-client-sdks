@@ -35,9 +35,9 @@ paired with them. `ROBOT_ECHO_VARIANT` picks what a runtime serves:
 | `episodes` | 18084 | `REACTOR_ROBOT_EPISODES_API_URL` | One camera; the policy runs only inside an episode a client starts, and saves what it observed. |
 | `history` | 18085 | `REACTOR_ROBOT_HISTORY_API_URL` | One camera; each observation holds a window of 3 instants 100 ms apart, and each action echoes the colour of the frame at each. Streamed and stepped sessions. |
 
-The robot app is in no `reactor-runtime` release yet, so
-`scripts/local-runtime.sh` builds the runtime from source, at the commit
-`robot-echo/runtime-commit` names, into a venv of its own. It starts these
+The robot app first shipped in `reactor-runtime` 3.14.0, so
+`scripts/local-runtime.sh` installs the release `robot-echo/requirements.txt`
+pins into a venv of its own, apart from `echo/`'s. It starts these
 runtimes only when `ROBOT_RUNTIMES` lists them; only the Python job does.
 Against a platform the tests take the reference models instead.
 
