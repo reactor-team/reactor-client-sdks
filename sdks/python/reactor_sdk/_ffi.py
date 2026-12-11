@@ -551,6 +551,49 @@ def _bind_operator(lib: ctypes.CDLL) -> None:
     # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
     lib.reactor_operator_destroy.restype = ctypes.c_int
     lib.reactor_operator_destroy.argtypes = [ctypes.c_void_p]
+    _bind_operator_episodes(lib)
+
+
+#: The operator's episode functions, added after the operator's own and
+#: without an ABI bump, so bound only when present; `has_operator_episodes()`
+#: is what a caller asks before using one.
+OPERATOR_EPISODE_FUNCTIONS = (
+    "reactor_operator_on_episode",
+    "reactor_operator_start_episode",
+    "reactor_operator_end_episode",
+)
+
+
+def has_operator_episodes(lib: object) -> bool:
+    """Whether `lib` exports every operator episode function."""
+    return all(hasattr(lib, name) for name in OPERATOR_EPISODE_FUNCTIONS)
+
+
+def _bind_operator_episodes(lib: ctypes.CDLL) -> None:
+    if not has_operator_episodes(lib):
+        return
+    string_out = ctypes.POINTER(ctypes.c_void_p)
+
+    lib.reactor_operator_on_episode.restype = ctypes.c_int
+    lib.reactor_operator_on_episode.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_void_p,  # callback (OPERATOR_ON_EPISODE_FN, NULL = stop delivery)
+        ctypes.c_void_p,  # user_data
+    ]
+    lib.reactor_operator_start_episode.restype = ctypes.c_int
+    lib.reactor_operator_start_episode.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_char_p,  # start_json (NULL = nothing asked of the episode)
+        ctypes.POINTER(ctypes.c_uint64),  # episode_id_out
+        string_out,  # error_out
+    ]
+    lib.reactor_operator_end_episode.restype = ctypes.c_int
+    lib.reactor_operator_end_episode.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_char_p,  # end_json (NULL = nothing declared: aborted)
+        string_out,  # ended_json_out (NULL = not wanted; set to NULL when none ran)
+        string_out,  # error_out
+    ]
 
 
 #: The functions stepped generation added. They arrived without an ABI bump —
@@ -867,6 +910,9 @@ class ReactorOperatorActions(ctypes.Structure):
 OPERATOR_ON_ACTIONS_FN = ctypes.CFUNCTYPE(
     None, ctypes.POINTER(ReactorOperatorActions), ctypes.c_void_p
 )
+
+# (const char* boundary_json, void*) -> void
+OPERATOR_ON_EPISODE_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
 
 
 class ReactorCallbacks(ctypes.Structure):

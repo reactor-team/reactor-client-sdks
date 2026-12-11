@@ -39,6 +39,8 @@
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
 //! chunk names the episode it was computed in, and a robot never hands on a
 //! chunk of an episode other than the one running ([`episode`](crate::episode)).
+//! An operator hears each boundary with [`Operator::on_episode`], and may
+//! start an episode or end the one running, with how it turned out.
 //!
 //! A recorded robot can be played back to a model at its original rate and
 //! stamps, with faults injected on the way, to see what the model makes of a
@@ -69,14 +71,14 @@ pub use clock_offset::{
 };
 pub use config::{Mode, RobotConfig};
 pub use episode::{
-    Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeState,
-    EpisodeSummary, EpisodeTracker, Spawner, EPISODE_ANNOUNCE_TIMEOUT,
+    Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
+    EpisodeState, EpisodeSummary, EpisodeTracker, Spawner, EPISODE_ANNOUNCE_TIMEOUT,
 };
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
 pub use operator::{
-    view_of, FrameCallback, JoinedActionsCallback, Operator, OperatorConfig, OperatorError,
-    ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE, VIEW_STAMP_KEY,
+    view_of, EpisodeCallback, FrameCallback, JoinedActionsCallback, Operator, OperatorConfig,
+    OperatorError, ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE,
     VIEW_SUFFIX,
 };
 pub use robot::{Robot, RobotError};

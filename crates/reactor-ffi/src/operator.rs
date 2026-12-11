@@ -13,6 +13,12 @@
 //! one call at a time; its pointer and its `user_data` stay callable until
 //! [`reactor_operator_destroy`] returns 0, and are never called after, through
 //! the same [`CallbackGate`] as the robot's.
+//!
+//! Each boundary of an episode reaches the callback set with
+//! [`reactor_operator_on_episode`], as JSON, on the thread of the actions
+//! callback and in the order the model sent both. An operator may start an
+//! episode with [`reactor_operator_start_episode`], and end the one running,
+//! with how it turned out, with [`reactor_operator_end_episode`].
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
@@ -24,15 +30,18 @@ use reactor_core::http::StaticAuth;
 use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
-use reactor_robot::{JoinedActions, Operator, OperatorConfig, OperatorError};
+use reactor_robot::{
+    EpisodeEnd, EpisodeEnded, EpisodeMessage, EpisodeResult, EpisodeStart, JoinedActions, Operator,
+    OperatorConfig, OperatorError,
+};
 
 use crate::callbacks::{CallbackGate, Quiescence};
 use crate::http::ReqwestHttpClient;
 use crate::peer::{self, ReactorWebRtcPeerTransport};
 use crate::robot::{
-    fail, invalid, required_str, stop_tasks, ActionsView, Failure, ReactorRobotActions,
-    REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED,
-    REACTOR_ROBOT_OK, REACTOR_ROBOT_UNKNOWN_TRACK,
+    episode_failure, fail, invalid, required_str, stop_tasks, ActionsView, Failure,
+    ReactorRobotActions, StartConfig, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
+    REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK, REACTOR_ROBOT_UNKNOWN_TRACK,
 };
 use crate::{runtime, spawn_tracked, TaskSet};
 
@@ -107,6 +116,73 @@ pub struct ReactorOperatorActions {
 /// The callback joined actions are handed to.
 pub type ReactorOperatorOnActionsFn =
     unsafe extern "C" fn(*const ReactorOperatorActions, *mut c_void);
+
+/// The callback episode boundaries are handed to, as a NUL-terminated JSON
+/// object borrowed for the duration of the call.
+pub type ReactorOperatorOnEpisodeFn = unsafe extern "C" fn(*const c_char, *mut c_void);
+
+/// `ended` as JSON: `type` `episode_ended`, `episode_id`, `result`,
+/// `reason`, `detail`, `steps` and `duration_ms`.
+fn ended_json(ended: &EpisodeEnded) -> serde_json::Value {
+    serde_json::json!({
+        "type": "episode_ended",
+        "episode_id": ended.id,
+        "result": ended.result,
+        "reason": ended.reason,
+        "detail": ended.detail,
+        "steps": ended.steps,
+        "duration_ms": ended.duration_ms,
+    })
+}
+
+/// `boundary` as JSON: for a start, `type` `episode_started`, `episode_id`,
+/// `task`, `seed` and `metadata`; for an end, as [`ended_json`].
+fn boundary_json(boundary: &EpisodeMessage) -> serde_json::Value {
+    match boundary {
+        EpisodeMessage::Started(episode) => serde_json::json!({
+            "type": "episode_started",
+            "episode_id": episode.id,
+            "task": episode.task,
+            "seed": episode.seed,
+            "metadata": episode.metadata,
+        }),
+        EpisodeMessage::Ended(ended) => ended_json(ended),
+    }
+}
+
+/// What [`reactor_operator_end_episode`] reads from its JSON.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndConfig {
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+impl EndConfig {
+    fn parse(raw: &str) -> Result<EpisodeEnd, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| format!("episode end is not JSON: {e}"))?;
+        if !value.is_object() {
+            return Err("episode end must be a JSON object".into());
+        }
+        let config: EndConfig =
+            serde_json::from_value(value).map_err(|e| format!("episode end is not valid: {e}"))?;
+        let result = match config.result.as_deref() {
+            None => None,
+            Some(name) => Some(EpisodeResult::parse(name).ok_or_else(|| {
+                format!(
+                    "episode end is not valid: result must be success, failure or aborted, got {name:?}"
+                )
+            })?),
+        };
+        Ok(EpisodeEnd {
+            result,
+            detail: config.detail,
+        })
+    }
+}
 
 /// The C view of joined actions, with the storage its pointers point into.
 struct JoinedView {
@@ -433,6 +509,170 @@ pub unsafe extern "C" fn reactor_operator_on_actions(
     REACTOR_ROBOT_OK
 }
 
+/// Set the callback that receives each boundary of an episode the model
+/// announces, replacing the one set before; null stops delivery. Returns
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `operator`.
+///
+/// The callback gets a NUL-terminated JSON object, borrowed for the call: for
+/// a start, `type` `"episode_started"`, `episode_id`, `task`, `seed` and
+/// `metadata`; for an end, `type` `"episode_ended"`, `episode_id`, `result`,
+/// `reason`, `detail`, `steps` and `duration_ms`. Absent fields are null.
+///
+/// It runs on the thread of the actions callback, one call at a time.
+/// Boundaries and actions are delivered in the order received from the model:
+/// an episode's start before its first actions, but actions of an episode may
+/// still arrive after its end. A boundary is never
+/// dropped to make room for actions; one that arrives while no callback is
+/// set is dropped.
+///
+/// Every callback set, and its `user_data`, stays callable until
+/// [`reactor_operator_destroy`] returns 0.
+///
+/// # Safety
+///
+/// `operator` must be null or a live operator. `user_data` must be safe to use
+/// from the SDK's thread.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_operator_on_episode(
+    operator: *mut ReactorOperator,
+    callback: Option<ReactorOperatorOnEpisodeFn>,
+    user_data: *mut c_void,
+) -> c_int {
+    let Some(operator) = operator.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    let gate = Arc::clone(&operator.gate);
+    // As an integer, so the closure is Send; the caller vouched for the thread.
+    let user_data = user_data as usize;
+    operator.operator.on_episode(move |boundary| {
+        let Some(callback) = callback else {
+            return;
+        };
+        let json = c_string(&boundary_json(&boundary).to_string());
+        let Some(_admitted) = gate.enter() else {
+            return;
+        };
+        callback(json.as_ptr(), user_data as *mut c_void);
+    });
+    REACTOR_ROBOT_OK
+}
+
+/// Start an episode from `operator`, and store its id in `*episode_id_out`.
+///
+/// `start_json` is null, for an episode with nothing asked of it, or a JSON
+/// object: `task` (string), `seed` (integer) and `metadata` (object), each
+/// optional. An unknown key is refused. Blocks until the model announced the
+/// episode.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `operator` or
+/// `episode_id_out`, or a `start_json` that does not parse.
+/// `REACTOR_ROBOT_NOT_CONNECTED` once the operator left its session.
+/// `REACTOR_ROBOT_CORE_ERROR` when the operator's role may not start
+/// episodes, the model refused it (an episode already runs, or a field it
+/// cannot take), or it announced no episode. `*episode_id_out` is untouched
+/// on error.
+///
+/// # Safety
+///
+/// `operator` must be null or a live operator. `start_json` must be null or a
+/// NUL-terminated string. `episode_id_out` and `error_out` must be null or
+/// writable. Must not be called from a thread of this library's async
+/// runtime, nor from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_operator_start_episode(
+    operator: *mut ReactorOperator,
+    start_json: *const c_char,
+    episode_id_out: *mut u64,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let operator = operator
+            .as_ref()
+            .ok_or_else(|| invalid("operator is null"))?;
+        if episode_id_out.is_null() {
+            return Err(invalid("episode_id_out is null"));
+        }
+        let start = if start_json.is_null() {
+            EpisodeStart::default()
+        } else {
+            StartConfig::parse(required_str(start_json, "start_json")?).map_err(invalid)?
+        };
+        let episode = runtime()
+            .block_on(operator.operator.start_episode(&start))
+            .map_err(episode_failure)?;
+        *episode_id_out = episode.id;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// End the episode running in `operator`'s session, whichever it is, with
+/// how it turned out.
+///
+/// `end_json` is null, to declare nothing (the model records the episode as
+/// aborted), or a JSON object: `result` (`"success"`, `"failure"` or
+/// `"aborted"`) and `detail` (string), each optional. An unknown key is
+/// refused. Blocks until the model announced the end; the robot hears it as
+/// it hears any other, and plays no chunk of the episode after it.
+///
+/// When `ended_json_out` is not null, stores there how the episode ended, a
+/// JSON object as [`reactor_operator_on_episode`] hands an end over, for the
+/// caller to release with [`reactor_free_string`](crate::reactor_free_string);
+/// or null when no episode ran, and nothing ended.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `operator`, or an `end_json`
+/// that does not parse. `REACTOR_ROBOT_NOT_CONNECTED` once the operator left
+/// its session. `REACTOR_ROBOT_CORE_ERROR` when the operator's role may not
+/// end episodes, the model refused it for another reason than no episode
+/// running, or it announced no end. `*ended_json_out` is untouched on error.
+///
+/// # Safety
+///
+/// `operator` must be null or a live operator. `end_json` must be null or a
+/// NUL-terminated string. `ended_json_out` and `error_out` must be null or
+/// writable. Must not be called from a thread of this library's async
+/// runtime, nor from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_operator_end_episode(
+    operator: *mut ReactorOperator,
+    end_json: *const c_char,
+    ended_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let operator = operator
+            .as_ref()
+            .ok_or_else(|| invalid("operator is null"))?;
+        let end = if end_json.is_null() {
+            EpisodeEnd::default()
+        } else {
+            EndConfig::parse(required_str(end_json, "end_json")?).map_err(invalid)?
+        };
+        runtime()
+            .block_on(operator.operator.end_episode(&end))
+            .map_err(episode_failure)
+    })();
+    match result {
+        Ok(ended) => {
+            if !ended_json_out.is_null() {
+                *ended_json_out = match ended {
+                    Some(ended) => c_string(&ended_json(&ended).to_string()).into_raw(),
+                    None => std::ptr::null_mut(),
+                };
+            }
+            REACTOR_ROBOT_OK
+        }
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
 /// Leave the session and release an operator, and with it the right to call
 /// back into the host. The session goes on.
 ///
@@ -527,6 +767,29 @@ mod tests {
                 reactor_operator_on_actions(std::ptr::null_mut(), None, std::ptr::null_mut()),
                 REACTOR_ROBOT_INVALID_ARGUMENT
             );
+            assert_eq!(
+                reactor_operator_on_episode(std::ptr::null_mut(), None, std::ptr::null_mut()),
+                REACTOR_ROBOT_INVALID_ARGUMENT
+            );
+            let mut id = 0u64;
+            assert_eq!(
+                reactor_operator_start_episode(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut id,
+                    std::ptr::null_mut()
+                ),
+                REACTOR_ROBOT_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                reactor_operator_end_episode(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                REACTOR_ROBOT_INVALID_ARGUMENT
+            );
             assert_eq!(reactor_operator_destroy(std::ptr::null_mut()), 0);
         }
     }
@@ -588,6 +851,49 @@ mod tests {
                 "elbow"
             );
         }
+    }
+
+    #[test]
+    fn an_episode_end_takes_a_known_outcome_and_a_reason_and_refuses_the_rest() {
+        assert_eq!(EndConfig::parse("{}").unwrap(), EpisodeEnd::new());
+        assert_eq!(
+            EndConfig::parse(r#"{"result": "failure", "detail": "dropped it"}"#).unwrap(),
+            EpisodeEnd::new()
+                .with_result(EpisodeResult::Failure)
+                .with_detail("dropped it")
+        );
+        for raw in [
+            r#"{"result": "reset"}"#,
+            r#"{"aborted": true}"#,
+            r#"{"detail": 3}"#,
+            "[]",
+            "nope",
+        ] {
+            assert!(EndConfig::parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_boundary_is_handed_over_as_json_with_every_field() {
+        let started = EpisodeMessage::parse(&serde_json::json!({"type": "episode_started",
+            "data": {"episode_id": 2, "task": "pick the cube", "metadata": {"k": 1}}}))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            boundary_json(&started),
+            serde_json::json!({"type": "episode_started", "episode_id": 2,
+                "task": "pick the cube", "seed": null, "metadata": {"k": 1}})
+        );
+        let ended = EpisodeMessage::parse(&serde_json::json!({"type": "episode_ended",
+            "data": {"episode_id": 2, "result": "failure", "reason": "end_episode",
+                "steps": 4, "duration_ms": 10.5}}))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            boundary_json(&ended),
+            serde_json::json!({"type": "episode_ended", "episode_id": 2, "result": "failure",
+                "reason": "end_episode", "detail": null, "steps": 4, "duration_ms": 10.5})
+        );
     }
 
     #[test]
