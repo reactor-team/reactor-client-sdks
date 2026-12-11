@@ -11,6 +11,12 @@ name       = "reactor_ffi"
 # rlib as well, so the tests under tests/ can call the C ABI as Rust.
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+# `reactor-robot export` in the command-line tool: Parquet and MCAP writers
+# the library itself never needs, so builds of libreactor_ffi for the SDKs
+# leave it off. `cargo build -p reactor-ffi --release --features export`.
+export = ["reactor-robot/export"]
+
 [dependencies]
 reactor-core   = { workspace = true, features = ["tokio-platform", "webrtc-codecs"] }
 reactor-webrtc = { workspace = true }

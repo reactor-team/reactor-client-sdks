@@ -27,7 +27,7 @@
 use std::time::Duration;
 
 use crate::error::CoreError;
-use crate::http::{check_status, HttpRequest, Method};
+use crate::http::{self, check_status, HttpRequest, Method};
 use crate::protocol::wire::v1::platform::ClipReady;
 use crate::{SharedHttp, SharedPlatform};
 
@@ -344,16 +344,9 @@ fn join_url(playlist_url: &str, segment: &str) -> String {
 
 /// Whether two URLs share a scheme and authority.
 fn same_origin(a: &str, b: &str) -> bool {
-    fn origin(url: &str) -> Option<(&str, &str)> {
-        let (scheme, rest) = url.split_once("://")?;
-        Some((scheme, rest.split('/').next().unwrap_or(rest)))
-    }
-    match (origin(a), origin(b)) {
-        (Some(a), Some(b)) => a == b,
-        // A segment that is not absolute was resolved against the playlist, so it
-        // cannot be anywhere else.
-        _ => true,
-    }
+    // A segment that is not absolute was resolved against the playlist, so it
+    // cannot be anywhere else.
+    !a.contains("://") || !b.contains("://") || http::same_origin(a, b)
 }
 
 /// Classify a `ClipFailed` message's free-text `reason` into a

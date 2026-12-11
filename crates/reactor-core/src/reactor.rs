@@ -456,6 +456,21 @@ impl Reactor {
         self.state.lock().unwrap().session_id.clone()
     }
 
+    /// The id the session's step results and recording are addressed by
+    /// (`/sessions/{id}/steps`): the session id, except for a session this
+    /// client started on a local runtime, which keeps them under the id the
+    /// client minted for it while transport goes through the runtime's fixed
+    /// one. Kept once the session ends, as the results are; `None` before any
+    /// session.
+    pub fn results_session_id(&self) -> Option<String> {
+        if self.options.local {
+            if let Some(key) = self.coordinator.local_session_key() {
+                return Some(key);
+            }
+        }
+        self.session_id()
+    }
+
     pub fn capabilities(&self) -> Option<Capabilities> {
         self.state.lock().unwrap().capabilities.clone()
     }

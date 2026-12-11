@@ -17,13 +17,14 @@
 //! chunk computed in an episode other than the one running
 //! ([`episode`](crate::episode)).
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use reactor_core::error::CoreError;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps};
 use reactor_core::state::ReactorStatus;
-use reactor_core::SharedPeer;
+use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use serde_json::Value;
 
 use crate::actions::{Actions, ActionsDelivery};
@@ -35,6 +36,7 @@ use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
 };
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
+use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
 
@@ -83,6 +85,13 @@ pub struct Robot {
     clock_offset: Mutex<OffsetSlot>,
     /// Runs the robot's background work on the host's executor, once set.
     spawner: Mutex<Option<Spawner>>,
+    /// What reads the step results of its sessions.
+    http: SharedHttp,
+    auth: SharedAuth,
+    platform: SharedPlatform,
+    /// The newest session the robot connected to, and the cameras it
+    /// published there: kept once it disconnects, as its step results are.
+    last_session: Mutex<Option<(String, Vec<String>)>>,
 }
 
 /// The clock offset of the current connection, and which connection that is.
@@ -106,6 +115,7 @@ impl Robot {
     /// A robot that is not connected yet.
     pub fn new(deps: ReactorDeps, config: RobotConfig) -> Self {
         let peer = deps.peer.clone();
+        let (http, auth, platform) = (deps.http.clone(), deps.auth.clone(), deps.platform.clone());
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
         let actions = ActionsDelivery::start(reactor.subscribe());
         let status = StatusDelivery::start(reactor.subscribe());
@@ -120,6 +130,10 @@ impl Robot {
             status,
             clock_offset: Mutex::default(),
             spawner: Mutex::default(),
+            http,
+            auth,
+            platform,
+            last_session: Mutex::new(None),
         }
     }
 
@@ -496,6 +510,66 @@ impl Robot {
         self.actions.episodes().running()
     }
 
+    /// The step results of the newest session this robot connected to,
+    /// which outlive it by [`STEP_RESULTS_RETENTION`]; `None` before it ever
+    /// connected.
+    ///
+    /// [`STEP_RESULTS_RETENTION`]: crate::results::STEP_RESULTS_RETENTION
+    pub fn step_results(&self) -> Option<StepResults> {
+        self.last_session_results().map(|(results, _)| results)
+    }
+
+    /// The step results of the newest session and the cameras the robot
+    /// published to it, taken from one snapshot, so a reconnect that replaces
+    /// the session never pairs one session's results with another's cameras.
+    fn last_session_results(&self) -> Option<(StepResults, Vec<String>)> {
+        let (session_id, cameras) = self.last_session.lock().unwrap().clone()?;
+        let results = StepResults::new(
+            Arc::clone(&self.http),
+            Arc::clone(&self.auth),
+            Arc::clone(&self.platform),
+            &self.config.api_url,
+            session_id,
+        );
+        Some((results, cameras))
+    }
+
+    /// The steps of episode `id` the model still keeps, in order, each with
+    /// its `step.json` and the files it kept: see
+    /// [`StepResults::episode_steps`]. Works once the robot disconnected, for
+    /// its newest session, until the results age out.
+    ///
+    /// # Errors
+    ///
+    /// [`ResultsError::NoSession`] before the robot ever connected; the
+    /// errors of [`StepResults::episode_steps`] otherwise.
+    pub async fn episode_steps(&self, id: u64) -> Result<Vec<EpisodeStep>, ResultsError> {
+        let results = self.step_results().ok_or(ResultsError::NoSession)?;
+        results.episode_steps(id).await
+    }
+
+    /// Copies every file the steps of episode `id` kept into `dir`, with the
+    /// episode as it ended, when the robot heard it end, and the cameras the
+    /// robot published: see [`StepResults::record_episode`]. The directory
+    /// outlives the step results, and `reactor-robot export` turns it into a
+    /// dataset.
+    ///
+    /// # Errors
+    ///
+    /// [`ResultsError::NoSession`] before the robot ever connected; the
+    /// errors of [`StepResults::record_episode`] otherwise.
+    pub async fn record_episode(
+        &self,
+        id: u64,
+        dir: &Path,
+    ) -> Result<EpisodeRecording, ResultsError> {
+        let (results, cameras) = self.last_session_results().ok_or(ResultsError::NoSession)?;
+        let ended = self.actions.episodes().ended(id);
+        results
+            .record_episode(id, dir, &cameras, ended.as_ref())
+            .await
+    }
+
     /// Starts a session of the model, waits until it is ready, joins it as
     /// [`ROBOT_ROLE`], and publishes the cameras.
     ///
@@ -545,6 +619,9 @@ impl Robot {
         self.clock_offset.lock().unwrap().next_connection();
         match self.join_and_publish().await {
             Ok((joined, cameras)) => {
+                if let Some(session_id) = self.reactor.results_session_id() {
+                    *self.last_session.lock().unwrap() = Some((session_id, cameras.clone()));
+                }
                 let sink = Arc::clone(&self.reactor) as Arc<dyn FrameSink>;
                 match FrameQueues::try_start(&cameras, sink) {
                     Ok(queues) => {

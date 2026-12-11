@@ -40,6 +40,9 @@ dev = [
     "numpy",
     "psutil>=6.0",
     "mypy>=2.4",
+    # PyAV (FFmpeg, bundled in its wheels) decodes the videos the robot export
+    # writes in the integration tests, independently of the SDK.
+    "av>=14",
 ]
 
 [tool.hatch.build.targets.wheel]

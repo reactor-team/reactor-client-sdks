@@ -29,8 +29,8 @@ use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
-    Actions, Capture, CaptureError, Clock, EpisodeError, EpisodeStart, Image, Mode, Robot,
-    RobotConfig, RobotError, SendError,
+    Actions, Capture, CaptureError, Clock, EpisodeError, EpisodeStart, EpisodeStep, Image, Mode,
+    ResultsError, Robot, RobotConfig, RobotError, SendError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -909,6 +909,140 @@ pub unsafe extern "C" fn reactor_episode_run_wait(
 pub unsafe extern "C" fn reactor_episode_run_free(run: *mut ReactorEpisodeRun) {
     if !run.is_null() {
         drop(Box::from_raw(run));
+    }
+}
+
+fn results_failure(error: ResultsError) -> Failure {
+    let status = match error {
+        ResultsError::NoSession => REACTOR_ROBOT_NOT_CONNECTED,
+        ResultsError::NotEmpty { .. } => REACTOR_ROBOT_INVALID_ARGUMENT,
+        _ => REACTOR_ROBOT_CORE_ERROR,
+    };
+    (status, error.to_string())
+}
+
+/// A step as [`reactor_robot_episode_steps`] reports it: its `step.json`,
+/// with the files it kept.
+fn episode_step_json(step: &EpisodeStep) -> serde_json::Value {
+    let mut value = step.record.raw.clone();
+    let files: Vec<serde_json::Value> = step
+        .files
+        .iter()
+        .map(
+            |f| serde_json::json!({"name": f.name, "content_type": f.content_type, "size": f.size}),
+        )
+        .collect();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("number".into(), step.number.into());
+        object.insert("files".into(), files.into());
+    }
+    value
+}
+
+/// Store in `*steps_json_out` the steps of episode `episode_id` the model
+/// still keeps, read from the step results of the newest session `robot`
+/// connected to: a JSON array, in order, of each step's `step.json` with its
+/// `number` in the step results (its folder, counted from 1) and a `files`
+/// array of the files it kept (`name`, `content_type`, `size`). The
+/// caller releases it with [`reactor_free_string`](crate::reactor_free_string).
+///
+/// The model keeps each step for 300 s; a step that kept no `step.json`, as
+/// one whose `generate()` raised, is left out. Blocks on HTTP requests.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `steps_json_out`.
+/// `REACTOR_ROBOT_NOT_CONNECTED` when the robot never connected.
+/// `REACTOR_ROBOT_CORE_ERROR` when the session has no step results, a
+/// request failed, or a file is malformed. `*steps_json_out` is untouched on
+/// error.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `steps_json_out` and `error_out`
+/// must be null or writable. Must not be called from a thread of this
+/// library's async runtime, nor from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_episode_steps(
+    robot: *mut ReactorRobot,
+    episode_id: u64,
+    steps_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        if steps_json_out.is_null() {
+            return Err(invalid("steps_json_out is null"));
+        }
+        let steps = runtime()
+            .block_on(robot.robot.episode_steps(episode_id))
+            .map_err(results_failure)?;
+        let json: Vec<serde_json::Value> = steps.iter().map(episode_step_json).collect();
+        let json = serde_json::Value::from(json).to_string();
+        *steps_json_out = CString::new(json).expect("JSON has no NUL").into_raw();
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Copy every file the steps of episode `episode_id` kept into the directory
+/// `dir`, which must not exist or be empty, and store what was recorded in
+/// `*recording_json_out`, a JSON object the caller releases with
+/// [`reactor_free_string`](crate::reactor_free_string): `path`,
+/// `session_id`, `episode` (its `episode.json`, with how it ended when the
+/// robot heard it end), `cameras` and `steps` (their numbers in the step
+/// results, which name their folders, in order).
+///
+/// The directory outlives the model's step results, kept 300 s, and
+/// `reactor-robot export` turns it into a dataset. Blocks on HTTP requests.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`, `dir` or
+/// `recording_json_out`, or a `dir` that holds anything.
+/// `REACTOR_ROBOT_NOT_CONNECTED` when the robot never connected.
+/// `REACTOR_ROBOT_CORE_ERROR` when the episode has no step left, a request
+/// failed, a file is malformed, or writing failed; `dir` may then hold part
+/// of the recording. `*recording_json_out` is untouched on error.
+///
+/// # Safety
+///
+/// As [`reactor_robot_episode_steps`]; `dir` must be null or a
+/// NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_episode_record(
+    robot: *mut ReactorRobot,
+    episode_id: u64,
+    dir: *const c_char,
+    recording_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        let dir = std::path::PathBuf::from(required_str(dir, "dir")?);
+        if recording_json_out.is_null() {
+            return Err(invalid("recording_json_out is null"));
+        }
+        let recording = runtime()
+            .block_on(robot.robot.record_episode(episode_id, &dir))
+            .map_err(results_failure)?;
+        let json = serde_json::json!({
+            "path": recording.dir.display().to_string(),
+            "session_id": recording.session_id,
+            "episode": recording.episode.to_json(),
+            "cameras": recording.cameras,
+            "steps": recording.steps.iter().map(|s| s.number).collect::<Vec<_>>(),
+        })
+        .to_string();
+        *recording_json_out = CString::new(json).expect("JSON has no NUL").into_raw();
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
     }
 }
 

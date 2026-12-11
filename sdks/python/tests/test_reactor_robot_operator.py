@@ -667,7 +667,7 @@ class TestRealLibrary:
         assert _ffi.has_operator(_ffi.get_lib())
         assert _ffi.has_operator_episodes(_ffi.get_lib())
 
-    def test_an_end_with_an_unknown_outcome_is_an_invalid_argument(self) -> None:
+    def test_an_end_with_an_unknown_result_is_an_invalid_argument(self) -> None:
         lib = _ffi.get_lib()
         error = ctypes.c_void_p()
 

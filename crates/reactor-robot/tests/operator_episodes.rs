@@ -424,7 +424,7 @@ async fn wait_for(what: &str, done: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_operator_ends_the_episode_with_its_outcome_and_the_robot_sees_the_end() {
+async fn an_operator_ends_the_episode_with_its_result_and_the_robot_sees_the_end() {
     let (model, robot, operator, robot_seen, seen) = connected().await;
     let episode = operator
         .start_episode(&EpisodeStart::new().with_task("pick the cube"))

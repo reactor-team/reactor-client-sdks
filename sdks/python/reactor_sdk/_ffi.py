@@ -366,6 +366,8 @@ ROBOT_EPISODE_RUN_FUNCTIONS = (
     "reactor_robot_episode_run",
     "reactor_episode_run_wait",
     "reactor_episode_run_free",
+    "reactor_robot_episode_steps",
+    "reactor_robot_episode_record",
 )
 
 #: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_ffi.h).
@@ -505,6 +507,21 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     ]
     lib.reactor_episode_run_free.restype = None
     lib.reactor_episode_run_free.argtypes = [ctypes.c_void_p]
+    lib.reactor_robot_episode_steps.restype = ctypes.c_int
+    lib.reactor_robot_episode_steps.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_uint64,  # episode_id
+        ctypes.POINTER(ctypes.c_void_p),  # steps_json_out (free with reactor_free_string)
+        error_out,
+    ]
+    lib.reactor_robot_episode_record.restype = ctypes.c_int
+    lib.reactor_robot_episode_record.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_uint64,  # episode_id
+        ctypes.c_char_p,  # dir
+        ctypes.POINTER(ctypes.c_void_p),  # recording_json_out (free with reactor_free_string)
+        error_out,
+    ]
 
 
 #: The operator's functions, which `reactor_robot.Operator` is built on. Added
