@@ -445,6 +445,10 @@ differences:
 
 ## Robots
 
+> **Experimental.** `reactor_sdk.robot` and the policy models it talks to, built on
+> reactor-runtime's `ReactorRobotApp` (3.14.0 or later), may change in a minor
+> release.
+
 `reactor_sdk.robot` connects a robot to a policy model: it streams
 what the robot observes and receives the actions the policy computes. Every
 observation is a capture with one stamp, read once from the robot's clock, and
