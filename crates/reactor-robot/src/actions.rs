@@ -1,0 +1,668 @@
+//! Actions back from the policy: the `actions` message, typed, and the one
+//! thread that hands them to the robot.
+//!
+//! After each step the model sends every client of the session an `actions`
+//! message: the chunk of actions it computed, the step, and the stamp of the
+//! capture the step observed, so the robot knows which of its captures the
+//! chunk answers. A step whose policy failed sends `actions_failed` instead,
+//! with the same step and stamp and the reason.
+//!
+//! The data channel carries numbers as JSON numbers with no integer type, so
+//! the step and the stamp may arrive as `7.0`: a number with no fractional
+//! part is read as the integer it is, and anything else is refused.
+//!
+//! [`ActionsDelivery`] hands the parsed actions to the callback set with
+//! [`Robot::on_actions`](crate::Robot::on_actions) on one thread of its own, in
+//! the order the messages arrived, one call at a time.
+
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::executor::block_on;
+use futures::StreamExt;
+use reactor_core::events::ReactorEvent;
+use serde_json::{Map, Value};
+
+/// The message a step's actions arrive as.
+pub const ACTIONS: &str = "actions";
+
+/// The message a step whose policy failed arrives as.
+pub const ACTIONS_FAILED: &str = "actions_failed";
+
+/// The largest integer a JSON number holds exactly, `2^53`.
+const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// Why an `actions` or `actions_failed` message was refused.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ActionsError {
+    /// The message has no `data` object.
+    #[error("{message}: data is not an object")]
+    NotAnObject {
+        /// The message type.
+        message: &'static str,
+    },
+    /// A field the message needs is absent or null.
+    #[error("{message}: {field} is missing")]
+    Missing {
+        /// The message type.
+        message: &'static str,
+        /// The field.
+        field: &'static str,
+    },
+    /// A field holds a value of the wrong kind or out of its range.
+    #[error("{message}: {field} must be {expected}, got {got}")]
+    Invalid {
+        /// The message type.
+        message: &'static str,
+        /// The field.
+        field: &'static str,
+        /// What the field must hold.
+        expected: &'static str,
+        /// The value it held.
+        got: String,
+    },
+}
+
+/// A table of actions: one row per action, one column per actuator value,
+/// row-major.
+///
+/// Never empty, and every row has the same number of columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chunk {
+    values: Vec<f64>,
+    rows: usize,
+    columns: usize,
+}
+
+impl Chunk {
+    /// The number of rows and of columns.
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.columns)
+    }
+
+    /// The number of actions.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The number of values in each action.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// Every value, row after row: `rows() * columns()` of them.
+    pub fn as_slice(&self) -> &[f64] {
+        &self.values
+    }
+
+    /// Row `i`, or `None` past the last one.
+    pub fn row(&self, i: usize) -> Option<&[f64]> {
+        (i < self.rows).then(|| &self.values[i * self.columns..(i + 1) * self.columns])
+    }
+
+    /// The rows, first to last.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[f64]> {
+        self.values.chunks_exact(self.columns)
+    }
+}
+
+/// The actions a policy computed from one capture of the robot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Actions {
+    /// The step that computed them, counted from 0 in the session.
+    pub step: u64,
+    /// The stamp of the capture the step observed, as the robot sent it.
+    pub capture_time_us: i64,
+    /// The actions. Row `i` is meant to play `i * dt_ms` after the capture.
+    pub chunk: Chunk,
+    /// Milliseconds between two consecutive rows; finite and above zero.
+    pub dt_ms: f64,
+    /// The name of each column, one per column, or `None` when the policy
+    /// left them unnamed.
+    pub names: Option<Vec<String>>,
+    /// Anything else the policy returned with the chunk; empty when nothing.
+    pub extra: Map<String, Value>,
+    /// Milliseconds the policy took to compute the chunk.
+    pub generate_ms: f64,
+    /// Milliseconds from the runtime receiving the capture to sending the
+    /// chunk, on the runtime's clock.
+    pub observation_age_ms: f64,
+}
+
+/// A step whose policy failed: its capture has no actions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionsFailed {
+    /// The step that failed, counted from 0 in the session.
+    pub step: u64,
+    /// The stamp of the capture the step observed, as the robot sent it.
+    pub capture_time_us: i64,
+    /// The error the policy raised.
+    pub reason: String,
+}
+
+/// A message from the policy about one step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PolicyMessage {
+    /// The step's actions.
+    Actions(Actions),
+    /// The step failed.
+    Failed(ActionsFailed),
+}
+
+impl PolicyMessage {
+    /// Parses a model message, `{"type": ..., "data": {...}}`.
+    ///
+    /// Returns `None` for a message of another type, which is not the
+    /// policy's to answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionsError`] when an `actions` or `actions_failed` message lacks a
+    /// field or holds a value it cannot have: a step or stamp that is not an
+    /// integer, a chunk that is empty, ragged or holds something other than
+    /// numbers, a `dt_ms` that is not above zero, or `names` that do not name
+    /// each column once.
+    pub fn parse(message: &Value) -> Option<Result<PolicyMessage, ActionsError>> {
+        let data = message.get("data").unwrap_or(&Value::Null);
+        match message.get("type").and_then(Value::as_str)? {
+            ACTIONS => Some(Actions::parse(data).map(PolicyMessage::Actions)),
+            ACTIONS_FAILED => Some(ActionsFailed::parse(data).map(PolicyMessage::Failed)),
+            _ => None,
+        }
+    }
+}
+
+impl Actions {
+    /// Parses the `data` of an `actions` message.
+    ///
+    /// # Errors
+    ///
+    /// As [`PolicyMessage::parse`].
+    pub fn parse(data: &Value) -> Result<Actions, ActionsError> {
+        let fields = Fields::new(ACTIONS, data)?;
+        let chunk = fields.chunk("chunk")?;
+        let dt_ms = fields.number("dt_ms")?;
+        if !(dt_ms.is_finite() && dt_ms > 0.0) {
+            return Err(fields.invalid("dt_ms", "a finite number above zero", dt_ms));
+        }
+        let names = fields.names("names", chunk.columns)?;
+        let extra = match fields.optional("extra") {
+            None => Map::new(),
+            Some(Value::Object(extra)) => extra.clone(),
+            Some(other) => return Err(fields.invalid("extra", "an object", other)),
+        };
+        Ok(Actions {
+            step: fields.unsigned("step")?,
+            capture_time_us: fields.integer("capture_time_us")?,
+            chunk,
+            dt_ms,
+            names,
+            extra,
+            generate_ms: fields.number("generate_ms")?,
+            observation_age_ms: fields.number("observation_age_ms")?,
+        })
+    }
+}
+
+impl ActionsFailed {
+    /// Parses the `data` of an `actions_failed` message.
+    ///
+    /// # Errors
+    ///
+    /// As [`PolicyMessage::parse`], and when `reason` is not a string.
+    pub fn parse(data: &Value) -> Result<ActionsFailed, ActionsError> {
+        let fields = Fields::new(ACTIONS_FAILED, data)?;
+        let reason = match fields.required("reason")? {
+            Value::String(reason) => reason.clone(),
+            other => return Err(fields.invalid("reason", "a string", other)),
+        };
+        Ok(ActionsFailed {
+            step: fields.unsigned("step")?,
+            capture_time_us: fields.integer("capture_time_us")?,
+            reason,
+        })
+    }
+}
+
+/// The fields of one message's `data`, read with the message named in every
+/// error.
+struct Fields<'a> {
+    message: &'static str,
+    data: &'a Map<String, Value>,
+}
+
+impl<'a> Fields<'a> {
+    fn new(message: &'static str, data: &'a Value) -> Result<Self, ActionsError> {
+        match data {
+            Value::Object(data) => Ok(Fields { message, data }),
+            _ => Err(ActionsError::NotAnObject { message }),
+        }
+    }
+
+    fn optional(&self, field: &str) -> Option<&'a Value> {
+        self.data.get(field).filter(|v| !v.is_null())
+    }
+
+    fn required(&self, field: &'static str) -> Result<&'a Value, ActionsError> {
+        self.optional(field).ok_or(ActionsError::Missing {
+            message: self.message,
+            field,
+        })
+    }
+
+    fn invalid(
+        &self,
+        field: &'static str,
+        expected: &'static str,
+        got: impl ToString,
+    ) -> ActionsError {
+        ActionsError::Invalid {
+            message: self.message,
+            field,
+            expected,
+            got: got.to_string(),
+        }
+    }
+
+    fn number(&self, field: &'static str) -> Result<f64, ActionsError> {
+        let value = self.required(field)?;
+        value
+            .as_f64()
+            .ok_or_else(|| self.invalid(field, "a number", value))
+    }
+
+    /// An integer, sent as one or as a number with no fractional part.
+    fn integer(&self, field: &'static str) -> Result<i64, ActionsError> {
+        let value = self.required(field)?;
+        as_integer(value).ok_or_else(|| self.invalid(field, "an integer", value))
+    }
+
+    fn unsigned(&self, field: &'static str) -> Result<u64, ActionsError> {
+        let value = self.required(field)?;
+        as_integer(value)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| self.invalid(field, "an integer of zero or more", value))
+    }
+
+    fn chunk(&self, field: &'static str) -> Result<Chunk, ActionsError> {
+        let expected = "a non-empty list of rows of numbers, every row as long";
+        let value = self.required(field)?;
+        let rows = match value.as_array() {
+            Some(rows) if !rows.is_empty() => rows,
+            _ => return Err(self.invalid(field, expected, value)),
+        };
+        let columns = rows[0].as_array().map_or(0, Vec::len);
+        if columns == 0 {
+            return Err(self.invalid(field, expected, value));
+        }
+        let mut values = Vec::with_capacity(rows.len() * columns);
+        for row in rows {
+            match row.as_array() {
+                Some(row) if row.len() == columns => {
+                    for v in row {
+                        values.push(
+                            v.as_f64()
+                                .ok_or_else(|| self.invalid(field, expected, value))?,
+                        );
+                    }
+                }
+                _ => return Err(self.invalid(field, expected, value)),
+            }
+        }
+        Ok(Chunk {
+            values,
+            rows: rows.len(),
+            columns,
+        })
+    }
+
+    fn names(
+        &self,
+        field: &'static str,
+        columns: usize,
+    ) -> Result<Option<Vec<String>>, ActionsError> {
+        let expected = "null or one distinct string per column";
+        let Some(value) = self.optional(field) else {
+            return Ok(None);
+        };
+        let names: Option<Vec<String>> = value.as_array().and_then(|names| {
+            names
+                .iter()
+                .map(|n| n.as_str().map(str::to_owned))
+                .collect()
+        });
+        match names {
+            Some(names)
+                if names.len() == columns
+                    && names
+                        .iter()
+                        .enumerate()
+                        .all(|(i, n)| !names[..i].contains(n)) =>
+            {
+                Ok(Some(names))
+            }
+            _ => Err(self.invalid(field, expected, value)),
+        }
+    }
+}
+
+/// `value` as an integer: a JSON integer, or a finite number with no
+/// fractional part that a JSON number holds exactly.
+fn as_integer(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return Some(n);
+    }
+    let n = value.as_f64()?;
+    (n.fract() == 0.0 && n.abs() <= MAX_EXACT_INTEGER).then_some(n as i64)
+}
+
+/// The callback actions are handed to.
+pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
+
+/// Hands the actions of a robot's session to its callback, on one thread.
+///
+/// The thread reads the core client's events in order, parses each `actions`
+/// message and calls the callback with it, so calls follow the order the
+/// messages arrived and never overlap. A malformed `actions` message and every
+/// `actions_failed` are logged and not handed on. A callback that panics is
+/// logged and delivery goes on with the next message. The thread ends when
+/// the core client is dropped.
+pub struct ActionsDelivery {
+    callback: Arc<Mutex<Option<ActionsCallback>>>,
+}
+
+impl ActionsDelivery {
+    /// Starts the thread on `events`, a subscription to the core client.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system cannot start a thread, as
+    /// [`std::thread::spawn`] does.
+    pub fn start(events: UnboundedReceiver<ReactorEvent>) -> ActionsDelivery {
+        let callback = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&callback);
+        thread::Builder::new()
+            .name("reactor-robot-actions".into())
+            .spawn(move || deliver(events, &slot))
+            .expect("failed to start the robot's actions thread");
+        ActionsDelivery { callback }
+    }
+
+    /// Sets the callback, replacing the one set before. Actions that arrive
+    /// while none is set are dropped.
+    pub fn set(&self, callback: ActionsCallback) {
+        *self.callback.lock().unwrap() = Some(callback);
+    }
+}
+
+/// Calls `callback` with `actions`, logging a panic instead of letting it end
+/// the actions thread, so a later chunk still reaches the callback set then.
+fn call_guarded(callback: &ActionsCallback, actions: Actions) {
+    let call = std::panic::AssertUnwindSafe(|| callback(actions));
+    if std::panic::catch_unwind(call).is_err() {
+        log::error!("the actions callback panicked; delivery goes on with the next chunk");
+    }
+}
+
+/// The actions thread: one event at a time, until the core client is gone.
+fn deliver(mut events: UnboundedReceiver<ReactorEvent>, callback: &Mutex<Option<ActionsCallback>>) {
+    while let Some(event) = block_on(events.next()) {
+        let ReactorEvent::Message(message) = event else {
+            continue;
+        };
+        match PolicyMessage::parse(&message) {
+            None => {}
+            Some(Ok(PolicyMessage::Actions(actions))) => {
+                // Taken out of the lock, so the callback may set another.
+                let current = callback.lock().unwrap().clone();
+                if let Some(current) = current {
+                    call_guarded(&current, actions);
+                }
+            }
+            Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(
+                "the policy failed on step {} (capture {} us): {}",
+                failed.step,
+                failed.capture_time_us,
+                failed.reason
+            ),
+            Some(Err(error)) => log::warn!("refused a message from the policy: {error}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_callback_that_panics_never_stops_delivery() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let delivery = Arc::new(ActionsDelivery::start(rx));
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let replace = Arc::clone(&delivery);
+        delivery.set(Arc::new(move |_| {
+            let seen_tx = seen_tx.clone();
+            replace.set(Arc::new(move |actions: Actions| {
+                seen_tx.send(actions.step).unwrap();
+            }));
+            panic!("the first callback panics after setting its replacement");
+        }));
+        tx.unbounded_send(ReactorEvent::Message(actions())).unwrap();
+        let mut second = actions();
+        second["data"]["step"] = json!(8);
+        tx.unbounded_send(ReactorEvent::Message(second)).unwrap();
+
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(seen.recv_timeout(wait).unwrap(), 8);
+    }
+
+    fn actions() -> Value {
+        json!({"type": "actions", "data": {
+            "step": 7,
+            "capture_time_us": 1_712_345_678_901_i64,
+            "chunk": [[0.1, 0.2], [0.15, 0.25], [0.2, 0.3]],
+            "dt_ms": 20.0,
+            "names": ["j0", "j1"],
+            "extra": {"gripper": "open"},
+            "generate_ms": 41.3,
+            "observation_age_ms": 44.0,
+        }})
+    }
+
+    fn with(field: &str, value: Value) -> Value {
+        let mut message = actions();
+        message["data"][field] = value;
+        message
+    }
+
+    fn parse_actions(message: &Value) -> Result<Actions, ActionsError> {
+        match PolicyMessage::parse(message).expect("an actions message") {
+            Ok(PolicyMessage::Actions(actions)) => Ok(actions),
+            Ok(other) => panic!("expected actions, got {other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn refused(message: &Value) -> &'static str {
+        match parse_actions(message) {
+            Err(ActionsError::Invalid { field, .. } | ActionsError::Missing { field, .. }) => field,
+            other => panic!("expected a refused field, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_actions_message_parses_into_every_field() {
+        let actions = parse_actions(&actions()).unwrap();
+        assert_eq!(actions.step, 7);
+        assert_eq!(actions.capture_time_us, 1_712_345_678_901);
+        assert_eq!(actions.chunk.shape(), (3, 2));
+        assert_eq!(actions.chunk.as_slice(), [0.1, 0.2, 0.15, 0.25, 0.2, 0.3]);
+        assert_eq!(actions.chunk.row(1), Some(&[0.15, 0.25][..]));
+        assert_eq!(actions.chunk.row(3), None);
+        let rows: Vec<&[f64]> = actions.chunk.iter().collect();
+        assert_eq!(rows, [&[0.1, 0.2][..], &[0.15, 0.25], &[0.2, 0.3]]);
+        assert_eq!(actions.dt_ms, 20.0);
+        assert_eq!(
+            actions.names.as_deref(),
+            Some(&["j0".into(), "j1".into()][..])
+        );
+        assert_eq!(
+            actions.extra,
+            *json!({"gripper": "open"}).as_object().unwrap()
+        );
+        assert_eq!(actions.generate_ms, 41.3);
+        assert_eq!(actions.observation_age_ms, 44.0);
+    }
+
+    #[test]
+    fn integers_arriving_as_json_numbers_are_read_exactly() {
+        // The data channel has no integer type: a stamp near 2^53 still comes
+        // back exact.
+        let stamp = (1_i64 << 53) - 1;
+        let mut message = with("step", json!(7.0));
+        message["data"]["capture_time_us"] = json!(stamp as f64);
+        let actions = parse_actions(&message).unwrap();
+        assert_eq!(actions.step, 7);
+        assert_eq!(actions.capture_time_us, stamp);
+
+        // Whole numbers in the chunk and in dt_ms are numbers like any other.
+        let actions = parse_actions(&with("chunk", json!([[1, 2], [3, 4]]))).unwrap();
+        assert_eq!(actions.chunk.as_slice(), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            parse_actions(&with("dt_ms", json!(20))).unwrap().dt_ms,
+            20.0
+        );
+    }
+
+    #[test]
+    fn a_step_or_stamp_that_is_not_an_integer_is_refused() {
+        for bad in [json!(7.5), json!("7"), json!(true), json!(1e300)] {
+            assert_eq!(refused(&with("step", bad.clone())), "step", "{bad}");
+            assert_eq!(
+                refused(&with("capture_time_us", bad.clone())),
+                "capture_time_us",
+                "{bad}"
+            );
+        }
+        assert_eq!(refused(&with("step", json!(-1))), "step");
+        // A negative stamp is a stamp: the robot's clock is its own.
+        assert_eq!(
+            parse_actions(&with("capture_time_us", json!(-5.0)))
+                .unwrap()
+                .capture_time_us,
+            -5
+        );
+    }
+
+    #[test]
+    fn a_missing_field_is_refused_by_name() {
+        for field in [
+            "step",
+            "capture_time_us",
+            "chunk",
+            "dt_ms",
+            "generate_ms",
+            "observation_age_ms",
+        ] {
+            let mut message = actions();
+            message["data"].as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                parse_actions(&message),
+                Err(ActionsError::Missing {
+                    message: "actions",
+                    field
+                })
+            );
+        }
+        assert_eq!(
+            parse_actions(&json!({"type": "actions"})),
+            Err(ActionsError::NotAnObject { message: "actions" })
+        );
+    }
+
+    #[test]
+    fn names_and_extra_may_be_absent() {
+        let mut message = with("names", Value::Null);
+        message["data"].as_object_mut().unwrap().remove("extra");
+        let actions = parse_actions(&message).unwrap();
+        assert_eq!(actions.names, None);
+        assert!(actions.extra.is_empty());
+    }
+
+    #[test]
+    fn a_chunk_that_is_empty_ragged_or_not_numbers_is_refused() {
+        for bad in [
+            json!([]),
+            json!([[]]),
+            json!([[1.0, 2.0], [3.0]]),
+            json!([[1.0], [2.0, 3.0]]),
+            json!([1.0, 2.0]),
+            json!([[1.0, "2"]]),
+            json!([[1.0, null]]),
+            json!({"rows": []}),
+        ] {
+            assert_eq!(refused(&with("chunk", bad.clone())), "chunk", "{bad}");
+        }
+    }
+
+    #[test]
+    fn dt_ms_must_be_above_zero() {
+        for bad in [json!(0.0), json!(-20.0), json!("20")] {
+            assert_eq!(refused(&with("dt_ms", bad.clone())), "dt_ms", "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_must_name_each_column_once() {
+        for bad in [
+            json!(["j0"]),
+            json!(["j0", "j1", "j2"]),
+            json!(["j0", "j0"]),
+            json!(["j0", 1]),
+            json!("j0,j1"),
+        ] {
+            assert_eq!(refused(&with("names", bad.clone())), "names", "{bad}");
+        }
+    }
+
+    #[test]
+    fn extra_must_be_an_object() {
+        assert_eq!(refused(&with("extra", json!([1]))), "extra");
+    }
+
+    #[test]
+    fn actions_failed_parses_with_its_reason() {
+        let message = json!({"type": "actions_failed", "data": {
+            "step": 8.0, "capture_time_us": 1_712_345_678_934_i64,
+            "reason": "RuntimeError: out of memory",
+        }});
+        assert_eq!(
+            PolicyMessage::parse(&message),
+            Some(Ok(PolicyMessage::Failed(ActionsFailed {
+                step: 8,
+                capture_time_us: 1_712_345_678_934,
+                reason: "RuntimeError: out of memory".into(),
+            })))
+        );
+        let mut message = message;
+        message["data"]["reason"] = json!(3);
+        assert!(matches!(
+            PolicyMessage::parse(&message),
+            Some(Err(ActionsError::Invalid {
+                field: "reason",
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_message_of_another_type_is_not_the_policys() {
+        assert_eq!(
+            PolicyMessage::parse(&json!({"type": "joined", "data": {}})),
+            None
+        );
+        assert_eq!(PolicyMessage::parse(&json!({"data": {}})), None);
+    }
+}

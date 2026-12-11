@@ -9,14 +9,18 @@
 //! A [`Robot`] connects to the model with a [`RobotConfig`], publishes the
 //! model's camera inputs, and receives none of its outputs. [`Robot::send`]
 //! sends a [`Capture`]: its frames to the camera encoders and its state on the
-//! data channel, all under the capture's stamp.
+//! data channel, all under the capture's stamp. The model answers each step
+//! with [`Actions`] that name the stamp they came from, handed to the callback
+//! set with [`Robot::on_actions`].
 
+pub mod actions;
 pub mod capture;
 pub mod clock;
 pub mod config;
 pub mod robot;
 pub mod send;
 
+pub use actions::{Actions, ActionsError, ActionsFailed, Chunk, PolicyMessage};
 pub use capture::{Capture, CaptureError, CapturedFrame, Image, PixelFormat};
 pub use clock::Clock;
 pub use config::{Mode, RobotConfig};
