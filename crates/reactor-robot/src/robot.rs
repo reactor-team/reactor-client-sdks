@@ -27,6 +27,9 @@
 //! with [`Robot::camera`] and [`Robot::state`]. The model's fields it sets
 //! with [`Robot::set`] are sent at every connect
 //! ([`registry`](crate::registry)).
+//!
+//! A robot left without fresh actions holds, and hears why once per hold
+//! with [`Robot::on_hold`] ([`hold`](crate::hold)).
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -54,6 +57,7 @@ use crate::episode::{
 use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
 use crate::future::{CancelToken, FutureError, RobotFuture};
+use crate::hold::{Hold, HoldMonitor};
 use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
 use crate::pending::{PendingActions, PendingCaptures};
 use crate::registry::{set_command, set_data, CameraMismatch, Registry, SetError};
@@ -196,6 +200,8 @@ pub struct Robot {
     /// What plays the actions on the robot's clock, once
     /// [`Robot::execute`] set a callback.
     executor: Mutex<Option<Arc<Executor>>>,
+    /// When the robot holds, and the callback that hears of it.
+    holds: Arc<HoldMonitor>,
 }
 
 /// What resolves once a send of fields may go: when every one that took its
@@ -225,13 +231,15 @@ impl Robot {
         let peer = deps.peer.clone();
         let (http, auth, platform) = (deps.http.clone(), deps.auth.clone(), deps.platform.clone());
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
-        let actions = ActionsDelivery::start(reactor.subscribe());
+        let clock = Clock::new();
+        let holds = Arc::new(HoldMonitor::start(clock, config.action_timeout_ms));
+        let actions = ActionsDelivery::start(reactor.subscribe(), Arc::downgrade(&holds));
         let status = StatusDelivery::start(reactor.subscribe());
         Self {
             reactor,
             peer,
             config,
-            clock: Clock::new(),
+            clock,
             queues: Mutex::new(None),
             actions,
             joined: Arc::new(Mutex::new(None)),
@@ -246,6 +254,7 @@ impl Robot {
             run: Mutex::new(None),
             set_turns: Mutex::new(futures::future::ready(()).boxed().shared()),
             executor: Mutex::new(None),
+            holds,
         }
     }
 
@@ -350,6 +359,7 @@ impl Robot {
             queues.enqueue(frame);
         }
         drop(guard);
+        self.holds.sent();
         Ok(pending)
     }
 
@@ -789,6 +799,36 @@ impl Robot {
             .map(|executor| executor.stats())
     }
 
+    /// Sets the callback that hears of each time the robot holds, replacing
+    /// the one set before.
+    ///
+    /// A hold starts when the robot is left without fresh actions: no chunk
+    /// within [`RobotConfig::action_timeout_ms`] (`no_actions`), a step the
+    /// policy failed (`actions_failed`), the session no longer ready
+    /// (`disconnected`), the running episode's end (`episode_ended`), or an
+    /// operator turning the policy off (`policy_disabled`). The callback is
+    /// called once per hold, with the reason it started for; nothing else
+    /// that happens while the robot holds calls it again. The hold ends at
+    /// the next chunk the robot hands on, and the next reason after that
+    /// starts a new one ([`hold`](crate::hold)).
+    ///
+    /// The callback runs on one thread of the SDK, never the caller's nor
+    /// the one [`Robot::on_actions`] runs on, one call at a time, in the
+    /// order the holds started; it should bring the robot to rest and
+    /// return. Holds that start while no callback is set are not handed on.
+    ///
+    /// The callback may be set before [`Robot::connect`], and stays set across
+    /// connections.
+    pub fn on_hold(&self, callback: impl Fn(Hold) + Send + Sync + 'static) {
+        self.holds.set(Arc::new(callback));
+    }
+
+    /// The hold the robot is in, as it started; `None` while it has fresh
+    /// actions, or none were due yet.
+    pub fn held(&self) -> Option<Hold> {
+        self.holds.held()
+    }
+
     /// Sets the callback that receives the model's [`RobotStatus`],
     /// replacing the one set before.
     ///
@@ -1190,6 +1230,7 @@ impl Robot {
         // unheard of.
         self.actions.episodes().reset();
         self.actions.forget_steps();
+        self.holds.connected();
         self.reactor
             .connect(ConnectOptions {
                 auto_resume_tracks: Some(false),
