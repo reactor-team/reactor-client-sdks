@@ -105,7 +105,9 @@ reactor-webrtc   = "0.32.0"
 reactor-webrtc-dc-chunking = "0.32.0"
 
 serde       = { version = "1",   features = ["derive"] }
-serde_json  = "1"
+# float_roundtrip: JSON text (a capture's state, a stepped step's data) reads
+# back the closest double to each number, as the double it was written from.
+serde_json  = { version = "1", features = ["float_roundtrip"] }
 thiserror   = "2"
 async-trait = "0.1"
 futures     = "0.3"

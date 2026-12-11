@@ -1,0 +1,5 @@
+# Installed next to the runtime by scripts/local-runtime.sh, in a venv of its
+# own. The runtime itself is not listed here: the robot app
+# (reactor_runtime.apps.robot) is in no release yet, so the script builds
+# reactor-runtime from source at the commit in runtime-commit. Move both to a
+# release pin once one ships the robot app.

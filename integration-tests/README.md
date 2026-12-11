@@ -20,6 +20,30 @@ on: the commands `set_effect`, `set_intensity`, `set_overlay_image` and
 `mic`, `main_video` and `main_audio`, recording, and stepped sessions. A suite
 that needs more of a model adds it here.
 
+## The robot policy
+
+`robot-echo/` is the robot policy the Python suite's `reactor_robot` tests
+run against, a `ReactorRobotApp`. Each step answers its observation with
+what it observed: every action's `extra` holds `skew_us`, the stamp of each
+camera's frame minus the observation's stamp, and `state`, the state it
+paired with them. `ROBOT_ECHO_VARIANT` picks what a runtime serves:
+
+| Variant | Port in CI | Variable | |
+|---|---|---|---|
+| `streamed` | 18082 | `REACTOR_ROBOT_API_URL` | One camera, `scene`, shown on `scene_view`; an observation starts an episode when none runs. Streamed and stepped sessions. |
+| `cameras` | 18083 | `REACTOR_ROBOT_CAMERAS_API_URL` | `scene`, `wrist_left` and `wrist_right`; a late camera's last frame is repeated. |
+| `episodes` | 18084 | `REACTOR_ROBOT_EPISODES_API_URL` | One camera; the policy runs only inside an episode a client starts, and saves what it observed. |
+
+The robot app is in no `reactor-runtime` release yet, so
+`scripts/local-runtime.sh` builds the runtime from source, at the commit
+`robot-echo/runtime-commit` names, into a venv of its own. It starts these
+runtimes only when `ROBOT_RUNTIMES` lists them; only the Python job does.
+Against a platform the tests take the reference models instead.
+
+One robot test does not run against a local runtime: the managed loop needs
+its model to close the robot's connection, which a model has no way to do on
+a local runtime.
+
 ## Running a suite locally
 
 ```sh
@@ -28,13 +52,23 @@ REACTOR_LOCAL=true \
 REACTOR_API_URL=http://localhost:18080 \
 REACTOR_SECOND_API_URL=http://localhost:18081 \
   mise run test:python:integration-tests
+
+# With the robot policy's runtimes too, for the reactor_robot tests:
+ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084" mise run integration:runtime:start
+REACTOR_LOCAL=true \
+REACTOR_API_URL=http://localhost:18080 \
+REACTOR_SECOND_API_URL=http://localhost:18081 \
+REACTOR_ROBOT_API_URL=http://localhost:18082 \
+REACTOR_ROBOT_CAMERAS_API_URL=http://localhost:18083 \
+REACTOR_ROBOT_EPISODES_API_URL=http://localhost:18084 \
+  mise run test:python:integration-tests
 mise run integration:runtime:stop
 ```
 
 Any suite works the same way. The Android emulator reaches the host as
 `10.0.2.2`, so it takes `http://10.0.2.2:18080` and `http://10.0.2.2:18081`.
 
-`scripts/local-runtime.sh` keeps a venv, the pid files and one
+`scripts/local-runtime.sh` keeps its venvs, the pid files and one
 `runtime-<port>.log` per runtime in `integration-tests/.runtime/`. CI uploads
 the logs when a suite fails.
 
@@ -42,6 +76,7 @@ the logs when a suite fails.
 |---|---|---|
 | `LOCAL_RUNTIMES` | `2` | How many runtimes to start. |
 | `LOCAL_RUNTIME_PORT` | `18080` | The first one's port; the rest follow. |
+| `ROBOT_RUNTIMES` | none | The robot policy's runtimes to start too, as `variant:port`, space separated. |
 | `ORPHAN_TIMEOUT_SECONDS` | `3` | How long a runtime keeps a session no client is attached to. |
 
 ## What local mode changes in the suites

@@ -388,7 +388,11 @@ jobs:
       # The suite connects straight to local runtimes serving
       # integration-tests/echo (the SDK's local mode); see
       # integration-tests/README.md. No secret, no Reactor environment.
+      # Plus one runtime per variant of integration-tests/robot-echo, the
+      # robot policy the reactor_robot tests run against.
       - name: Start the local runtimes
+        env:
+          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084
         run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
@@ -396,6 +400,10 @@ jobs:
           REACTOR_API_URL: http://localhost:18080
           # For the tests that hold a second session at once.
           REACTOR_SECOND_API_URL: http://localhost:18081
+          # The robot policy's variants: integration-tests/robot-echo.
+          REACTOR_ROBOT_API_URL: http://localhost:18082
+          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
+          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
         run: mise run test:python:integration-tests
       - name: Upload the local runtimes' logs
         if: failure()
