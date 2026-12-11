@@ -34,6 +34,7 @@ paired with them. `ROBOT_ECHO_VARIANT` picks what a runtime serves:
 | `cameras` | 18083 | `REACTOR_ROBOT_CAMERAS_API_URL` | `scene`, `wrist_left` and `wrist_right`; a late camera's last frame is repeated. |
 | `episodes` | 18084 | `REACTOR_ROBOT_EPISODES_API_URL` | One camera; the policy runs only inside an episode a client starts, and saves what it observed. |
 | `history` | 18085 | `REACTOR_ROBOT_HISTORY_API_URL` | One camera; each observation holds a window of 3 instants 100 ms apart, and each action echoes the colour of the frame at each. Streamed and stepped sessions. |
+| `executed` | 18086 | `REACTOR_ROBOT_EXECUTED_API_URL` | One camera; the policy waits for the robot's `executed` report of each chunk before its next step (`trigger = "executed"`). |
 
 The robot app first shipped in `reactor-runtime` 3.14.0, so
 `scripts/local-runtime.sh` installs the release `robot-echo/requirements.txt`
@@ -58,7 +59,7 @@ REACTOR_SECOND_API_URL=http://localhost:18081 \
   mise run test:python:integration-tests
 
 # With the robot policy's runtimes too, for the reactor_sdk.robot tests:
-ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084 history:18085" mise run integration:runtime:start
+ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086" mise run integration:runtime:start
 REACTOR_LOCAL=true \
 REACTOR_API_URL=http://localhost:18080 \
 REACTOR_SECOND_API_URL=http://localhost:18081 \
@@ -66,6 +67,7 @@ REACTOR_ROBOT_API_URL=http://localhost:18082 \
 REACTOR_ROBOT_CAMERAS_API_URL=http://localhost:18083 \
 REACTOR_ROBOT_EPISODES_API_URL=http://localhost:18084 \
 REACTOR_ROBOT_HISTORY_API_URL=http://localhost:18085 \
+REACTOR_ROBOT_EXECUTED_API_URL=http://localhost:18086 \
   mise run test:python:integration-tests
 mise run integration:runtime:stop
 ```

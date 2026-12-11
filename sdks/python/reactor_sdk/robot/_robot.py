@@ -1705,6 +1705,92 @@ class Robot:
         _check(lib, status, error)
         return bool(ended.value)
 
+    def executed(self, rows: int) -> int:
+        """Tell the model the robot played `rows` rows of the newest chunk it
+        received, when the robot plays its chunks itself. Most robots never
+        call this.
+
+        Which robots call it:
+
+        ============================================  =========================
+        How the robot plays each chunk                 Report to the model
+        ============================================  =========================
+        `execute` plays it, row by row on the clock    Sent by `execute`: do not
+                                                       call this (it is refused)
+        The robot plays it its own way, from           Call ``executed(rows)``
+        `on_actions` or ``await robot.send(cap)``:     once the chunk is done
+        a simulator stepping through the chunk, a
+        controller handed the whole chunk
+        ============================================  =========================
+
+        Why it matters: a policy declared with ``trigger = "executed"`` takes
+        its next observation only once the robot reports the chunk before it,
+        so that it never plans from an observation taken while the robot was
+        still moving. A robot that plays its chunks itself and never reports
+        gets one chunk, and then waits. A policy without that trigger does not
+        wait; it reads the rows reported on its next observation
+        (``executed_rows``), as a policy that continues the chunk before it
+        does.
+
+        A loop that plays each chunk itself::
+
+            cap = robot.capture()
+            cap.frame("scene", read_camera())
+            cap.state({"joints": read_joints()})
+            actions = await robot.send(cap)
+            played = env.play(actions.chunk)    # your simulator or controller
+            robot.executed(played)              # then the next capture
+
+        Call it once per chunk, after the robot is done with it and before the
+        next capture. `rows` counts the rows the robot played, from the
+        chunk's first row on: a chunk played to its end is
+        ``len(actions.chunk)``; one stopped early, by a new chunk, an e-stop or
+        anything else, is the rows played before it stopped. It reports on the
+        newest chunk the robot received; the model ignores a report for any
+        older one. Never waits for the model.
+
+        Args:
+            rows: The rows played, an int of 0 or more.
+
+        Returns:
+            The step of the chunk reported, as its `Actions.step`.
+
+        Raises:
+            InvalidArgumentError: `rows` is negative; `execute` plays this
+                robot's chunks and reports them already; or no chunk reached
+                the robot yet in this session. Nothing was sent.
+            NotConnectedError: The robot has not joined its session, or it
+                disconnected. Nothing was sent.
+            RobotError: The model takes no report (its robot role may not
+                send ``executed``), the data channel refused it, or the library
+                predates ``executed()``.
+            RuntimeError: The robot is closed.
+        """
+        if isinstance(rows, bool) or not isinstance(rows, int):
+            raise TypeError(f"executed(): rows must be an int, not {rows!r}")
+        if rows < 0:
+            raise InvalidArgumentError(
+                _ffi.ROBOT_INVALID_ARGUMENT, f"executed(): rows must be 0 or more, not {rows}"
+            )
+        lib = self._lib
+        if not _ffi.has_robot_executed(lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                "executed() needs a newer libreactor_ffi than the one loaded",
+            )
+        step = ctypes.c_uint64()
+        error = ctypes.c_void_p()
+        with self._lock:
+            handle = self._require_handle("executed()")
+            status = lib.reactor_robot_executed(
+                ctypes.c_void_p(handle),
+                ctypes.c_uint64(rows),
+                ctypes.byref(step),
+                ctypes.byref(error),
+            )
+        _check(lib, status, error)
+        return int(step.value)
+
     def on_actions(
         self,
         callback: Any = _UNSET,

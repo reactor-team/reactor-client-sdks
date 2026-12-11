@@ -29,6 +29,9 @@ capture's pixels the policy saw. Its chunk is one row, the step number.
   also holds ``window``: per instant, oldest first, the mean of each colour
   channel of the frame the model holds there, for a test to tell which
   capture's frame it is. Streamed and stepped sessions.
+- ``executed``: one camera, ``scene``; the policy waits for the robot's
+  ``executed`` report of each chunk before its next step (``trigger =
+  "executed"``), for the test of a robot that plays its chunks itself.
 
 The runtime saves every step's result (``reactor.yaml``'s
 ``runtime.step_results``), for a robot to read back.
@@ -46,7 +49,7 @@ from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 
 VARIANT = os.environ.get("ROBOT_ECHO_VARIANT", "streamed")
-VARIANTS = ("streamed", "cameras", "episodes", "history")
+VARIANTS = ("streamed", "cameras", "episodes", "history", "executed")
 if VARIANT not in VARIANTS:
     raise ValueError(f"ROBOT_ECHO_VARIANT must be one of {VARIANTS}, not {VARIANT!r}")
 
@@ -105,6 +108,8 @@ class RobotEcho(ReactorRobotApp):
     if VARIANT == "history":
         fps = HISTORY_FPS
         history = HISTORY
+    if VARIANT == "executed":
+        trigger = "executed"
 
     def load(self, config_path: Path | None) -> None:
         """Nothing to load: the policy only echoes."""
@@ -112,6 +117,9 @@ class RobotEcho(ReactorRobotApp):
     def generate(self, obs: Observation) -> Actions:
         time.sleep(HISTORY_GENERATE_S if VARIANT == "history" else GENERATE_S)
         extra: dict[str, Any] = {
+            # The rows the robot reported it played of the chunk before, or
+            # None when it reported none.
+            "executed_rows": obs.executed_rows,
             "skew_us": _plain(obs.skew_us),
             "state": _plain(obs.state),
             # Per camera, each colour channel's mean over the frame observed;

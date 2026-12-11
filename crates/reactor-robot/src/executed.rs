@@ -63,6 +63,16 @@ pub enum ExecutedError {
     /// to report on.
     #[error("no actions reached the robot yet in this session: there is no step to report")]
     NoActions,
+    /// The robot plays its chunks with [`Robot::execute`](crate::Robot::execute),
+    /// which reports each one already
+    /// ([`RobotConfig::auto_executed`](crate::RobotConfig::auto_executed) is
+    /// on). A second report of the same chunk could contradict the first, so
+    /// none is sent.
+    #[error(
+        "execute() plays this robot's chunks and reports them already: \
+         call executed() only for chunks the robot plays itself, without execute()"
+    )]
+    ExecuteReports,
     /// The robot's role may not send `executed`: the model is not one that
     /// takes the report. Nothing was sent.
     #[error("role {role:?} may not send {EXECUTED:?}; it may send {allowed:?}")]

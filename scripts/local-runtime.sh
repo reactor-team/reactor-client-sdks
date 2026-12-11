@@ -13,11 +13,12 @@
 # With ROBOT_RUNTIMES, also one runtime per variant of
 # integration-tests/robot-echo, the robot policy the robot SDK's suite runs
 # against, in a venv of its own. The Python suite's CI job starts these four:
-#   ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084 history:18085"
+#   ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086"
 #   streamed  http://localhost:18082  REACTOR_ROBOT_API_URL
 #   cameras   http://localhost:18083  REACTOR_ROBOT_CAMERAS_API_URL
 #   episodes  http://localhost:18084  REACTOR_ROBOT_EPISODES_API_URL
 #   history   http://localhost:18085  REACTOR_ROBOT_HISTORY_API_URL
+#   executed  http://localhost:18086  REACTOR_ROBOT_EXECUTED_API_URL
 #
 # Environment (all optional): LOCAL_RUNTIMES (2), LOCAL_RUNTIME_PORT (18080,
 # the first port; the rest follow), ROBOT_RUNTIMES (the robot runtimes as

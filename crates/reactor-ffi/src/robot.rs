@@ -52,9 +52,9 @@ use reactor_core::runtime::TokioPlatform;
 use reactor_core::state::ReactorStatus;
 use reactor_robot::{
     ActionRow, Actions, CancelToken, Capture, CaptureError, Clock, ConnectionEvent, EpisodeError,
-    EpisodeStart, EpisodeStep, FutureError, Hold, Image, Mode, PendingError, ReconnectConfig,
-    ResultsError, Robot, RobotConfig, RobotError, SendError, DEFAULT_ACTION_TIMEOUT_MS,
-    DEFAULT_RECONNECT,
+    EpisodeStart, EpisodeStep, ExecutedError, FutureError, Hold, Image, Mode, PendingError,
+    ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError, SendError,
+    DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -1859,6 +1859,69 @@ pub unsafe extern "C" fn reactor_robot_execute(
         unsafe { callback(&raw, user_data.0 as *mut c_void) };
     });
     REACTOR_ROBOT_OK
+}
+
+/// Report that `robot` played `rows` rows of the newest chunk it received,
+/// for a robot that plays its chunks itself, and store that chunk's step in
+/// `*step_out`.
+///
+/// Use it only when the robot does not play its chunks with
+/// [`reactor_robot_execute`]: it takes each chunk from the actions callback
+/// or a sent capture's actions and plays it its own way, as a simulator that
+/// steps through the chunk, or a controller handed the whole chunk, does.
+/// Call it once per chunk, when the robot is done with it and before it
+/// sends the next capture: a model whose policy waits for the robot
+/// (`trigger = "executed"`) takes no next observation until then. `rows`
+/// counts the rows the robot played from the chunk's first row on, not those
+/// it received. A robot whose chunks [`reactor_robot_execute`] plays is
+/// reported already, so it is refused here. Never waits for the model.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `step_out`, for a
+/// robot whose chunks [`reactor_robot_execute`] plays, and when no chunk
+/// reached the robot yet in this session.
+/// `REACTOR_ROBOT_NOT_CONNECTED` before the robot joined its session or once
+/// it disconnected.
+/// `REACTOR_ROBOT_CORE_ERROR` when the robot's role may not send `executed`
+/// (the model takes no report) or the data channel refused it. Nothing was
+/// sent on error, and `*step_out` is untouched.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot; `step_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_executed(
+    robot: *mut ReactorRobot,
+    rows: u64,
+    step_out: *mut u64,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        if step_out.is_null() {
+            return Err(invalid("step_out is null"));
+        }
+        let rows = usize::try_from(rows).map_err(|_| invalid("rows does not fit in memory"))?;
+        let report = robot.robot.executed(rows).map_err(|error| {
+            let status = match error {
+                ExecutedError::NotConnected => REACTOR_ROBOT_NOT_CONNECTED,
+                ExecutedError::ExecuteReports | ExecutedError::NoActions => {
+                    REACTOR_ROBOT_INVALID_ARGUMENT
+                }
+                ExecutedError::NotAllowed { .. } | ExecutedError::Core(_) => {
+                    REACTOR_ROBOT_CORE_ERROR
+                }
+            };
+            (status, error.to_string())
+        })?;
+        *step_out = report.step;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
 }
 
 /// Set the callback that hears of each time the robot holds, replacing the

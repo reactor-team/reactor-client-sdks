@@ -425,6 +425,12 @@ def has_robot_episodes(lib: object) -> bool:
     return all(hasattr(lib, name) for name in ROBOT_EPISODES)
 
 
+def has_robot_executed(lib: object) -> bool:
+    """Whether `lib` exports ``reactor_robot_executed``, the report of a chunk
+    the robot played itself."""
+    return hasattr(lib, "reactor_robot_executed")
+
+
 def has_robot_episode_runs(lib: object) -> bool:
     """Whether `lib` exports the robot's episode run functions."""
     return all(hasattr(lib, name) for name in ROBOT_EPISODE_RUN_FUNCTIONS)
@@ -516,6 +522,14 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     _bind_robot_accessors(lib)
     _bind_robot_episodes(lib)
     _bind_robot_episode_runs(lib)
+    if has_robot_executed(lib):
+        lib.reactor_robot_executed.restype = ctypes.c_int
+        lib.reactor_robot_executed.argtypes = [
+            ctypes.c_void_p,  # robot
+            ctypes.c_uint64,  # rows
+            ctypes.POINTER(ctypes.c_uint64),  # step_out
+            ctypes.POINTER(ctypes.c_void_p),  # error_out
+        ]
 
 
 def _bind_robot_accessors(lib: ctypes.CDLL) -> None:
