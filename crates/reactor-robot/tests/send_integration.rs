@@ -6,6 +6,8 @@
 //! logs each frame the camera encoders take, with its capture time and its
 //! metadata, and each message on the data channel, as the runtime decodes it.
 
+mod support;
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -109,6 +111,8 @@ struct LoggingTransport {
     events: mpsc::UnboundedSender<PeerEvent>,
     frames: Mutex<Vec<ReceivedFrame>>,
     commands: Mutex<Vec<ReceivedCommand>>,
+    /// Whether `joined` leaves `observe` out of the robot's commands.
+    no_observe: std::sync::atomic::AtomicBool,
     /// While set, every camera encoder stalls on the frame it takes.
     stalled: Mutex<bool>,
     unstalled: Condvar,
@@ -124,6 +128,7 @@ impl LoggingTransport {
             events,
             frames: Mutex::default(),
             commands: Mutex::default(),
+            no_observe: std::sync::atomic::AtomicBool::new(false),
             stalled: Mutex::new(false),
             unstalled: Condvar::new(),
             refuse_data: std::sync::atomic::AtomicBool::new(false),
@@ -187,6 +192,17 @@ impl PeerTransport for LoggingTransport {
 
     fn send_data(&self, payload: &[u8], binary: bool) -> Result<(), CoreError> {
         assert!(binary, "data-channel messages are protobuf");
+        let observe = !self.no_observe.load(std::sync::atomic::Ordering::SeqCst);
+        let commands = |role: &str| {
+            let mut commands = support::commands_of(role);
+            if !observe {
+                commands.retain(|c| *c != "observe");
+            }
+            commands
+        };
+        if support::answer_join_with(&self.events, payload, commands) {
+            return Ok(());
+        }
         if self.refuse_data.load(std::sync::atomic::Ordering::SeqCst)
             && DataClientMessage::decode(payload)
                 .ok()
@@ -529,4 +545,38 @@ async fn a_state_the_data_channel_refuses_leaves_none_of_its_frames_queued() {
         .send_stats()
         .iter()
         .all(|s| s.sent == 0 && s.dropped == 0));
+}
+
+#[tokio::test]
+async fn a_capture_with_a_state_is_refused_whole_when_joined_lists_no_observe() {
+    let (robot, transport) = robot();
+    transport
+        .no_observe
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), robot.connect())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut cap = robot.capture();
+    cap.frame("scene", Image::rgb8(W, H, &pixels(1))).unwrap();
+    cap.state(json!({"joints": []})).unwrap();
+    match robot.send(cap) {
+        Err(SendError::ObserveNotAllowed { role, allowed }) => {
+            assert_eq!(role, "robot");
+            assert!(!allowed.iter().any(|c| c == "observe"));
+        }
+        other => panic!("expected ObserveNotAllowed, got {other:?}"),
+    }
+
+    let mut frames_only = robot.capture();
+    frames_only
+        .frame("scene", Image::rgb8(W, H, &pixels(2)))
+        .unwrap();
+    robot.send(frames_only).unwrap();
+    wait_for("the frame-only capture's frame", || {
+        transport.frames().len() == 1
+    })
+    .await;
+    assert!(transport.commands().is_empty());
 }

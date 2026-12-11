@@ -49,6 +49,16 @@ pub enum SendError {
         /// The cameras the robot published.
         published: Vec<String>,
     },
+    /// The capture holds a state, but the robot's `joined` did not list
+    /// `observe`, so its role may not send one. Nothing of the capture was
+    /// sent.
+    #[error("role {role:?} may not send observe; it may send {allowed:?}")]
+    ObserveNotAllowed {
+        /// The role the robot joined as.
+        role: String,
+        /// The commands its `joined` listed.
+        allowed: Vec<String>,
+    },
     /// The data channel refused the `observe` message, or it was too large.
     /// None of the capture's frames was queued.
     #[error(transparent)]

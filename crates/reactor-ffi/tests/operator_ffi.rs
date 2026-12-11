@@ -21,9 +21,11 @@ use reactor_core::http::{HttpClient, HttpRequest, HttpResponse, Method, StaticAu
 use reactor_core::peer::{PeerConnectionState, PeerEvent, PeerTransport, PreparedOffer};
 use reactor_core::protocol::session::TrackCapability;
 use reactor_core::protocol::webrtc::IceServer;
-use reactor_core::protocol::wire::struct_convert::value_to_struct;
+use reactor_core::protocol::wire::struct_convert::{struct_to_value, value_to_struct};
 use reactor_core::protocol::wire::v1::common::MessageKind;
-use reactor_core::protocol::wire::v1::data::{data_server_message, DataServerMessage};
+use reactor_core::protocol::wire::v1::data::{
+    data_client_message, data_server_message, DataClientMessage, DataServerMessage,
+};
 use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
@@ -95,9 +97,13 @@ struct RuntimeConnection {
 impl RuntimeConnection {
     /// Sends `message` from the model, as the runtime broadcasts it.
     fn broadcast(&self, message: Value) {
+        self.send(String::new(), MessageKind::Notification, message);
+    }
+
+    fn send(&self, request_id: String, kind: MessageKind, message: Value) {
         let encoded = DataServerMessage {
-            request_id: String::new(),
-            kind: MessageKind::Notification as i32,
+            request_id,
+            kind: kind as i32,
             payload: Some(data_server_message::Payload::Message(ModelMessage {
                 r#type: message["type"].as_str().unwrap().into(),
                 data: value_to_struct(message["data"].clone()),
@@ -135,7 +141,20 @@ impl PeerTransport for RuntimeConnection {
         Ok(())
     }
 
-    fn send_data(&self, _: &[u8], _: bool) -> Result<(), CoreError> {
+    fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
+        // Answers the operator's `join` as a robot policy does.
+        let message = DataClientMessage::decode(payload).expect("a data message");
+        if let Some(data_client_message::Payload::Command(command)) = message.payload {
+            let data = command.data.map(struct_to_value).unwrap_or(Value::Null);
+            if command.r#type == "join" {
+                let joined = json!({"type": "joined", "data": {
+                    "role": data["role"],
+                    "step": false,
+                    "commands": ["join", "get_robot_status"],
+                }});
+                self.send(message.request_id, MessageKind::Response, joined);
+            }
+        }
         Ok(())
     }
 

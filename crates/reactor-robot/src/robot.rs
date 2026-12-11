@@ -4,6 +4,9 @@
 //! A robot only sends. It publishes the model's camera inputs and resumes
 //! none of the model's outputs, so the runtime, which starts every output
 //! paused, never spends bandwidth on media the robot would throw away.
+//!
+//! A robot joins its session as [`ROBOT_ROLE`], and sends only the commands
+//! the model's `joined` lists for that role ([`join_role`](crate::join_role)).
 
 use std::sync::{Arc, Mutex};
 
@@ -12,12 +15,14 @@ use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps};
 use reactor_core::state::ReactorStatus;
 use reactor_core::SharedPeer;
+use serde_json::Value;
 
 use crate::actions::{Actions, ActionsDelivery};
 use crate::capture::Capture;
 use crate::clock::Clock;
 use crate::config::RobotConfig;
-use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError};
+use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
+use crate::send::{send_observe, CameraSendStats, FrameQueues, FrameSink, SendError, OBSERVE};
 
 /// Why a [`Robot`] did not connect.
 ///
@@ -36,6 +41,9 @@ pub enum RobotError {
         /// The video inputs the model declares.
         available: Vec<String>,
     },
+    /// The robot could not join its session as [`ROBOT_ROLE`].
+    #[error(transparent)]
+    Join(#[from] JoinError),
 }
 
 /// A robot connected to a policy model.
@@ -53,6 +61,8 @@ pub struct Robot {
     queues: Mutex<Option<FrameQueues>>,
     /// The thread that hands the policy's actions to the robot.
     actions: ActionsDelivery,
+    /// The model's answer to the robot's `join`, while connected.
+    joined: Mutex<Option<Joined>>,
 }
 
 impl Robot {
@@ -68,6 +78,7 @@ impl Robot {
             clock: Clock::new(),
             queues: Mutex::new(None),
             actions,
+            joined: Mutex::new(None),
         }
     }
 
@@ -122,7 +133,9 @@ impl Robot {
     ///
     /// [`SendError::NotConnected`] before [`Robot::connect`] succeeds or once
     /// the session is no longer ready, and [`SendError::UnknownCamera`] for a
-    /// frame of a camera the robot did not publish; either way nothing of the
+    /// frame of a camera the robot did not publish, and
+    /// [`SendError::ObserveNotAllowed`] for a capture with a state when the
+    /// robot's `joined` did not list `observe`; in each case nothing of the
     /// capture was sent. [`SendError::Core`] when the data channel refused the
     /// state, or it is larger than a message may be; the state is sent before
     /// the frames are queued, so none of them was either.
@@ -137,6 +150,16 @@ impl Robot {
                 camera: frame.track.clone(),
                 published: queues.cameras(),
             });
+        }
+        if capture.captured_state().is_some() {
+            if let Some(joined) = self.joined.lock().unwrap().as_ref() {
+                if !joined.commands.iter().any(|c| c == OBSERVE) {
+                    return Err(SendError::ObserveNotAllowed {
+                        role: joined.role.clone(),
+                        allowed: joined.commands.clone(),
+                    });
+                }
+            }
         }
         let capture_time_us = capture.capture_time_us();
         let (frames, state) = capture.into_parts();
@@ -186,12 +209,48 @@ impl Robot {
         self.reactor.session_id()
     }
 
-    /// Starts a session of the model, waits until it is ready, and publishes
-    /// the cameras.
+    /// The model's answer to this robot's `join`: its role, and the commands
+    /// it may send. `None` until [`Robot::connect`] succeeds, and once the
+    /// session is no longer ready: after [`Robot::disconnect`], or when the
+    /// transport is lost.
+    pub fn joined(&self) -> Option<Joined> {
+        join_role::current(&self.reactor, &self.joined)
+    }
+
+    /// The commands this robot may send with [`Robot::send_command`], as the
+    /// model's `joined` lists them. Empty while disconnected.
+    pub fn commands(&self) -> Vec<String> {
+        self.joined().map(|j| j.commands).unwrap_or_default()
+    }
+
+    /// Sends the command `command` with `data` to the model, and returns its
+    /// reply, if it sent one.
+    ///
+    /// Only the commands [`Robot::commands`] lists are sent, and never `join`
+    /// again: the robot keeps its role for the whole connection.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::NotConnected`] before [`Robot::connect`] succeeds,
+    /// after [`Robot::disconnect`], or once the transport is lost;
+    /// [`CommandError::NotAllowed`] for a command the robot's role may not
+    /// send, and nothing was sent;
+    /// [`CommandError::Core`] when the request failed or the model refused
+    /// the command.
+    pub async fn send_command(
+        &self,
+        command: &str,
+        data: Value,
+    ) -> Result<Option<Value>, CommandError> {
+        send_allowed(&self.reactor, self.joined(), command, data).await
+    }
+
+    /// Starts a session of the model, waits until it is ready, joins it as
+    /// [`ROBOT_ROLE`], and publishes the cameras.
     ///
     /// The offer carries every input of the model `sendonly` and every output
     /// `recvonly`, and no output is resumed, so no media reaches the robot.
-    /// The cameras are published once the session is ready: those in
+    /// The cameras are published once the robot has joined: those in
     /// [`RobotConfig::cameras`], or every video input of the model when that
     /// is empty.
     ///
@@ -200,9 +259,12 @@ impl Robot {
     /// [`RobotError::Core`] when the session, the transport or a publish
     /// fails, including when the runtime started the session in another mode
     /// than [`RobotConfig::mode`], and when the operating system cannot start
-    /// a camera's send thread. [`RobotError::UnknownCamera`] when a camera
-    /// asked for is not a video input of the model. Either way the robot is
-    /// disconnected again.
+    /// a camera's send thread. [`RobotError::Join`] when the model refused the
+    /// robot's role, gave it without the right to step the policy, or answered
+    /// it with something this SDK cannot read, as a model that is no robot
+    /// policy does. [`RobotError::UnknownCamera`] when
+    /// a camera asked for is not a video input of the model. Either way the
+    /// robot is disconnected again.
     pub async fn connect(&self) -> Result<(), RobotError> {
         self.reactor
             .connect(ConnectOptions {
@@ -210,12 +272,16 @@ impl Robot {
                 ..Default::default()
             })
             .await?;
-        match self.publish_cameras().await {
-            Ok(cameras) => {
+        // A new connection: the role of the one before is not its own. Not
+        // before, so a robot already connected keeps it.
+        self.joined.lock().unwrap().take();
+        match self.join_and_publish().await {
+            Ok((joined, cameras)) => {
                 let sink = Arc::clone(&self.reactor) as Arc<dyn FrameSink>;
                 match FrameQueues::try_start(&cameras, sink) {
                     Ok(queues) => {
                         *self.queues.lock().unwrap() = Some(queues);
+                        *self.joined.lock().unwrap() = Some(joined);
                         Ok(())
                     }
                     Err(error) => {
@@ -236,7 +302,14 @@ impl Robot {
     /// Ends the session this robot created, or leaves the one it joined.
     pub async fn disconnect(&self) {
         self.queues.lock().unwrap().take();
+        self.joined.lock().unwrap().take();
         let _ = self.reactor.disconnect(false).await;
+    }
+
+    async fn join_and_publish(&self) -> Result<(Joined, Vec<String>), RobotError> {
+        let joined = join(&self.reactor, ROBOT_ROLE).await?;
+        let cameras = self.publish_cameras().await?;
+        Ok((joined, cameras))
     }
 
     async fn publish_cameras(&self) -> Result<Vec<String>, RobotError> {
