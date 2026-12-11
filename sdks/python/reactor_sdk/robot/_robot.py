@@ -43,6 +43,9 @@ from ._future import RobotFuture
 
 _log = logging.getLogger("reactor_sdk.robot")
 
+#: The largest count a C ``uint64_t`` holds.
+_UINT64_MAX = 2**64 - 1
+
 #: What `on_actions` accepts: a plain function, or an `async def` one when the
 #: actions are delivered on an event loop.
 ActionsCallback = Callable[["Actions"], Coroutine[Any, Any, None] | None]
@@ -1756,9 +1759,10 @@ class Robot:
             The step of the chunk reported, as its `Actions.step`.
 
         Raises:
-            InvalidArgumentError: `rows` is negative; `execute` plays this
-                robot's chunks and reports them already; or no chunk reached
-                the robot yet in this session. Nothing was sent.
+            InvalidArgumentError: `rows` is negative or above 2**64 - 1;
+                `execute` plays this robot's chunks and reports them already;
+                or no chunk reached the robot yet in this session. Nothing was
+                sent.
             NotConnectedError: The robot has not joined its session, or it
                 disconnected. Nothing was sent.
             RobotError: The model takes no report (its robot role may not
@@ -1768,9 +1772,12 @@ class Robot:
         """
         if isinstance(rows, bool) or not isinstance(rows, int):
             raise TypeError(f"executed(): rows must be an int, not {rows!r}")
-        if rows < 0:
+        # ctypes.c_uint64 wraps a larger int silently (2**64 becomes 0), which
+        # would report a made-up count: refuse it before the conversion.
+        if rows < 0 or rows > _UINT64_MAX:
             raise InvalidArgumentError(
-                _ffi.ROBOT_INVALID_ARGUMENT, f"executed(): rows must be 0 or more, not {rows}"
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                f"executed(): rows must be from 0 to {_UINT64_MAX}, not {rows}",
             )
         lib = self._lib
         if not _ffi.has_robot_executed(lib):

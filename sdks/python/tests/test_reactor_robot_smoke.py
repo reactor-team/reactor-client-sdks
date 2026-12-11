@@ -868,12 +868,20 @@ class TestExecuted:
             robot.executed(rows)
         assert lib.executed_rows == []
 
-    def test_negative_rows_are_refused_before_the_library(
+    @pytest.mark.parametrize("rows", [-1, 2**64, 2**64 + 3])
+    def test_rows_out_of_a_uint64_are_refused_before_the_library(
+        self, lib: FakeRobotLib, robot: Robot, rows: int
+    ) -> None:
+        # ctypes would wrap 2**64 + 3 to 3, a made-up count.
+        with pytest.raises(InvalidArgumentError, match="from 0 to"):
+            robot.executed(rows)
+        assert lib.executed_rows == []
+
+    def test_the_largest_uint64_reaches_the_library_unchanged(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
-        with pytest.raises(InvalidArgumentError, match="0 or more"):
-            robot.executed(-1)
-        assert lib.executed_rows == []
+        robot.executed(2**64 - 1)
+        assert lib.executed_rows == [2**64 - 1]
 
     def test_a_robot_whose_chunks_execute_plays_is_refused(
         self, lib: FakeRobotLib, robot: Robot
