@@ -350,7 +350,7 @@ impl<'a> Fields<'a> {
 
 /// `value` as an integer: a JSON integer, or a finite number with no
 /// fractional part that a JSON number holds exactly.
-fn as_integer(value: &Value) -> Option<i64> {
+pub(crate) fn as_integer(value: &Value) -> Option<i64> {
     if let Some(n) = value.as_i64() {
         return Some(n);
     }
