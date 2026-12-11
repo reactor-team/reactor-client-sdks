@@ -19,6 +19,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -65,6 +66,39 @@ pub struct ReactorRobot {
     /// The peer-event pump, the ICE flush, the heartbeat and the client-stats
     /// reporter, stopped by [`reactor_robot_destroy`].
     tasks: TaskSet,
+    /// The media its transport decoded, read by [`reactor_robot_media_received`].
+    media: Arc<MediaReceived>,
+}
+
+/// The media a robot's transport decoded since it connected, frame by frame.
+///
+/// A robot resumes none of the model's outputs, so both counts stay at zero
+/// unless something resumed one: they are how a host, or a test, checks that
+/// the robot spends no bandwidth on media it never reads.
+#[derive(Debug, Default)]
+pub struct MediaReceived {
+    video_frames: AtomicU64,
+    audio_frames: AtomicU64,
+}
+
+impl MediaReceived {
+    /// Counts one decoded video frame.
+    pub fn video_frame(&self) {
+        self.video_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one decoded audio frame.
+    pub fn audio_frame(&self) {
+        self.audio_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The video and the audio frames counted so far.
+    pub fn counts(&self) -> (u64, u64) {
+        (
+            self.video_frames.load(Ordering::Relaxed),
+            self.audio_frames.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// One observation of the robot under one stamp, being filled.
@@ -207,7 +241,20 @@ fn capture_failure(error: CaptureError) -> Failure {
 pub fn connect_with_deps(
     config: RobotConfig,
     deps: ReactorDeps,
+    peer_events: UnboundedReceiver<PeerEvent>,
+) -> Result<Box<ReactorRobot>, (c_int, String)> {
+    connect_with_media(config, deps, peer_events, Arc::default())
+}
+
+/// [`connect_with_deps`], with `media` the counts the transport of `deps`
+/// adds the frames it decodes to, for [`reactor_robot_media_received`] to
+/// report.
+#[doc(hidden)]
+pub fn connect_with_media(
+    config: RobotConfig,
+    deps: ReactorDeps,
     mut peer_events: UnboundedReceiver<PeerEvent>,
+    media: Arc<MediaReceived>,
 ) -> Result<Box<ReactorRobot>, (c_int, String)> {
     let robot = Arc::new(Robot::new(deps, config));
     let tasks: TaskSet = Arc::new(Mutex::new(Vec::new()));
@@ -224,6 +271,7 @@ pub fn connect_with_deps(
         robot,
         gate: Arc::new(CallbackGate::new()),
         tasks,
+        media,
     });
     match runtime().block_on(handle.robot.connect()) {
         Ok(()) => {
@@ -294,25 +342,81 @@ pub unsafe extern "C" fn reactor_robot_connect(
         Err(failure) => return fail(error_out, failure),
     };
 
+    let media = Arc::new(MediaReceived::default());
+    let (video, audio) = (Arc::clone(&media), Arc::clone(&media));
     let (peer_tx, peer_rx) = futures::channel::mpsc::unbounded::<PeerEvent>();
     let peer = ReactorWebRtcPeerTransport::with_max_message_size(
         peer_tx,
         peer::default_adm_mode(),
         peer::DEFAULT_MAX_MESSAGE_SIZE,
-    );
+    )
+    .with_frame_callback(move |_, _, _, _, _, _, _| video.video_frame())
+    .with_audio_callback(move |_, _, _, _| audio.audio_frame());
     let deps = ReactorDeps {
         http: Arc::new(ReqwestHttpClient::new(config.local)),
         auth: Arc::new(StaticAuth(config.jwt.clone())),
         platform: Arc::new(TokioPlatform::new()),
         peer: Arc::new(peer),
     };
-    match connect_with_deps(config.robot_config(), deps, peer_rx) {
+    match connect_with_media(config.robot_config(), deps, peer_rx, media) {
         Ok(robot) => {
             *robot_out = Box::into_raw(robot);
             REACTOR_ROBOT_OK
         }
         Err(failure) => fail(error_out, failure),
     }
+}
+
+/// The id of the session `robot` is connected to, for an operator to join;
+/// null when `robot` is null or its session has ended.
+///
+/// The string is heap-allocated and owned by the caller, who releases it with
+/// [`reactor_free_string`](crate::reactor_free_string).
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_session_id(robot: *mut ReactorRobot) -> *mut c_char {
+    robot
+        .as_ref()
+        .and_then(|robot| robot.robot.session_id())
+        .and_then(|id| CString::new(id).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// The media `robot` received since it connected: the video frames its
+/// transport decoded in `*video_frames_out` and the audio frames in
+/// `*audio_frames_out`, counted on every output.
+///
+/// A robot resumes none of the model's outputs, so both stay at zero unless
+/// another client resumed one on the robot's connection.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or a null out pointer,
+/// leaving both untouched.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. Each out pointer must be null or
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_media_received(
+    robot: *mut ReactorRobot,
+    video_frames_out: *mut u64,
+    audio_frames_out: *mut u64,
+) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    if video_frames_out.is_null() || audio_frames_out.is_null() {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    }
+    let (video, audio) = robot.media.counts();
+    *video_frames_out = video;
+    *audio_frames_out = audio;
+    REACTOR_ROBOT_OK
 }
 
 /// Microseconds on the robot's clock: monotonic, never negative, shared by

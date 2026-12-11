@@ -345,6 +345,23 @@ class Capture:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class MediaReceived:
+    """The media a robot received since it connected, as its transport
+    decoded it, on every output of the model.
+
+    A robot resumes none of the model's outputs, so both counts stay at zero
+    unless something resumed one on the robot's connection.
+
+    Attributes:
+        video_frames: Video frames decoded.
+        audio_frames: Audio frames decoded.
+    """
+
+    video_frames: int
+    audio_frames: int
+
+
 class Robot:
     """A robot connected to a policy model.
 
@@ -448,6 +465,54 @@ class Robot:
         if self._handle is None:
             raise RuntimeError(f"{what}: the robot is closed")
         return self._handle
+
+    @property
+    def session_id(self) -> str | None:
+        """The id of the session the robot is connected to, for an `Operator`
+        to join; None once the robot is closed or its session has ended.
+
+        Raises:
+            RobotError: The library predates this accessor.
+        """
+        lib = self._lib
+        self._require_accessors("session_id")
+        with self._lock:
+            if self._handle is None:
+                return None
+            ptr = lib.reactor_robot_session_id(ctypes.c_void_p(self._handle))
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr).decode("utf-8")
+        finally:
+            lib.reactor_free_string(ctypes.c_void_p(ptr))
+
+    @property
+    def media_received(self) -> MediaReceived:
+        """The media the robot received since it connected.
+
+        Raises:
+            RuntimeError: The robot is closed.
+            RobotError: The library predates this accessor.
+        """
+        self._require_accessors("media_received")
+        video = ctypes.c_uint64()
+        audio = ctypes.c_uint64()
+        with self._lock:
+            handle = self._require_handle("media_received")
+            status = self._lib.reactor_robot_media_received(
+                ctypes.c_void_p(handle), ctypes.byref(video), ctypes.byref(audio)
+            )
+        if status != _ffi.ROBOT_OK:
+            raise RobotError(status, "could not read the media received")
+        return MediaReceived(video_frames=video.value, audio_frames=audio.value)
+
+    def _require_accessors(self, name: str) -> None:
+        if not _ffi.has_robot_accessors(self._lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                f"{name} needs a newer libreactor_ffi than the one loaded",
+            )
 
     def capture(self) -> Capture:
         """Start a capture stamped now on the robot's clock.
