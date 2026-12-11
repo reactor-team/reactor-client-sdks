@@ -1,8 +1,6 @@
 //! The one thread that hands a robot its actions, in the order they arrived:
 //! from the session's `actions` messages, or from each stepped step's result.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
@@ -16,7 +14,8 @@ use reactor_core::reactor::Reactor;
 use reactor_core::state::ReactorStatus;
 use reactor_core::step::StepOutput;
 
-use super::{Actions, ActionsError, PolicyMessage};
+use super::order::{Marks, PolicyResult, StepArrival, StepOrder, StepOutcome};
+use super::{Actions, PolicyMessage};
 use crate::episode::{EpisodeMessage, EpisodeState, EpisodeTracker};
 use crate::hold::{policy_disabled, HoldMonitor, HoldReason};
 use crate::pending::{PendingCaptures, PendingError};
@@ -64,40 +63,6 @@ pub struct StepActions {
     sender: UnboundedSender<StepArrival>,
 }
 
-/// A policy message as read, or why it was refused.
-type PolicyResult = Result<PolicyMessage, ActionsError>;
-
-/// How a stepped step ended, handed to the actions thread for the capture
-/// it was requested with.
-struct StepArrival {
-    /// The result's place among those the core received, counted from 1
-    /// ([`Reactor::step_results_received`] once it came); `None` for a step
-    /// the model never answered, whose request failed before it left or was
-    /// lost on the way, which the core never counted.
-    ordinal: Option<u64>,
-    /// The stamp of the capture the step was requested with.
-    capture_time_us: i64,
-    outcome: StepOutcome,
-}
-
-/// What a stepped step ended with.
-enum StepOutcome {
-    /// Its result, read as the policy's message, or why it was refused.
-    Policy(PolicyResult),
-    /// Its result held no actions.
-    NoActions,
-    /// Its request was refused, or its result never came.
-    RequestFailed(String),
-}
-
-impl StepArrival {
-    /// Whether it came no later than the `received`-th result the core
-    /// received: one the core never counted is never later.
-    fn within(&self, received: u64) -> bool {
-        self.ordinal.is_none_or(|ordinal| ordinal <= received)
-    }
-}
-
 impl StepActions {
     /// Reads the result of the step requested with the capture stamped
     /// `capture_time_us` ([`PolicyMessage::from_step`]), the `ordinal`-th
@@ -136,49 +101,6 @@ impl StepActions {
     }
 }
 
-/// What an ordered subscription's tap notes for the actions thread, on the
-/// thread that dispatches each event.
-#[derive(Default)]
-struct Marks {
-    /// For each event dispatched and not read yet, in order, its mark.
-    queue: Mutex<VecDeque<Mark>>,
-    /// How many times the session was lost, as the events were dispatched.
-    losses: AtomicU64,
-}
-
-/// Where an event fell among the step results and the losses of the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Mark {
-    /// The step results the core had received when it was dispatched.
-    received: u64,
-    /// The losses of the session up to it, itself included.
-    losses: u64,
-}
-
-impl Marks {
-    /// Notes `event`, dispatched once the core had received `received` step
-    /// results. An event that leaves the session not ready stops `stop`
-    /// here and now, without waiting for the actions thread to read it, and
-    /// counts a loss: nothing from before it plays after it.
-    fn note(&self, event: &ReactorEvent, received: u64, stop: &Mutex<Option<StopCallback>>) {
-        if matches!(event, ReactorEvent::StatusChanged(status) if *status != ReactorStatus::Ready) {
-            self.losses.fetch_add(1, Ordering::SeqCst);
-            let stop = stop.lock().unwrap().clone();
-            if let Some(stop) = stop {
-                let call = std::panic::AssertUnwindSafe(|| stop());
-                if std::panic::catch_unwind(call).is_err() {
-                    log::error!("stopping the player panicked as the session was lost");
-                }
-            }
-        }
-        let losses = self.losses.load(Ordering::SeqCst);
-        self.queue
-            .lock()
-            .unwrap()
-            .push_back(Mark { received, losses });
-    }
-}
-
 impl ActionsDelivery {
     /// Starts the thread on `events`, a subscription to the core client,
     /// telling `holds` of each chunk and each reason to hold while it lives.
@@ -202,7 +124,7 @@ impl ActionsDelivery {
     /// event, how many step results the core had received, and the thread
     /// hands those on before the event, and holds back one it reads before
     /// an event it came after. A result is waited for at most
-    /// [`STEP_RESULT_WAIT`], and dropped if it comes later; a newer one
+    /// [`STEP_RESULT_WAIT`](super::STEP_RESULT_WAIT), and dropped if it comes later; a newer one
     /// arriving first ends the wait. An event that leaves the session not
     /// ready waits for none, and stops the player from the tap, as it is
     /// dispatched: nothing from before it plays after it.
@@ -213,7 +135,7 @@ impl ActionsDelivery {
         let core = Arc::downgrade(reactor);
         let events = reactor.subscribe_tapped(Box::new(move |event| {
             let received = core.upgrade().map_or(0, |r| r.step_results_received());
-            noted.note(event, received, &stop);
+            noted.note(event, received, || stop_player_now(&stop));
         }));
         let through = reactor.step_results_received();
         Self::start_with(events, Some((marks, through)), stop_player, holds)
@@ -247,13 +169,7 @@ impl ActionsDelivery {
                     Some((marks, through)) => (Some(marks), through),
                     None => (None, 0),
                 };
-                let mut order = StepOrder {
-                    marks,
-                    through,
-                    held: VecDeque::new(),
-                    losses: 0,
-                    ready: false,
-                };
+                let mut order = StepOrder::new(marks, through);
                 deliver(events, steps, &mut order, &slots, &tracker, &captures)
             })
             .expect("failed to start the robot's actions thread");
@@ -337,6 +253,19 @@ impl ActionsDelivery {
 /// What drops everything a player queued.
 pub type StopCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
+/// Calls the stop callback set in `stop`, if any, as the tap notes a loss of
+/// the session, logging a panic instead of letting it reach the thread that
+/// dispatches the event.
+fn stop_player_now(stop: &Mutex<Option<StopCallback>>) {
+    let stop = stop.lock().unwrap().clone();
+    if let Some(stop) = stop {
+        let call = std::panic::AssertUnwindSafe(|| stop());
+        if std::panic::catch_unwind(call).is_err() {
+            log::error!("stopping the player panicked as the session was lost");
+        }
+    }
+}
+
 /// What the actions thread hands each chunk to.
 struct Slots {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
@@ -385,49 +314,6 @@ enum Gate {
     Rearmed,
 }
 
-/// The step results the actions thread handed on, against the marks the
-/// tap noted for each event.
-struct StepOrder {
-    /// What the tap notes; `None` without a tapped subscription, where step
-    /// results are handed on as they are read.
-    marks: Option<Arc<Marks>>,
-    /// Every step result up to this ordinal was handed on or given up: one
-    /// that comes later is dropped.
-    through: u64,
-    /// Step results read before an event they came after, oldest first,
-    /// handed on once it was handled.
-    held: VecDeque<StepArrival>,
-    /// The losses of the session up to the newest event handled: while the
-    /// tap counted more, a loss was dispatched and nothing is handed on.
-    losses: u64,
-    /// Whether the session is ready, as of the newest event handled: without
-    /// a tap, a step's completion read while it is not is dropped, as the
-    /// loss already ended the wait of its capture.
-    ready: bool,
-}
-
-impl StepOrder {
-    /// The mark of the oldest event dispatched and not read yet.
-    fn next_mark(&self) -> Option<Mark> {
-        self.marks.as_ref()?.queue.lock().unwrap().front().copied()
-    }
-
-    /// Whether `arrival` may be handed on now: it came before every event
-    /// dispatched and not read yet.
-    fn due(&self, arrival: &StepArrival) -> bool {
-        self.next_mark()
-            .is_none_or(|mark| arrival.within(mark.received))
-    }
-
-    /// Whether the session was lost since the newest event handled, as the
-    /// tap counted: what came before the loss is not handed on.
-    fn lost(&self) -> bool {
-        self.marks
-            .as_ref()
-            .is_some_and(|marks| marks.losses.load(Ordering::SeqCst) != self.losses)
-    }
-}
-
 /// The actions thread: one event or step result at a time, until the core
 /// client is gone, each event after the step results that came before it.
 fn deliver(
@@ -438,24 +324,18 @@ fn deliver(
     episodes: &EpisodeTracker,
     pending: &PendingCaptures,
 ) {
+    let mut complete = |arrival| complete_step(arrival, slots, episodes, pending);
     let mut steps_open = true;
     loop {
         // Results held back for an event that was handled since.
-        while order.held.front().is_some_and(|arrival| order.due(arrival)) {
-            let arrival = order.held.pop_front().unwrap();
-            take_step(arrival, order, slots, episodes, pending);
-        }
+        order.take_held(&mut complete);
         let event = if steps_open {
             match block_on(future::select(events.next(), steps.next())) {
                 Either::Left((Some(event), _)) => event,
                 Either::Left((None, _)) => break,
                 Either::Right((Some(arrival), _)) => {
                     // Tapped events not read yet may have come before it.
-                    if order.held.is_empty() && order.due(&arrival) {
-                        take_step(arrival, order, slots, episodes, pending);
-                    } else {
-                        order.held.push_back(arrival);
-                    }
+                    order.arrived(arrival, &mut complete);
                     continue;
                 }
                 Either::Right((None, _)) => {
@@ -469,33 +349,11 @@ fn deliver(
                 None => break,
             }
         };
-        let mark = order
-            .marks
-            .as_ref()
-            .and_then(|marks| marks.queue.lock().unwrap().pop_front());
-        if let Some(mark) = mark {
-            // A lost session stops at once: it waits for no result.
-            let lost = matches!(&event, ReactorEvent::StatusChanged(status) if *status != ReactorStatus::Ready);
-            let wait = if lost {
-                std::time::Duration::ZERO
-            } else {
-                STEP_RESULT_WAIT
-            };
-            take_steps_before(
-                mark.received,
-                wait,
-                &mut steps,
-                order,
-                slots,
-                episodes,
-                pending,
-            );
-            order.losses = mark.losses;
-        }
+        order.before_event(&event, &mut steps, &mut complete);
         let message = match event {
             ReactorEvent::Message(message) => message,
             ReactorEvent::StatusChanged(ReactorStatus::Ready) => {
-                order.ready = true;
+                order.ready();
                 let mut player = slots.player.lock().unwrap();
                 if player.gate == Gate::Rearmed {
                     player.gate = Gate::Open;
@@ -506,7 +364,7 @@ fn deliver(
                 // Only the loss of a session that was ready ends the captures
                 // sent on it and stops the executor: a status of its connect,
                 // read late, does neither.
-                let lost = std::mem::take(&mut order.ready);
+                let lost = order.not_ready();
                 if lost {
                     pending.disconnect();
                 }
@@ -518,7 +376,7 @@ fn deliver(
                 }
                 // With a tap, it stopped the player as the event was
                 // dispatched, and nothing played since.
-                if lost && order.marks.is_none() {
+                if lost && !order.tapped() {
                     let stop = slots.stop_player.lock().unwrap().clone();
                     if let Some(stop) = stop {
                         stop();
@@ -558,96 +416,6 @@ fn deliver(
         }
     }
     pending.disconnect();
-}
-
-/// How long the actions thread waits, before an event, for a step result
-/// the core received before it: one whose step was dropped unread never
-/// comes, and the thread goes on without it.
-pub const STEP_RESULT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Hands on the step results the core had received, `received`, before the
-/// event about to be handled: those held back first, then those still on
-/// their way, waited for at most `wait`. A newer result arriving first ends
-/// the wait, as results reach the thread in the order the core received
-/// them. Those still missing then are given up, and dropped if they come.
-fn take_steps_before(
-    received: u64,
-    wait: std::time::Duration,
-    steps: &mut UnboundedReceiver<StepArrival>,
-    order: &mut StepOrder,
-    slots: &Slots,
-    episodes: &EpisodeTracker,
-    pending: &PendingCaptures,
-) {
-    while order
-        .held
-        .front()
-        .is_some_and(|arrival| arrival.within(received))
-    {
-        let arrival = order.held.pop_front().unwrap();
-        take_step(arrival, order, slots, episodes, pending);
-    }
-    let deadline = std::time::Instant::now() + wait;
-    while order.through < received && order.held.is_empty() {
-        match steps.try_recv() {
-            Ok(arrival) if arrival.within(received) => {
-                take_step(arrival, order, slots, episodes, pending)
-            }
-            // A newer one: those before it are not coming.
-            Ok(arrival) => order.held.push_back(arrival),
-            Err(mpsc::TryRecvError::Closed) => break,
-            Err(mpsc::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
-                // Received by the core, on its way through the step's future.
-                thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(mpsc::TryRecvError::Empty) => break,
-        }
-    }
-    if order.through < received {
-        log::debug!(
-            "gave up on step results {}..={received}: the core received them, the actions thread never did",
-            order.through + 1
-        );
-        order.through = received;
-    }
-}
-
-/// Hands on how one step ended, unless its result was given up on, or the
-/// session was lost since the newest event handled.
-fn take_step(
-    arrival: StepArrival,
-    order: &mut StepOrder,
-    slots: &Slots,
-    episodes: &EpisodeTracker,
-    pending: &PendingCaptures,
-) {
-    match (&order.marks, arrival.ordinal) {
-        (Some(_), Some(ordinal)) => {
-            if ordinal <= order.through {
-                log::debug!(
-                    "dropped step result {ordinal}: the event after it was handled without it"
-                );
-                return;
-            }
-            order.through = ordinal;
-            if order.lost() {
-                log::debug!("dropped step result {ordinal}: the session was lost");
-                return;
-            }
-        }
-        // Never counted: a loss since already ended the wait of its capture.
-        (Some(_), None) if order.lost() => return,
-        (Some(_), None) => {}
-        // Without a tap, a completion read after the loss that followed it
-        // is dropped, as a lost session never plays a chunk, and the loss
-        // already ended the wait of its capture.
-        (None, _) if !order.ready => {
-            log::debug!("dropped a step's result read while the session was not ready");
-            return;
-        }
-        (None, _) => {}
-    }
-    complete_step(arrival, slots, episodes, pending);
 }
 
 /// Hands on how a stepped step ended: what its result said, as a message
@@ -749,6 +517,8 @@ fn hand_on(
 
 #[cfg(test)]
 mod tests {
+    use super::super::order::STEP_RESULT_WAIT;
+    use super::super::ActionsError;
     use super::*;
     use crate::actions::tests::{actions, parse_actions, step_output};
     use serde_json::json;
@@ -868,7 +638,9 @@ mod tests {
         event: ReactorEvent,
         results_before: u64,
     ) {
-        marks.note(&event, results_before, &delivery.stop_player);
+        marks.note(&event, results_before, || {
+            stop_player_now(&delivery.stop_player)
+        });
         tx.unbounded_send(event).unwrap();
     }
 
@@ -911,56 +683,6 @@ mod tests {
         wait_until(&seen, 3);
         let _delivery = late.join().unwrap();
         assert_eq!(*seen.lock().unwrap(), ["play 5", "play 7", "play 9"]);
-    }
-
-    #[test]
-    fn a_step_result_read_before_an_event_it_came_after_waits_for_that_event() {
-        let (tx, marks, delivery, seen) = ordered();
-        // The tap noted an event with no result before it, and the core's
-        // first result came after it; the result is read before the event
-        // is queued.
-        marks.note(&actions_of(5), 0, &delivery.stop_player);
-        result_of(&delivery, 1, 7);
-        thread::sleep(std::time::Duration::from_millis(50));
-        assert!(seen.lock().unwrap().is_empty(), "{seen:?}");
-
-        tx.unbounded_send(actions_of(5)).unwrap();
-        wait_until(&seen, 2);
-        assert_eq!(*seen.lock().unwrap(), ["play 5", "play 7"]);
-    }
-
-    #[test]
-    fn a_result_that_never_comes_holds_the_next_event_only_so_long_and_is_dropped_late() {
-        let (tx, marks, delivery, seen) = ordered();
-        let started = std::time::Instant::now();
-        dispatch(&tx, &delivery, &marks, actions_of(5), 1);
-        wait_until(&seen, 1);
-        assert_eq!(*seen.lock().unwrap(), ["play 5"]);
-        assert!(started.elapsed() >= STEP_RESULT_WAIT);
-
-        // Given up on: it does not play once it comes, after the message it
-        // came before. A newer result still does, and the next event waits
-        // for nothing.
-        result_of(&delivery, 1, 7);
-        result_of(&delivery, 2, 8);
-        let next = std::time::Instant::now();
-        dispatch(&tx, &delivery, &marks, actions_of(9), 2);
-        wait_until(&seen, 3);
-        thread::sleep(std::time::Duration::from_millis(20));
-        assert_eq!(*seen.lock().unwrap(), ["play 5", "play 8", "play 9"]);
-        assert!(next.elapsed() < STEP_RESULT_WAIT);
-    }
-
-    #[test]
-    fn a_newer_result_ends_the_wait_for_an_older_one() {
-        let (tx, marks, delivery, seen) = ordered();
-        // Result 1 never comes; result 2, after the message, does.
-        let started = std::time::Instant::now();
-        dispatch(&tx, &delivery, &marks, actions_of(5), 1);
-        result_of(&delivery, 2, 8);
-        wait_until(&seen, 2);
-        assert_eq!(*seen.lock().unwrap(), ["play 5", "play 8"]);
-        assert!(started.elapsed() < STEP_RESULT_WAIT);
     }
 
     #[test]

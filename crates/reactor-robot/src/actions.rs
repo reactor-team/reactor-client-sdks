@@ -438,8 +438,10 @@ pub(crate) fn as_integer(value: &Value) -> Option<i64> {
 }
 
 mod delivery;
+mod order;
 
-pub use delivery::{ActionsCallback, ActionsDelivery, StepActions, StopCallback, STEP_RESULT_WAIT};
+pub use delivery::{ActionsCallback, ActionsDelivery, StepActions, StopCallback};
+pub use order::STEP_RESULT_WAIT;
 
 #[cfg(test)]
 pub(crate) mod tests {

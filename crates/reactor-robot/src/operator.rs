@@ -52,6 +52,7 @@ use crate::join::{JoinedActions, DEFAULT_FRAME_WINDOW_US};
 use crate::join_role::{self, send_allowed, CommandError, JoinError, Joined, OPERATOR_ROLE};
 use crate::status::{RobotStatus, StatusDelivery};
 
+mod delivery;
 mod frames;
 
 use frames::Frames;
