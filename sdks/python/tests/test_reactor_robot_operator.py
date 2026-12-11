@@ -1,4 +1,4 @@
-"""`reactor_robot.Operator` against a faked `libreactor_ffi`.
+"""`reactor_sdk.robot.Operator` against a faked `libreactor_ffi`.
 
 The fake implements the operator's C ABI over plain Python data, resolving
 names to watch as the library does: a camera's name to its view, any other
@@ -19,8 +19,9 @@ from typing import Any
 
 import pytest
 
-import reactor_robot
-from reactor_robot import (
+import reactor_sdk.robot
+from reactor_sdk import _ffi
+from reactor_sdk.robot import (
     Episode,
     EpisodeEnded,
     InvalidArgumentError,
@@ -32,7 +33,6 @@ from reactor_robot import (
     UnknownTrackError,
     ViewFrame,
 )
-from reactor_sdk import _ffi
 
 
 def _value(arg: Any) -> Any:
@@ -344,7 +344,7 @@ class TestActions:
             "wrist": ViewFrame(width=1, height=2, data=b"\x02" * 8, capture_time_us=1_099_000),
         }
         assert a.missing == ("elbow",)
-        assert isinstance(a, reactor_robot.Actions)
+        assert isinstance(a, reactor_sdk.robot.Actions)
 
     def test_nothing_found_and_nothing_missing_are_empty(
         self, lib: FakeOperatorLib, operator: Operator
@@ -486,7 +486,7 @@ class TestActions:
 
         operator.close()
 
-        assert operator._trampoline in reactor_robot._robot._WEDGED
+        assert operator._trampoline in reactor_sdk.robot._robot._WEDGED
 
 
 class TestEpisodes:
@@ -649,7 +649,7 @@ class TestEpisodes:
 
         operator.close()
 
-        assert operator._episode_trampoline in reactor_robot._robot._WEDGED
+        assert operator._episode_trampoline in reactor_sdk.robot._robot._WEDGED
 
 
 # ── against the real library ─────────────────────────────────────────────
@@ -681,7 +681,7 @@ class TestRealLibrary:
         assert lib.reactor_operator_on_episode(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         status = lib.reactor_operator_end_episode(None, b"{}", None, ctypes.byref(error))
         with pytest.raises(InvalidArgumentError, match="null"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)
 
     def test_a_config_without_a_session_is_an_invalid_argument(self) -> None:
         lib = _ffi.get_lib()
@@ -691,7 +691,7 @@ class TestRealLibrary:
             b'{"api_url": "http://x"}', ctypes.byref(handle), ctypes.byref(error)
         )
         with pytest.raises(InvalidArgumentError, match="session_id"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)
         assert handle.value is None
 
     def test_null_handles_are_answered_not_crashed_on(self) -> None:
@@ -702,4 +702,4 @@ class TestRealLibrary:
         error = ctypes.c_void_p()
         status = lib.reactor_operator_watch(None, b"[]", None, ctypes.byref(error))
         with pytest.raises(InvalidArgumentError, match="null"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)

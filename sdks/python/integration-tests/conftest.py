@@ -112,7 +112,7 @@ _last_session_create_at = 0.0
 async def pace_session_create(api_url: str | None = None) -> None:
     """Wait for this process's turn to create a session, against every other
     session creation paced here — for a client that is not a `Reactor`, such
-    as a `reactor_robot.Robot`, whose own `connect` creates one.
+    as a `reactor_sdk.robot.Robot`, whose own `connect` creates one.
 
     In local mode, given the `api_url` of the runtime the session is for, also
     wait until that runtime is free: it serves one session, and refuses

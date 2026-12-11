@@ -1,6 +1,6 @@
 """A Python robot streams one camera and its state, and gets actions back.
 
-`reactor_robot.Robot` end to end — real `libreactor_ffi`, real WebRTC — against
+`reactor_sdk.robot.Robot` end to end — real `libreactor_ffi`, real WebRTC — against
 the reference robot policy, `reactor/robot-echo` by default (override with
 `REACTOR_ROBOT_MODEL_NAME`), in a streamed session. Each capture carries one
 frame of the `scene` camera and a state, both under the capture's one stamp:
@@ -43,7 +43,7 @@ from typing import Any
 import pytest
 from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
 
-from reactor_robot import Actions, NotConnectedError, Robot, RobotFuture
+from reactor_sdk.robot import Actions, NotConnectedError, Robot, RobotFuture
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_MODEL_NAME", "reactor/robot-echo")
 CAMERA = "scene"

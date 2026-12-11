@@ -15,7 +15,7 @@ from typing import Any
 
 from reactor_sdk import _ffi
 
-_log = logging.getLogger("reactor_robot")
+_log = logging.getLogger("reactor_sdk.robot")
 
 #: A callback a `_Dispatcher` runs: a plain function, or an `async def` one
 #: when it runs on an event loop.

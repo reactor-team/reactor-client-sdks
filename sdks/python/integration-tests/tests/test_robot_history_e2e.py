@@ -1,6 +1,6 @@
 """A stepped robot fills the model's history window with the frames nearest its instants.
 
-`reactor_robot.Robot(mode="stepped")` end to end — real `libreactor_ffi`, real
+`reactor_sdk.robot.Robot(mode="stepped")` end to end — real `libreactor_ffi`, real
 WebRTC — against the `history` variant of the reference robot policy. CI runs
 it against a local runtime serving `integration-tests/robot-echo` with
 `ROBOT_ECHO_VARIANT=history` (`REACTOR_ROBOT_HISTORY_API_URL`); pointed at a
@@ -33,7 +33,7 @@ from typing import Any
 
 from conftest import API_KEY, LOCAL, ROBOT_HISTORY_API_URL, pace_session_create, wait_until
 
-from reactor_robot import Actions, Robot
+from reactor_sdk.robot import Actions, Robot
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_HISTORY_MODEL_NAME", "reactor/robot-echo-history")
 CAMERA = "scene"

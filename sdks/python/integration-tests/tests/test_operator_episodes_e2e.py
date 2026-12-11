@@ -1,7 +1,7 @@
 """An operator ends the episode a robot runs, and the robot sees the end; an
 operator starts one too, and follows each with its actions.
 
-`reactor_robot.Robot` and `reactor_robot.Operator` end to end — real
+`reactor_sdk.robot.Robot` and `reactor_sdk.robot.Operator` end to end — real
 `libreactor_ffi`, real WebRTC — against a variant of the reference robot
 policy with explicit episodes, `reactor/robot-echo-episodes` by default
 (override with `REACTOR_ROBOT_EPISODES_MODEL_NAME`), in a streamed session.
@@ -30,7 +30,8 @@ from typing import Any
 
 from conftest import API_KEY, LOCAL, ROBOT_EPISODES_API_URL, pace_session_create, wait_until
 
-from reactor_robot import (
+from reactor_sdk._auth import fetch_jwt
+from reactor_sdk.robot import (
     Actions,
     Episode,
     EpisodeEnded,
@@ -39,7 +40,6 @@ from reactor_robot import (
     OperatorEpisode,
     Robot,
 )
-from reactor_sdk._auth import fetch_jwt
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_EPISODES_MODEL_NAME", "reactor/robot-echo-episodes")
 CAMERA = "scene"

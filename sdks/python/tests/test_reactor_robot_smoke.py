@@ -1,4 +1,4 @@
-"""`reactor_robot` against a faked `libreactor_ffi`.
+"""`reactor_sdk.robot` against a faked `libreactor_ffi`.
 
 The fake, in `conftest.py`, implements the robot's C ABI over plain Python
 data: it copies frames and state as the library does, and delivers actions
@@ -20,8 +20,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-import reactor_robot
-from reactor_robot import (
+import reactor_sdk.robot
+from reactor_sdk import _ffi
+from reactor_sdk.robot import (
     ActionRow,
     Actions,
     ConnectionEvent,
@@ -31,7 +32,6 @@ from reactor_robot import (
     Robot,
     RobotError,
 )
-from reactor_sdk import _ffi
 
 from .conftest import FakeRobotLib
 
@@ -160,10 +160,12 @@ class TestCaptureAndSend:
     def test_media_received_reports_the_libraries_counts(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
-        assert robot.media_received == reactor_robot.MediaReceived(0, 0)
+        assert robot.media_received == reactor_sdk.robot.MediaReceived(0, 0)
 
         lib.media = (3, 7)
-        assert robot.media_received == reactor_robot.MediaReceived(video_frames=3, audio_frames=7)
+        assert robot.media_received == reactor_sdk.robot.MediaReceived(
+            video_frames=3, audio_frames=7
+        )
 
         robot.close()
         with pytest.raises(RuntimeError, match="closed"):
@@ -176,7 +178,7 @@ class TestCaptureAndSend:
 
         robot.close()
 
-        assert robot._trampoline in reactor_robot._robot._WEDGED
+        assert robot._trampoline in reactor_sdk.robot._robot._WEDGED
 
 
 # ── actions ────────────────────────────────────────────────────────────────
@@ -544,7 +546,7 @@ class TestEpisodes:
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
         with robot.episode(task="pick the cube", seed=7, metadata={"operator": "a"}) as ep:
-            assert ep == reactor_robot.Episode(
+            assert ep == reactor_sdk.robot.Episode(
                 id=1, task="pick the cube", seed=7, metadata={"operator": "a"}
             )
             assert lib.running_episode == 1
@@ -778,7 +780,7 @@ class TestRunEpisodes:
         with pytest.raises(ValueError, match="count"):
             robot.run_episodes(None, -1)
         with pytest.raises(RuntimeError, match="not started by a Robot"):
-            reactor_robot.Episode(id=1, task=None, seed=None, metadata={}).run()
+            reactor_sdk.robot.Episode(id=1, task=None, seed=None, metadata={}).run()
 
 
 class TestEpisodeResults:
@@ -787,14 +789,14 @@ class TestEpisodeResults:
     ) -> None:
         episode = robot.start_episode(task="pick the cube")
         (step,) = episode.steps()
-        assert isinstance(step, reactor_robot.EpisodeStep)
+        assert isinstance(step, reactor_sdk.robot.EpisodeStep)
         assert (step.number, step.step) == (5, 4)
         assert (step.capture_time_us, step.episode_id) == (1_000_200, episode.id)
         assert step.chunk == [[0.5, 1.5]]
         assert step.names == ["j0", "j1"]
         assert step.capture_to_action_ms is None
         assert step.skew_us == {"scene": 0}
-        assert step.files == (reactor_robot.StepFile("step.json", "application/json", 300),)
+        assert step.files == (reactor_sdk.robot.StepFile("step.json", "application/json", 300),)
         assert step.raw["future_field"] == 1
         assert "files" not in step.raw and "number" not in step.raw
         assert lib.freed_strings, "the library's string is released"
@@ -826,7 +828,7 @@ class TestEpisodeResults:
             robot.record_episode(1, "ep")
 
     def test_an_episode_not_started_by_a_robot_has_no_results(self) -> None:
-        episode = reactor_robot.Episode(id=1, task=None, seed=None, metadata={})
+        episode = reactor_sdk.robot.Episode(id=1, task=None, seed=None, metadata={})
         with pytest.raises(RuntimeError, match="not started by a Robot"):
             episode.steps()
         with pytest.raises(RuntimeError, match="not started by a Robot"):
@@ -855,7 +857,7 @@ class TestRealLibrary:
         assert _ffi.has_robot(_ffi.get_lib())
 
     def test_the_clock_never_goes_back(self) -> None:
-        readings = [reactor_robot.now_us() for _ in range(1000)]
+        readings = [reactor_sdk.robot.now_us() for _ in range(1000)]
 
         assert readings == sorted(readings)
         assert readings[0] >= 0
@@ -868,7 +870,7 @@ class TestRealLibrary:
             b'{"model": "m"}', ctypes.byref(handle), ctypes.byref(error)
         )
         with pytest.raises(InvalidArgumentError, match="api_url"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)
         assert handle.value is None
 
     def test_null_handles_are_answered_not_crashed_on(self) -> None:
@@ -879,7 +881,7 @@ class TestRealLibrary:
             None, ctypes.c_int64(0), ctypes.byref(robot), ctypes.byref(error)
         )
         with pytest.raises(InvalidArgumentError, match="null"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)
         lib.reactor_robot_connect_cancel(None)
         lib.reactor_robot_connect_free(None)
 
@@ -897,13 +899,13 @@ class TestRealLibrary:
         error = ctypes.c_void_p()
         status = lib.reactor_robot_send(None, None, ctypes.byref(error))
         with pytest.raises(RobotError, match="null"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)
         status = lib.reactor_robot_send_pending(None, None, None, None, ctypes.byref(error))
         with pytest.raises(RobotError, match="null"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)
         assert lib.reactor_robot_episode_run(None, 1, -1) is None
         result = ctypes.c_void_p()
         status = lib.reactor_episode_run_wait(None, ctypes.byref(result), ctypes.byref(error))
         with pytest.raises(RobotError, match="null"):
-            reactor_robot._robot._check(lib, status, error)
+            reactor_sdk.robot._robot._check(lib, status, error)
         lib.reactor_episode_run_free(None)

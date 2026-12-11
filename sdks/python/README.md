@@ -445,13 +445,13 @@ differences:
 
 ## Robots
 
-`reactor_robot`, in the same wheel, connects a robot to a policy model: it streams
+`reactor_sdk.robot` connects a robot to a policy model: it streams
 what the robot observes and receives the actions the policy computes. Every
 observation is a capture with one stamp, read once from the robot's clock, and
 every `Actions` names the stamp of the capture it answers.
 
 ```python
-from reactor_robot import Robot
+from reactor_sdk.robot import Robot
 
 with Robot("my-policy", api_key="...") as robot:   # connects; closes on the way out
     robot.on_actions(lambda a: print(a.step, a.capture_time_us, a.chunk[0]))
@@ -630,7 +630,7 @@ model shows. A model shows each camera it reads on an output of its own, the
 camera's view, `<camera>_view`:
 
 ```python
-from reactor_robot import Operator
+from reactor_sdk.robot import Operator
 
 op = Operator.connect(session_id, token)         # every output still paused
 op.watch(["scene"])                               # resumes scene_view only

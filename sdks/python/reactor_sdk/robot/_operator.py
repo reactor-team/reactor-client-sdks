@@ -31,7 +31,7 @@ from ._operator_stream import (
 )
 from ._robot import _WEDGED, Episode, EpisodeEnded
 
-_log = logging.getLogger("reactor_robot")
+_log = logging.getLogger("reactor_sdk.robot")
 
 #: What `Operator.on_actions` accepts: a plain function, or an `async def` one
 #: when the actions are delivered on an event loop.

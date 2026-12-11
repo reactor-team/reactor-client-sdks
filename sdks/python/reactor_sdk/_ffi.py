@@ -327,7 +327,7 @@ def _load() -> ctypes.CDLL:
     return lib
 
 
-#: The robot's functions, which `reactor_robot` is built on. Added without an
+#: The robot's functions, which `reactor_sdk.robot` is built on. Added without an
 #: ABI bump, so bound only when present; `has_robot()` is what a caller asks
 #: before using one.
 ROBOT_FUNCTIONS = (
@@ -643,7 +643,7 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     ]
 
 
-#: The operator's functions, which `reactor_robot.Operator` is built on. Added
+#: The operator's functions, which `reactor_sdk.robot.Operator` is built on. Added
 #: without an ABI bump, so bound only when present; `has_operator()` is what a
 #: caller asks before using one. They return the `ROBOT_*` statuses.
 OPERATOR_FUNCTIONS = (

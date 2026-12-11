@@ -11,15 +11,15 @@ from typing import Any
 
 import pytest
 
-import reactor_robot
-from reactor_robot import (
+import reactor_sdk.robot
+from reactor_sdk import LOCAL_API_URL, _ffi
+from reactor_sdk.robot import (
     InvalidArgumentError,
     Robot,
     RobotError,
     RobotFuture,
     UnknownCameraError,
 )
-from reactor_sdk import LOCAL_API_URL, _ffi
 
 from .conftest import FakeRobotLib, _eventually
 
@@ -82,7 +82,7 @@ class TestConnect:
             exchanged.append((api_key, models[0], threading.current_thread()))
             return "minted"
 
-        monkeypatch.setattr(reactor_robot._robot, "fetch_jwt", fetch_jwt)
+        monkeypatch.setattr(reactor_sdk.robot._robot, "fetch_jwt", fetch_jwt)
         robot = Robot("robot-echo", "key", api_url="http://x")
         assert exchanged == []
 

@@ -1,7 +1,7 @@
 """A robot runs an episode, reads back what each of its steps did, records
 it, and exports it as a LeRobot dataset and as an MCAP file.
 
-`reactor_robot.Robot` and the `reactor-robot export` command-line tool end
+`reactor_sdk.robot.Robot` and the `reactor-robot export` command-line tool end
 to end — real `libreactor_ffi`, real WebRTC — against a variant of the
 reference robot policy with explicit episodes, `reactor/robot-echo-episodes`
 by default (override with `REACTOR_ROBOT_EPISODES_MODEL_NAME`), in a streamed
@@ -44,7 +44,7 @@ import av
 import pytest
 from conftest import API_KEY, LOCAL, ROBOT_EPISODES_API_URL, pace_session_create, wait_until
 
-from reactor_robot import Actions, EpisodeStep, Robot
+from reactor_sdk.robot import Actions, EpisodeStep, Robot
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_EPISODES_MODEL_NAME", "reactor/robot-echo-episodes")
 CAMERA = "scene"

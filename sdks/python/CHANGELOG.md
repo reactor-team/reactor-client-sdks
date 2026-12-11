@@ -11,7 +11,7 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- **`reactor_robot.Robot` runs the robot's loop.** `robot.camera(name, reader)`
+- **`reactor_sdk.robot.Robot` runs the robot's loop.** `robot.camera(name, reader)`
   and `robot.state(reader)` register what to read, as calls or decorators, and
   `robot.run()` (or `start()` and `stop()`) ticks at `hz` without drift, one
   stamp per tick, every reader in parallel within half a period; Ctrl-C stops it.
