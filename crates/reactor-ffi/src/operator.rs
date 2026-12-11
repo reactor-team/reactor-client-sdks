@@ -158,6 +158,8 @@ struct EndConfig {
     result: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    episode_id: Option<u64>,
 }
 
 impl EndConfig {
@@ -180,6 +182,7 @@ impl EndConfig {
         Ok(EpisodeEnd {
             result,
             detail: config.detail,
+            episode_id: config.episode_id,
         })
     }
 }
@@ -616,8 +619,9 @@ pub unsafe extern "C" fn reactor_operator_start_episode(
 ///
 /// `end_json` is null, to declare nothing (the model records the episode as
 /// aborted), or a JSON object: `result` (`"success"`, `"failure"` or
-/// `"aborted"`) and `detail` (string), each optional. An unknown key is
-/// refused. Blocks until the model announced the end; the robot hears it as
+/// `"aborted"`), `detail` (string) and `episode_id` (the episode to end, and
+/// no other that started since; a different one running counts as none),
+/// each optional. An unknown key is refused. Blocks until the model announced the end; the robot hears it as
 /// it hears any other, and plays no chunk of the episode after it.
 ///
 /// When `ended_json_out` is not null, stores there how the episode ended, a
@@ -862,8 +866,14 @@ mod tests {
                 .with_result(EpisodeResult::Failure)
                 .with_detail("dropped it")
         );
+        assert_eq!(
+            EndConfig::parse(r#"{"episode_id": 3}"#).unwrap(),
+            EpisodeEnd::new().with_episode(3)
+        );
         for raw in [
             r#"{"result": "reset"}"#,
+            r#"{"episode_id": -1}"#,
+            r#"{"episode_id": "3"}"#,
             r#"{"aborted": true}"#,
             r#"{"detail": 3}"#,
             "[]",

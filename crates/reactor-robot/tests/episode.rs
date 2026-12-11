@@ -174,6 +174,14 @@ impl PolicyTransport {
         self.broadcast(ended(episodes.started, "max_episode_steps"));
     }
 
+    /// Another client ends the running episode and starts the next, both
+    /// before the robot hears of either.
+    fn replace_unheard(&self) {
+        let mut episodes = self.episodes.lock().unwrap();
+        episodes.started += 1;
+        episodes.running = true;
+    }
+
     fn commands(&self) -> Vec<(String, Value)> {
         self.commands.lock().unwrap().clone()
     }
@@ -265,14 +273,14 @@ impl PeerTransport for PolicyTransport {
                     .unwrap()
                     .push(("end_episode".into(), data.clone()));
                 let mut episodes = self.episodes.lock().unwrap();
-                // With episode_id, only that episode is ended.
+                // A JSON number crosses the wire as a double.
                 let named = data.get("episode_id").and_then(Value::as_f64);
                 if !episodes.running || named.is_some_and(|n| n != episodes.started as f64) {
                     self.refuse(&id, "no_episode");
                     return Ok(());
                 }
                 episodes.running = false;
-                let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
+                let aborted = data.get("result").and_then(Value::as_str) == Some("aborted");
                 let result = if aborted { "aborted" } else { "success" };
                 self.broadcast(ended(episodes.started, result));
                 if self.others_between.load(Ordering::SeqCst) {
@@ -468,8 +476,27 @@ async fn end_episode_with_aborted_ends_it_as_aborted() {
         transport.commands().last().unwrap(),
         &(
             "end_episode".to_string(),
-            json!({"episode_id": episode.id as f64, "aborted": true})
+            json!({"result": "aborted", "episode_id": episode.id as f64})
         )
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_by_id_never_ends_the_episode_another_client_started_meanwhile() {
+    let (robot, transport, _) = connected().await;
+    let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    // Episode 1 ends and episode 2 starts before the robot hears of either.
+    transport.replace_unheard();
+
+    assert_eq!(robot.end_episode(episode.id, true).await.unwrap(), None);
+    assert_eq!(
+        transport.commands().last().unwrap().1["episode_id"].as_f64(),
+        Some(episode.id as f64)
+    );
+    assert!(
+        transport.episodes.lock().unwrap().running,
+        "episode 2 still runs"
     );
     robot.disconnect().await;
 }

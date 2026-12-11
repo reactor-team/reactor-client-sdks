@@ -237,7 +237,7 @@ impl PolicyTransport {
             return;
         } else {
             episodes.1 = false;
-            let aborted = data.get("aborted").and_then(Value::as_bool) == Some(true);
+            let aborted = data.get("result").and_then(Value::as_str) == Some("aborted");
             self.broadcast(json!({"type": "episode_ended", "data": {
                 "episode_id": episodes.0,
                 "result": if aborted { "aborted" } else { "success" },
@@ -697,7 +697,7 @@ fn episodes_start_and_end_through_the_c_abi_and_a_chunk_of_another_is_dropped() 
             [
                 json!({"type": "start_episode", "data":
                     {"task": "pick the cube", "seed": 7.0, "metadata": {"k": 1.0}}}),
-                json!({"type": "end_episode", "data": {"episode_id": 1.0, "aborted": true}}),
+                json!({"type": "end_episode", "data": {"result": "aborted", "episode_id": 1.0}}),
                 json!({"type": "start_episode", "data": {}}),
             ]
         );

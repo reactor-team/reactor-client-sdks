@@ -11,8 +11,8 @@
 //! {"type": "start_episode",   "data": {"task": "pick the cube", "seed": 7}}
 //! {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
 //!                                      "seed": 7, "metadata": {}}}
-//! {"type": "end_episode",     "data": {"episode_id": 2, "result": "failure",
-//!                                      "detail": "dropped the cube"}}
+//! {"type": "end_episode",     "data": {"result": "failure", "detail": "dropped the cube",
+//!                                      "episode_id": 2}}
 //! {"type": "episode_ended",   "data": {"episode_id": 2, "result": "failure",
 //!                                      "reason": "end_episode", "detail": "dropped the cube",
 //!                                      "steps": 41, "duration_ms": 2050.4}}
@@ -213,6 +213,9 @@ pub struct EpisodeEnd {
     pub result: Option<EpisodeResult>,
     /// Free text about the result, for a person to read.
     pub detail: Option<String>,
+    /// The episode to end: the model ends it only if it is the one running,
+    /// and refuses with `no_episode` otherwise. `None` ends whichever runs.
+    pub episode_id: Option<u64>,
 }
 
 impl EpisodeEnd {
@@ -233,6 +236,12 @@ impl EpisodeEnd {
         self
     }
 
+    /// Ending episode `id` only, never another one that started since.
+    pub fn with_episode(mut self, id: u64) -> Self {
+        self.episode_id = Some(id);
+        self
+    }
+
     /// The `data` of `end_episode`: only the fields that are set.
     pub fn data(&self) -> Value {
         let mut data = Map::new();
@@ -241,6 +250,9 @@ impl EpisodeEnd {
         }
         if let Some(detail) = &self.detail {
             data.insert("detail".into(), Value::from(detail.clone()));
+        }
+        if let Some(id) = self.episode_id {
+            data.insert("episode_id".into(), Value::from(id));
         }
         Value::Object(data)
     }
@@ -659,6 +671,10 @@ pub(crate) async fn start(
 /// episode a client started since is never ended in its place. The ending
 /// returned is the one announced for episode `id`, never another episode's
 /// that other clients caused meanwhile.
+///
+/// The command names episode `id`, so the model refuses it, rather than end
+/// another episode, when a client ended `id` and started the next between
+/// the check here and the command reaching it.
 pub(crate) async fn end(
     reactor: &Reactor,
     joined: Option<Joined>,
@@ -669,11 +685,11 @@ pub(crate) async fn end(
     if !matches!(tracker.state(), EpisodeState::Running(running) if running == id) {
         return Ok(None);
     }
-    let data = if aborted {
-        serde_json::json!({ "episode_id": id, "aborted": true })
-    } else {
-        serde_json::json!({ "episode_id": id })
-    };
+    let mut end = EpisodeEnd::new().with_episode(id);
+    if aborted {
+        end = end.with_result(EpisodeResult::Aborted);
+    }
+    let data = end.data();
     end_running(reactor, joined, tracker, data, Some(id)).await
 }
 
