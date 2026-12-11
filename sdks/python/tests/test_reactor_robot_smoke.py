@@ -1,0 +1,539 @@
+"""`reactor_robot` against a faked `libreactor_ffi`.
+
+The fake implements the robot's C ABI over plain Python data: it copies frames
+and state as the library does, and delivers actions from a thread of its own
+through the real ctypes callback and `ReactorRobotActions` struct, so what the
+binding reads out of them is what it would read from the library.
+
+The tests at the end run against the real library and skip without a build.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+import reactor_robot
+from reactor_robot import (
+    Actions,
+    InvalidArgumentError,
+    NotConnectedError,
+    Robot,
+    RobotError,
+    UnknownCameraError,
+)
+from reactor_sdk import LOCAL_API_URL, _ffi
+
+
+def _value(arg: Any) -> Any:
+    """What a ctypes scalar argument holds, as the library would read it."""
+    return arg.value if hasattr(arg, "value") else arg
+
+
+class FakeRobotLib:
+    """The robot half of the C ABI, plus `reactor_free_string`."""
+
+    def __init__(self) -> None:
+        self.connect_config: dict[str, Any] | None = None
+        self.connect_status = _ffi.ROBOT_OK
+        self.send_status = _ffi.ROBOT_OK
+        self.error_message = b""
+        self.now = 1_000
+        self.captures: dict[int, dict[str, Any]] = {}
+        self.sent: list[dict[str, Any]] = []
+        self.freed_captures: list[int] = []
+        self.freed_strings: list[int] = []
+        self.destroyed: list[int] = []
+        self.destroy_status = 0
+        self.callback: Any = None
+        self._next = 100
+        self._strings: list[Any] = []
+
+    # -- errors ------------------------------------------------------------
+
+    def _fail(self, error_out: Any, status: int) -> int:
+        buf = ctypes.create_string_buffer(self.error_message)
+        self._strings.append(buf)
+        error_out._obj.value = ctypes.addressof(buf)
+        return status
+
+    def reactor_free_string(self, ptr: Any) -> None:
+        self.freed_strings.append(_value(ptr))
+
+    # -- robot -------------------------------------------------------------
+
+    def reactor_robot_connect(self, config_json: bytes, robot_out: Any, error_out: Any) -> int:
+        self.connect_config = json.loads(config_json)
+        if self.connect_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.connect_status)
+        robot_out._obj.value = 42
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_clock_now_us(self) -> int:
+        self.now += 10
+        return self.now
+
+    def reactor_robot_capture_begin(self, robot: Any) -> int:
+        assert _value(robot) == 42
+        self._next += 1
+        self.captures[self._next] = {"stamp": self.reactor_robot_clock_now_us(), "frames": {}}
+        return self._next
+
+    def reactor_capture_time_us(self, capture: Any) -> int:
+        return self.captures[_value(capture)]["stamp"]
+
+    def reactor_capture_frame(
+        self, capture, track, fmt, width, height, data, size, stamp, error_out
+    ) -> int:
+        cap = self.captures[_value(capture)]
+        w, h, n = _value(width), _value(height), _value(size)
+        if _value(fmt) != _ffi.PIXEL_FORMAT_RGB8 or n != w * h * 3 or track in cap["frames"]:
+            return self._fail(error_out, _ffi.ROBOT_INVALID_ARGUMENT)
+        # Copied now, as the library does, so the caller may reuse its buffer.
+        pixels = ctypes.string_at(data, n) if not isinstance(data, bytes) else data[:n]
+        at = stamp._obj.value if stamp is not None else cap["stamp"]
+        cap["frames"][track.decode()] = (w, h, pixels, at)
+        return _ffi.ROBOT_OK
+
+    def reactor_capture_state_json(self, capture, state_json, error_out) -> int:
+        state = json.loads(state_json)
+        if not isinstance(state, dict):
+            return self._fail(error_out, _ffi.ROBOT_INVALID_ARGUMENT)
+        self.captures[_value(capture)]["state"] = state
+        return _ffi.ROBOT_OK
+
+    def reactor_capture_free(self, capture: Any) -> None:
+        ptr = _value(capture)
+        self.freed_captures.append(ptr)
+        del self.captures[ptr]
+
+    def reactor_robot_send(self, robot, capture, error_out) -> int:
+        cap = self.captures.pop(_value(capture))
+        if self.send_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.send_status)
+        self.sent.append(cap)
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_on_actions(self, robot, callback, user_data) -> int:
+        self.callback = callback
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_destroy(self, robot: Any) -> int:
+        self.destroyed.append(_value(robot))
+        return self.destroy_status
+
+    # -- the policy ----------------------------------------------------------
+
+    def deliver(
+        self,
+        step: int,
+        stamp: int,
+        chunk: list[list[float]],
+        names: list[str] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Hand one actions message to the callback, from another thread, and
+        wait for the callback to return, as the library's thread does."""
+
+        def run() -> None:
+            rows, columns = len(chunk), len(chunk[0])
+            values = (ctypes.c_double * (rows * columns))(*[v for row in chunk for v in row])
+            raw_names = (ctypes.c_char_p * columns)(*[n.encode() for n in names]) if names else None
+            raw = _ffi.ReactorRobotActions(
+                step=step,
+                capture_time_us=stamp,
+                chunk=values,
+                rows=rows,
+                columns=columns,
+                dt_ms=20.0,
+                names=raw_names,
+                extra_json=json.dumps(extra or {}).encode(),
+                generate_ms=3.5,
+                observation_age_ms=7.25,
+            )
+            self.callback(ctypes.pointer(raw), None)
+
+        thread = threading.Thread(target=run, name="fake-sdk-thread")
+        thread.start()
+        thread.join()
+
+
+@pytest.fixture
+def lib(monkeypatch: pytest.MonkeyPatch) -> FakeRobotLib:
+    fake = FakeRobotLib()
+    monkeypatch.setattr(_ffi, "get_lib", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def robot(lib: FakeRobotLib) -> Robot:
+    return Robot.connect("robot-echo", local=True, api_url="http://localhost:8080")
+
+
+# ── connect ────────────────────────────────────────────────────────────────
+
+
+class TestConnect:
+    def test_sends_the_configuration_as_the_library_reads_it(self, lib: FakeRobotLib) -> None:
+        Robot.connect("robot-echo", jwt="tok", api_url="http://x", cameras=["scene"], local=False)
+
+        assert lib.connect_config == {
+            "api_url": "http://x",
+            "model": "robot-echo",
+            "jwt": "tok",
+            "local": False,
+            "cameras": ["scene"],
+            "mode": "streamed",
+        }
+
+    def test_local_without_an_api_url_targets_the_local_runtime(self, lib: FakeRobotLib) -> None:
+        Robot.connect("robot-echo", local=True)
+
+        assert lib.connect_config["api_url"] == LOCAL_API_URL
+
+    def test_local_keeps_an_api_url_the_caller_chose(self, lib: FakeRobotLib) -> None:
+        Robot.connect("robot-echo", local=True, api_url="http://localhost:9000")
+
+        assert lib.connect_config["api_url"] == "http://localhost:9000"
+
+    def test_a_failed_connect_raises_with_the_library_message_and_frees_it(
+        self, lib: FakeRobotLib
+    ) -> None:
+        lib.connect_status = _ffi.ROBOT_UNKNOWN_CAMERA
+        lib.error_message = b"camera 'wrist' is not a video input"
+
+        with pytest.raises(UnknownCameraError, match="wrist") as error:
+            Robot.connect("robot-echo", local=True, cameras=["wrist"])
+
+        assert error.value.status == _ffi.ROBOT_UNKNOWN_CAMERA
+        assert lib.freed_strings == [ctypes.addressof(lib._strings[-1])]
+
+    def test_a_library_without_the_robot_functions_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_ffi, "get_lib", lambda: object())
+
+        with pytest.raises(RuntimeError, match="no robot functions"):
+            Robot.connect("robot-echo", local=True)
+
+
+# ── capture and send ───────────────────────────────────────────────────────
+
+
+class TestCaptureAndSend:
+    def test_frames_and_state_of_one_capture_share_its_stamp(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        image = np.zeros((2, 3, 3), dtype=np.uint8)
+        image[0, 0] = (1, 2, 3)
+
+        with robot.capture() as cap:
+            cap.frame("scene", image)
+            cap.frame("wrist", b"\x07" * 12, width=2, height=2)
+            cap.state({"joints": [0.5, 1.0]})
+            robot.send(cap)
+
+        (sent,) = lib.sent
+        assert sent["state"] == {"joints": [0.5, 1.0]}
+        assert sent["frames"]["scene"][:2] == (3, 2)
+        assert sent["frames"]["scene"][2][:3] == b"\x01\x02\x03"
+        assert sent["frames"]["wrist"] == (2, 2, b"\x07" * 12, cap.capture_time_us)
+        assert sent["frames"]["scene"][3] == cap.capture_time_us
+        assert cap.sent
+
+    def test_two_captures_get_increasing_stamps(self, robot: Robot) -> None:
+        first, second = robot.capture(), robot.capture()
+
+        assert second.capture_time_us > first.capture_time_us
+
+    def test_the_callers_buffer_can_be_reused_after_frame_returns(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        image = np.full((1, 1, 3), 9, dtype=np.uint8)
+        cap = robot.capture()
+        cap.frame("scene", image)
+        image[:] = 0
+        robot.send(cap)
+
+        assert lib.sent[0]["frames"]["scene"][2] == b"\x09\x09\x09"
+
+    def test_a_hardware_stamp_overrides_the_captures(self, lib: FakeRobotLib, robot: Robot) -> None:
+        cap = robot.capture()
+        cap.frame("scene", np.zeros((1, 1, 3), np.uint8), capture_time_us=5)
+        robot.send(cap)
+
+        assert lib.sent[0]["frames"]["scene"][3] == 5
+
+    def test_a_refused_frame_raises_and_leaves_the_capture_usable(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.error_message = b"wrong size"
+        cap = robot.capture()
+
+        with pytest.raises(InvalidArgumentError, match="wrong size"):
+            cap.frame("scene", b"\x00" * 5, width=2, height=2)
+        cap.frame("scene", b"\x00" * 12, width=2, height=2)
+        robot.send(cap)
+
+        assert "scene" in lib.sent[0]["frames"]
+
+    def test_an_image_without_a_shape_needs_its_size(self, robot: Robot) -> None:
+        with pytest.raises(ValueError, match="width and height"):
+            robot.capture().frame("scene", b"\x00" * 12)
+
+    def test_a_capture_can_be_sent_after_its_with_block_but_not_filled(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        with robot.capture() as cap:
+            cap.state({"a": 1})
+
+        with pytest.raises(RuntimeError, match="with block"):
+            cap.state({"a": 2})
+        robot.send(cap)
+
+        assert lib.sent[0]["state"] == {"a": 1}
+
+    def test_an_exception_in_the_with_block_releases_the_capture(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        with pytest.raises(KeyError):
+            with robot.capture() as cap:
+                raise KeyError("camera fell off")
+
+        assert lib.freed_captures == [101]
+        with pytest.raises(RuntimeError, match="already sent or released"):
+            robot.send(cap)
+
+    def test_a_capture_is_consumed_even_when_the_send_fails(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.send_status = _ffi.ROBOT_NOT_CONNECTED
+        lib.error_message = b"not connected"
+        cap = robot.capture()
+
+        with pytest.raises(NotConnectedError):
+            robot.send(cap)
+        with pytest.raises(RuntimeError, match="already sent"):
+            robot.send(cap)
+        cap.close()
+
+        assert lib.freed_captures == []
+
+    def test_close_destroys_the_robot_once(self, lib: FakeRobotLib, robot: Robot) -> None:
+        robot.close()
+        robot.close()
+
+        assert lib.destroyed == [42]
+        with pytest.raises(RuntimeError, match="closed"):
+            robot.capture()
+
+    def test_a_wedged_destroy_keeps_the_callback_alive(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.destroy_status = -1
+
+        robot.close()
+
+        assert robot._trampoline in reactor_robot._robot._WEDGED
+
+
+# ── actions ────────────────────────────────────────────────────────────────
+
+
+class TestActions:
+    def test_without_a_loop_actions_run_on_the_thread_that_dispatches(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[tuple[Actions, str]] = []
+        robot.on_actions(lambda a: seen.append((a, threading.current_thread().name)))
+
+        lib.deliver(0, 1010, [[1.0, 2.0], [3.0, 4.0]], names=["x", "y"], extra={"k": 1})
+        lib.deliver(1, 1020, [[5.0, 6.0]])
+        assert seen == []
+
+        assert robot.dispatch() == 2
+        (first, thread), (second, _) = seen
+        assert thread == threading.current_thread().name
+        assert first == Actions(
+            step=0,
+            capture_time_us=1010,
+            chunk=((1.0, 2.0), (3.0, 4.0)),
+            dt_ms=20.0,
+            names=("x", "y"),
+            extra={"k": 1},
+            generate_ms=3.5,
+            observation_age_ms=7.25,
+        )
+        assert first.shape == (2, 2)
+        assert (second.step, second.names, second.extra) == (1, None, {})
+
+    def test_dispatch_with_nothing_waiting_returns_zero(self, robot: Robot) -> None:
+        assert robot.dispatch(timeout=0.01) == 0
+
+    async def test_with_a_loop_actions_run_on_it_in_order(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        loop_thread = threading.current_thread()
+        seen: list[int] = []
+        threads: list[threading.Thread] = []
+        done = asyncio.Event()
+
+        async def on_actions(actions: Actions) -> None:
+            seen.append(actions.step)
+            threads.append(threading.current_thread())
+            # A callback that yields still ends before the next one starts.
+            await asyncio.sleep(0.01)
+            seen.append(-actions.step - 1)
+            if len(seen) == 6:
+                done.set()
+
+        robot.on_actions(on_actions)
+        for step in range(3):
+            lib.deliver(step, 1000 + step, [[0.0]])
+        await asyncio.wait_for(done.wait(), 1.0)
+
+        assert seen == [0, -1, 1, -2, 2, -3]
+        assert threads == [loop_thread] * 3
+
+    def test_a_raising_callback_does_not_stop_the_next(
+        self, lib: FakeRobotLib, robot: Robot, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        seen: list[int] = []
+
+        def on_actions(actions: Actions) -> None:
+            seen.append(actions.step)
+            if actions.step == 0:
+                raise ValueError("boom")
+
+        robot.on_actions(on_actions)
+        lib.deliver(0, 1, [[0.0]])
+        lib.deliver(1, 2, [[0.0]])
+
+        assert robot.dispatch() == 2
+        assert seen == [0, 1]
+        assert "boom" in caplog.text
+
+    def test_two_threads_dispatching_never_overlap_and_keep_the_order(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        inside = threading.Event()
+        release = threading.Event()
+        seen: list[int] = []
+        overlap: list[int] = []
+        running = threading.Lock()
+
+        def on_actions(actions: Actions) -> None:
+            if not running.acquire(blocking=False):
+                overlap.append(actions.step)
+                return
+            try:
+                seen.append(actions.step)
+                if actions.step == 0:
+                    inside.set()
+                    release.wait(5)
+            finally:
+                running.release()
+
+        robot.on_actions(on_actions)
+        lib.deliver(0, 1, [[0.0]])
+        lib.deliver(1, 2, [[0.0]])
+        first = threading.Thread(target=robot.dispatch)
+        first.start()
+        assert inside.wait(5)
+        second = threading.Thread(target=robot.dispatch, kwargs={"timeout": 1.0})
+        second.start()
+        release.set()
+        first.join(5)
+        second.join(5)
+
+        assert overlap == []
+        assert seen == [0, 1]
+
+    def test_actions_queued_for_dispatch_never_run_after_close(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[int] = []
+        robot.on_actions(lambda a: seen.append(a.step))
+        lib.deliver(0, 1, [[0.0]])
+
+        robot.close()
+
+        assert robot.dispatch() == 0
+        assert seen == []
+
+    async def test_actions_queued_on_a_loop_never_run_after_close(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[int] = []
+        robot.on_actions(lambda a: seen.append(a.step))
+        lib.deliver(0, 1, [[0.0]])  # queued on this loop, not run yet
+
+        robot.close()
+        await asyncio.sleep(0.05)
+
+        assert seen == []
+
+    def test_actions_without_a_callback_are_dropped(self, lib: FakeRobotLib, robot: Robot) -> None:
+        robot.on_actions(lambda a: None)
+        robot.on_actions(None)
+        lib.deliver(0, 1, [[0.0]])
+
+        assert robot.dispatch() == 0
+
+
+# ── against the real library ─────────────────────────────────────────────
+
+
+def _library_available() -> bool:
+    try:
+        return Path(_ffi._find_lib()).is_file()
+    except FileNotFoundError:
+        return False
+
+
+needs_library = pytest.mark.skipif(
+    not _library_available(),
+    reason="libreactor_ffi not built; run `cargo build -p reactor-ffi --release`",
+)
+
+
+@needs_library
+class TestRealLibrary:
+    def test_the_library_exports_every_robot_function(self) -> None:
+        assert _ffi.has_robot(_ffi.get_lib())
+
+    def test_the_clock_never_goes_back(self) -> None:
+        readings = [reactor_robot.now_us() for _ in range(1000)]
+
+        assert readings == sorted(readings)
+        assert readings[0] >= 0
+
+    def test_a_config_the_library_refuses_is_an_invalid_argument(self) -> None:
+        lib = _ffi.get_lib()
+        handle, error = ctypes.c_void_p(), ctypes.c_void_p()
+
+        status = lib.reactor_robot_connect(
+            b'{"model": "m"}', ctypes.byref(handle), ctypes.byref(error)
+        )
+        with pytest.raises(InvalidArgumentError, match="api_url"):
+            reactor_robot._robot._check(lib, status, error)
+        assert handle.value is None
+
+    def test_null_handles_are_answered_not_crashed_on(self) -> None:
+        lib = _ffi.get_lib()
+
+        assert lib.reactor_robot_capture_begin(None) is None
+        assert lib.reactor_capture_time_us(None) == -1
+        assert lib.reactor_robot_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_destroy(None) == 0
+        error = ctypes.c_void_p()
+        status = lib.reactor_robot_send(None, None, ctypes.byref(error))
+        with pytest.raises(RobotError, match="null"):
+            reactor_robot._robot._check(lib, status, error)
