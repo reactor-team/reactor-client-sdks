@@ -64,14 +64,9 @@ def _operator_token(session_id: str) -> str | None:
 
 async def test_the_operator_gets_each_step_joined_to_the_frame_it_observed() -> None:
     await pace_session_create(ROBOT_API_URL)
-    robot = await asyncio.to_thread(
-        Robot.connect,
-        MODEL_NAME,
-        API_KEY,
-        api_url=ROBOT_API_URL,
-        local=LOCAL,
-        cameras=[CAMERA],
-    )
+    robot = await Robot(
+        MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=LOCAL, cameras=[CAMERA]
+    ).connect()
     operator: Operator | None = None
     sent: dict[int, dict[str, Any]] = {}
     received: list[OperatorActions] = []

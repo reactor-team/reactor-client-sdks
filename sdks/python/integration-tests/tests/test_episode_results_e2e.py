@@ -144,14 +144,9 @@ async def _steps_of(robot: Robot, episode_id: int, count: int) -> list[EpisodeSt
 async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> None:
     cli = _cli()
     await pace_session_create(ROBOT_EPISODES_API_URL)
-    robot = await asyncio.to_thread(
-        Robot.connect,
-        MODEL_NAME,
-        API_KEY,
-        api_url=ROBOT_EPISODES_API_URL,
-        local=LOCAL,
-        cameras=[CAMERA],
-    )
+    robot = await Robot(
+        MODEL_NAME, API_KEY, api_url=ROBOT_EPISODES_API_URL, local=LOCAL, cameras=[CAMERA]
+    ).connect()
     actions: list[Actions] = []
     sent: set[int] = set()
     robot.on_actions(actions.append)

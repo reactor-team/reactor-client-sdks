@@ -39,18 +39,19 @@ use reactor_core::runtime::TokioPlatform;
 use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_ffi::robot::{
     connect_with_deps, connect_with_media, MediaReceived, REACTOR_PIXEL_FORMAT_RGB8,
-    REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK,
-    REACTOR_ROBOT_UNKNOWN_CAMERA,
+    REACTOR_ROBOT_CANCELLED, REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED,
+    REACTOR_ROBOT_OK, REACTOR_ROBOT_PENDING, REACTOR_ROBOT_UNKNOWN_CAMERA,
 };
 use reactor_ffi::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
     reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
     reactor_free_string, reactor_robot_capture_begin, reactor_robot_clock_now_us,
-    reactor_robot_connect, reactor_robot_destroy, reactor_robot_end_episode,
+    reactor_robot_connect, reactor_robot_connect_cancel, reactor_robot_connect_free,
+    reactor_robot_connect_wait, reactor_robot_destroy, reactor_robot_end_episode,
     reactor_robot_episode_record, reactor_robot_episode_run, reactor_robot_episode_steps,
     reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_send,
     reactor_robot_session_id, reactor_robot_start_episode, ReactorEpisodeRun, ReactorRobot,
-    ReactorRobotActions,
+    ReactorRobotActions, ReactorRobotConnect,
 };
 use reactor_robot::RobotConfig;
 use serde_json::{json, Value};
@@ -64,6 +65,9 @@ const API_URL: &str = "http://localhost:8080";
 #[derive(Default)]
 struct LocalRuntime {
     results_id: Mutex<Option<String>>,
+    /// How many sessions were started, and how many stopped.
+    starts: AtomicUsize,
+    stops: AtomicUsize,
 }
 
 /// What the routes below call the id the robot started its session under.
@@ -89,7 +93,11 @@ impl HttpClient for LocalRuntime {
             ),
             None => path.to_owned(),
         };
+        if req.method == Method::Post && path == "/stop_session" {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
         if req.method == Method::Post && path == "/start_session" {
+            self.starts.fetch_add(1, Ordering::SeqCst);
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
             *self.results_id.lock().unwrap() = body["session_id"].as_str().map(str::to_owned);
         }
@@ -361,6 +369,41 @@ fn connect(
     };
     let robot = connect_with_deps(config, deps, rx).map(Box::into_raw);
     (robot, transport)
+}
+
+/// Starts connecting a robot of `config` to the in-process runtime, or to
+/// `http` instead when given, without waiting.
+fn start_connect(
+    config: RobotConfig,
+    http: Option<SharedHttp>,
+) -> (*mut ReactorRobotConnect, Arc<PolicyTransport>) {
+    let (tx, rx) = mpsc::unbounded();
+    let transport = Arc::new(PolicyTransport {
+        events: tx,
+        sent: Mutex::default(),
+        frames: Mutex::default(),
+        episodes: Mutex::default(),
+    });
+    let deps = ReactorDeps {
+        http: http.unwrap_or_else(|| Arc::new(LocalRuntime::default()) as SharedHttp),
+        auth: Arc::new(StaticAuth(None)) as SharedAuth,
+        platform: Arc::new(TokioPlatform::new()) as SharedPlatform,
+        peer: transport.clone() as SharedPeer,
+    };
+    let connect = ReactorRobotConnect::start(config, deps, rx, Arc::default());
+    (Box::into_raw(connect), transport)
+}
+
+/// A runtime nobody reaches: every request fails as a refused connection
+/// does, which connect tries again after.
+struct Unreachable(AtomicUsize);
+
+#[reactor_core::async_trait]
+impl HttpClient for Unreachable {
+    async fn request(&self, _: HttpRequest) -> Result<HttpResponse, CoreError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(CoreError::Http("connection refused".into()))
+    }
 }
 
 fn connected() -> (*mut ReactorRobot, Arc<PolicyTransport>) {
@@ -1122,12 +1165,12 @@ fn a_config_that_does_not_parse_fails_connect_before_any_network() {
         ),
     ] {
         let config = CString::new(raw).unwrap();
-        let mut robot = ptr::null_mut();
+        let mut connect: *mut ReactorRobotConnect = ptr::null_mut();
         let mut error = ptr::null_mut();
         unsafe {
-            let status = reactor_robot_connect(config.as_ptr(), &mut robot, &mut error);
+            let status = reactor_robot_connect(config.as_ptr(), &mut connect, &mut error);
             assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT, "{raw}");
-            assert!(robot.is_null());
+            assert!(connect.is_null());
             let message = take_message(error);
             assert!(message.contains(expected), "{raw}: {message}");
         }
@@ -1139,10 +1182,166 @@ fn a_config_that_does_not_parse_fails_connect_before_any_network() {
             reactor_robot_connect(config.as_ptr(), ptr::null_mut(), &mut error),
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
-        assert!(take_message(error).contains("robot_out"));
+        assert!(take_message(error).contains("connect_out"));
         assert_eq!(
             reactor_robot_connect(ptr::null(), ptr::null_mut(), ptr::null_mut()),
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
+    }
+}
+
+#[test]
+fn a_pending_connect_hands_out_its_robot_once() {
+    let (connect, _transport) = start_connect(
+        RobotConfig::new(API_URL, "robot-echo").with_local(true),
+        None,
+    );
+    unsafe {
+        let mut robot = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let status = reactor_robot_connect_wait(connect, 5_000, &mut robot, &mut error);
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        assert!(!robot.is_null());
+        assert!(error.is_null());
+
+        let mut again = ptr::null_mut();
+        let status = reactor_robot_connect_wait(connect, 0, &mut again, &mut error);
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(again.is_null());
+        assert!(take_message(error).contains("already taken"));
+
+        // Freeing the connect leaves the robot it handed out alone.
+        reactor_robot_connect_free(connect);
+        let session = reactor_robot_session_id(robot);
+        assert!(!session.is_null());
+        reactor_free_string(session);
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn a_failed_connect_reports_its_status_to_every_wait() {
+    let (connect, _transport) = start_connect(
+        RobotConfig::new(API_URL, "robot-echo")
+            .with_local(true)
+            .with_cameras(["elbow"]),
+        None,
+    );
+    unsafe {
+        for _ in 0..2 {
+            let mut robot = ptr::null_mut();
+            let mut error = ptr::null_mut();
+            let status = reactor_robot_connect_wait(connect, 5_000, &mut robot, &mut error);
+            assert_eq!(status, REACTOR_ROBOT_UNKNOWN_CAMERA);
+            assert!(robot.is_null());
+            assert!(take_message(error).contains("elbow"));
+        }
+        reactor_robot_connect_free(connect);
+    }
+}
+
+#[test]
+fn a_connect_still_trying_is_pending_until_it_is_cancelled() {
+    let http = Arc::new(Unreachable(AtomicUsize::new(0)));
+    let (connect, _transport) = start_connect(
+        RobotConfig::new(API_URL, "robot-echo").with_local(true),
+        Some(http.clone() as SharedHttp),
+    );
+    unsafe {
+        let mut robot = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let status = reactor_robot_connect_wait(connect, 700, &mut robot, &mut error);
+        assert_eq!(status, REACTOR_ROBOT_PENDING);
+        assert!(take_message(error).contains("still running"));
+        assert!(
+            http.0.load(Ordering::SeqCst) > 1,
+            "it tried again after the first refusal"
+        );
+
+        reactor_robot_connect_cancel(connect);
+        reactor_robot_connect_cancel(ptr::null_mut());
+        let mut error = ptr::null_mut();
+        let status = reactor_robot_connect_wait(connect, 5_000, &mut robot, &mut error);
+        assert_eq!(status, REACTOR_ROBOT_CANCELLED);
+        assert!(robot.is_null());
+        assert!(take_message(error).contains("cancelled"));
+
+        reactor_robot_connect_free(connect);
+        reactor_robot_connect_free(ptr::null_mut());
+    }
+}
+
+#[test]
+fn freeing_a_connect_still_running_cancels_it() {
+    let http = Arc::new(Unreachable(AtomicUsize::new(0)));
+    let (connect, _transport) = start_connect(
+        RobotConfig::new(API_URL, "robot-echo").with_local(true),
+        Some(http.clone() as SharedHttp),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    unsafe { reactor_robot_connect_free(connect) };
+    std::thread::sleep(Duration::from_millis(100));
+    let tries = http.0.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(http.0.load(Ordering::SeqCst), tries, "nothing tries again");
+}
+
+/// `reactor_robot_connect_free` disconnects what the connect started exactly
+/// once, wherever the connect stands. Freed long after it connected, the
+/// robot nobody took is closed by free; freed at delays across the connect,
+/// before the session starts, inside an attempt or as it completes, the
+/// session it started is stopped once and never twice.
+#[test]
+fn freeing_a_connect_stops_the_session_it_started_exactly_once_wherever_it_stands() {
+    let config = || RobotConfig::new(API_URL, "robot-echo").with_local(true);
+    let mut delays: Vec<Option<Duration>> = vec![None];
+    delays.extend((0..40).map(|i| Some(Duration::from_micros(i * 250))));
+    for delay in delays {
+        let runtime = Arc::new(LocalRuntime::default());
+        let (connect, _transport) = start_connect(config(), Some(runtime.clone() as SharedHttp));
+        match delay {
+            // Long connected: its robot waits, unclaimed, for free to close.
+            None => {
+                wait_for("the session to start", || {
+                    runtime.starts.load(Ordering::SeqCst) == 1
+                });
+                thread::sleep(Duration::from_millis(300));
+            }
+            Some(delay) => thread::sleep(delay),
+        }
+        unsafe { reactor_robot_connect_free(connect) };
+        let started = || runtime.starts.load(Ordering::SeqCst);
+        let stopped = || runtime.stops.load(Ordering::SeqCst);
+        wait_for("every session started to stop", || stopped() >= started());
+        thread::sleep(Duration::from_millis(50));
+        assert!(started() <= 1, "{delay:?}: one session at most");
+        assert_eq!(
+            (started(), stopped()),
+            (started(), started()),
+            "{delay:?}: a session started is stopped exactly once"
+        );
+        if delay.is_none() {
+            assert_eq!(stopped(), 1, "the unclaimed robot is disconnected");
+        }
+    }
+}
+
+#[test]
+fn a_null_connect_or_robot_out_is_refused() {
+    unsafe {
+        let mut robot = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let status = reactor_robot_connect_wait(ptr::null_mut(), 0, &mut robot, &mut error);
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(take_message(error).contains("connect is null"));
+
+        let (connect, _transport) = start_connect(
+            RobotConfig::new(API_URL, "robot-echo").with_local(true),
+            None,
+        );
+        let status = reactor_robot_connect_wait(connect, 0, ptr::null_mut(), &mut error);
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(take_message(error).contains("robot_out is null"));
+        reactor_robot_connect_free(connect);
     }
 }

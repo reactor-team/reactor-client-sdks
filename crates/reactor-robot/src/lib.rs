@@ -35,6 +35,11 @@
 //! how long a capture took to become actions
 //! ([`clock_offset`](crate::clock_offset)).
 //!
+//! Every call that goes over the network returns a [`RobotFuture`]: awaited
+//! from async code, or blocked on with [`RobotFuture::result`] and a timeout,
+//! and cancelled with [`RobotFuture::cancel`]. [`Robot::connect`] is one,
+//! and tries again until the session is ready ([`future`](crate::future)).
+//!
 //! A robot runs its attempts at a task as episodes, started with
 //! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
 //! chunk names the episode it was computed in, and a robot never hands on a
@@ -62,6 +67,7 @@ pub mod config;
 pub mod episode;
 #[cfg(feature = "export")]
 pub mod export;
+pub mod future;
 pub mod join;
 pub mod join_role;
 pub mod operator;
@@ -84,6 +90,7 @@ pub use episode::{
     Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
     EpisodeState, EpisodeSummary, EpisodeTracker, Spawner, EPISODE_ANNOUNCE_TIMEOUT,
 };
+pub use future::{CancelToken, Cancelled, FutureError, RobotFuture};
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
 pub use operator::{
@@ -95,6 +102,6 @@ pub use results::{
     EpisodeRecord, EpisodeRecording, EpisodeStep, ResultsError, StepFileInfo, StepRecord,
     StepResults, STEP_RESULTS_RETENTION,
 };
-pub use robot::{Robot, RobotError};
+pub use robot::{Robot, RobotError, CONNECT_RETRY};
 pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};

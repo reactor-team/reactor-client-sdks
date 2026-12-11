@@ -1,8 +1,12 @@
 //! The robot's C ABI: a [`Robot`] connected to a policy model, the captures it
 //! sends, and the actions it gets back.
 //!
-//! Every handle here is opaque. A [`ReactorRobot`] comes from
-//! [`reactor_robot_connect`] and is released with [`reactor_robot_destroy`]; a
+//! Every handle here is opaque. A [`ReactorRobotConnect`] comes from
+//! [`reactor_robot_connect`]: the connect runs on its own, and is waited on
+//! with [`reactor_robot_connect_wait`], cancelled with
+//! [`reactor_robot_connect_cancel`], and released with
+//! [`reactor_robot_connect_free`]. The [`ReactorRobot`] its wait hands out is
+//! released with [`reactor_robot_destroy`]; a
 //! [`ReactorCapture`] comes from [`reactor_robot_capture_begin`] and is either
 //! sent with [`reactor_robot_send`], which consumes it, or released with
 //! [`reactor_capture_free`].
@@ -19,8 +23,9 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::StreamExt;
@@ -29,8 +34,8 @@ use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
-    Actions, Capture, CaptureError, Clock, EpisodeError, EpisodeStart, EpisodeStep, Image, Mode,
-    ResultsError, Robot, RobotConfig, RobotError, SendError,
+    Actions, CancelToken, Capture, CaptureError, Clock, EpisodeError, EpisodeStart, EpisodeStep,
+    FutureError, Image, Mode, ResultsError, Robot, RobotConfig, RobotError, SendError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -55,6 +60,10 @@ pub const REACTOR_ROBOT_CORE_ERROR: c_int = 4;
 /// A name an operator asked to watch is neither a camera of the model with a
 /// view nor one of its outputs.
 pub const REACTOR_ROBOT_UNKNOWN_TRACK: c_int = 5;
+/// A wait ended at its timeout and the work goes on: wait again, or cancel it.
+pub const REACTOR_ROBOT_PENDING: c_int = 6;
+/// The work was cancelled before it finished.
+pub const REACTOR_ROBOT_CANCELLED: c_int = 7;
 
 /// The pixel layout of a frame: three bytes per pixel, red, green, blue, rows
 /// top to bottom with no padding.
@@ -222,6 +231,9 @@ fn robot_failure(error: RobotError) -> Failure {
     let status = match error {
         RobotError::UnknownCamera { .. } => REACTOR_ROBOT_UNKNOWN_CAMERA,
         RobotError::Core(_) | RobotError::Join(_) => REACTOR_ROBOT_CORE_ERROR,
+        RobotError::Future(FutureError::Cancelled) => REACTOR_ROBOT_CANCELLED,
+        RobotError::Future(FutureError::TimedOut(_)) => REACTOR_ROBOT_PENDING,
+        RobotError::Future(FutureError::Taken) => REACTOR_ROBOT_INVALID_ARGUMENT,
     };
     (status, error.to_string())
 }
@@ -268,13 +280,29 @@ pub fn connect_with_deps(
 /// [`connect_with_deps`], with `media` the counts the transport of `deps`
 /// adds the frames it decodes to, for [`reactor_robot_media_received`] to
 /// report.
+///
+/// Blocks until the robot connected, trying again as [`Robot::connect`]
+/// does, or until that failed for good.
 #[doc(hidden)]
 pub fn connect_with_media(
     config: RobotConfig,
     deps: ReactorDeps,
-    mut peer_events: UnboundedReceiver<PeerEvent>,
+    peer_events: UnboundedReceiver<PeerEvent>,
     media: Arc<MediaReceived>,
 ) -> Result<Box<ReactorRobot>, (c_int, String)> {
+    let handle = prepare(config, deps, peer_events, media);
+    let result = runtime().block_on(handle.robot.connect());
+    finish_connect(handle, result)
+}
+
+/// A robot on `deps`, not connected yet, with the tasks that feed it its
+/// transport's events.
+fn prepare(
+    config: RobotConfig,
+    deps: ReactorDeps,
+    mut peer_events: UnboundedReceiver<PeerEvent>,
+    media: Arc<MediaReceived>,
+) -> Box<ReactorRobot> {
     let robot = Arc::new(Robot::new(deps, config));
     let tasks: TaskSet = Arc::new(Mutex::new(Vec::new()));
     let reactor = robot.reactor().clone();
@@ -290,13 +318,21 @@ pub fn connect_with_media(
     let spawned = Arc::clone(&tasks);
     robot.set_spawner(Arc::new(move |future| spawn_tracked(&spawned, future)));
 
-    let handle = Box::new(ReactorRobot {
+    Box::new(ReactorRobot {
         robot,
         gate: Arc::new(CallbackGate::new()),
         tasks,
         media,
-    });
-    match runtime().block_on(handle.robot.connect()) {
+    })
+}
+
+/// The robot of `handle` once its connect ended with `result`: with its
+/// heartbeat and stats reporter running, or its tasks stopped.
+fn finish_connect(
+    handle: Box<ReactorRobot>,
+    result: Result<(), RobotError>,
+) -> Result<Box<ReactorRobot>, Failure> {
+    match result {
         Ok(()) => {
             let reactor = handle.robot.reactor().clone();
             spawn_tracked(&handle.tasks, async move { reactor.run_heartbeat().await });
@@ -324,8 +360,8 @@ pub(crate) fn stop_tasks(tasks: &TaskSet) {
     }
 }
 
-/// Connect a robot to a policy model, and wait until its cameras are
-/// published.
+/// Start connecting a robot to a policy model, and store the pending connect
+/// in `*connect_out`, without waiting.
 ///
 /// `config_json` is a JSON object: `api_url` and `model` (strings, required),
 /// `jwt` (string or null; null for a local runtime), `local` (bool, default
@@ -333,33 +369,35 @@ pub(crate) fn stop_tasks(tasks: &TaskSet) {
 /// publish; empty, the default, publishes every video input of the model), and
 /// `mode` (`"streamed"`, the default and only mode). An unknown key is refused.
 ///
-/// Blocks until the session is ready and the cameras are published, or until
-/// that fails. The robot resumes none of the model's outputs, so it receives
-/// no media. On success stores the robot in `*robot_out` and returns
-/// `REACTOR_ROBOT_OK`; otherwise leaves `*robot_out` untouched, and the robot
-/// is disconnected again.
+/// The connect runs on this library's threads: it starts a session, waits
+/// until it is ready, joins it as `robot` and publishes the cameras, trying
+/// again after each failure of the moment (the network, a session not ready
+/// in time, a server error) until the session is ready. Wait on it with
+/// [`reactor_robot_connect_wait`], which hands out the robot, stop it with
+/// [`reactor_robot_connect_cancel`], and release it with
+/// [`reactor_robot_connect_free`]. The robot resumes none of the model's
+/// outputs, so it receives no media.
 ///
 /// # Errors
 ///
-/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `config_json` or `robot_out`,
-/// or a configuration that does not parse. `REACTOR_ROBOT_UNKNOWN_CAMERA` for
-/// a camera the model does not declare as a video input.
-/// `REACTOR_ROBOT_CORE_ERROR` when the session, the transport or a publish
-/// fails.
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `config_json` or
+/// `connect_out`, or a configuration that does not parse; nothing was
+/// started, and `*connect_out` is untouched. Every other failure is the
+/// wait's to report.
 ///
 /// # Safety
 ///
-/// `config_json` must be null or a NUL-terminated string. `robot_out` must be
-/// null or writable. `error_out` must be null or writable. Must not be called
-/// from a thread of this library's async runtime.
+/// `config_json` must be null or a NUL-terminated string. `connect_out` must
+/// be null or writable. `error_out` must be null or writable. Must not be
+/// called from a thread of this library's async runtime.
 #[no_mangle]
 pub unsafe extern "C" fn reactor_robot_connect(
     config_json: *const c_char,
-    robot_out: *mut *mut ReactorRobot,
+    connect_out: *mut *mut ReactorRobotConnect,
     error_out: *mut *mut c_char,
 ) -> c_int {
-    if robot_out.is_null() {
-        return fail(error_out, invalid("robot_out is null"));
+    if connect_out.is_null() {
+        return fail(error_out, invalid("connect_out is null"));
     }
     let config = match required_str(config_json, "config_json")
         .and_then(|raw| ConnectConfig::parse(raw).map_err(invalid))
@@ -367,13 +405,217 @@ pub unsafe extern "C" fn reactor_robot_connect(
         Ok(config) => config,
         Err(failure) => return fail(error_out, failure),
     };
+    let (deps, peer_events, media) = webrtc_deps(&config.robot_config(), config.jwt.clone());
+    *connect_out = Box::into_raw(ReactorRobotConnect::start(
+        config.robot_config(),
+        deps,
+        peer_events,
+        media,
+    ));
+    REACTOR_ROBOT_OK
+}
 
-    match connect(config.robot_config(), config.jwt) {
+/// A robot's connect, running on this library's threads, from
+/// [`reactor_robot_connect`].
+pub struct ReactorRobotConnect {
+    cancel: CancelToken,
+    shared: Arc<ConnectShared>,
+}
+
+struct ConnectShared {
+    outcome: Mutex<ConnectOutcome>,
+    done: Condvar,
+    /// Set by [`reactor_robot_connect_free`]: a robot that connects after it
+    /// is closed at once, as nobody can take it.
+    freed: AtomicBool,
+}
+
+enum ConnectOutcome {
+    Pending,
+    Connected(Box<ReactorRobot>),
+    Failed(Failure),
+    Taken,
+}
+
+impl ReactorRobotConnect {
+    /// Starts connecting a robot on `deps`, with `peer_events` the events of
+    /// `deps.peer`: the core of [`reactor_robot_connect`], with the
+    /// transport left to the caller, so a test can run it against a runtime
+    /// played in-process.
+    #[doc(hidden)]
+    pub fn start(
+        config: RobotConfig,
+        deps: ReactorDeps,
+        peer_events: UnboundedReceiver<PeerEvent>,
+        media: Arc<MediaReceived>,
+    ) -> Box<ReactorRobotConnect> {
+        let handle = prepare(config, deps, peer_events, media);
+        let future = handle.robot.connect();
+        let cancel = future.cancel_token();
+        let shared = Arc::new(ConnectShared {
+            outcome: Mutex::new(ConnectOutcome::Pending),
+            done: Condvar::new(),
+            freed: AtomicBool::new(false),
+        });
+        let done = Arc::clone(&shared);
+        runtime().spawn(async move {
+            let result = future.await;
+            let outcome = match finish_connect(handle, result) {
+                Ok(handle) => ConnectOutcome::Connected(handle),
+                Err(failure) => ConnectOutcome::Failed(failure),
+            };
+            // Decided under the lock free takes, so a robot is either handed
+            // to a wait or closed here, never lost in between.
+            let unclaimed = {
+                let mut slot = done.outcome.lock().unwrap();
+                if done.freed.load(Ordering::SeqCst) {
+                    match outcome {
+                        ConnectOutcome::Connected(handle) => Some(handle),
+                        _ => None,
+                    }
+                } else {
+                    *slot = outcome;
+                    done.done.notify_all();
+                    None
+                }
+            };
+            if let Some(handle) = unclaimed {
+                handle.close_async().await;
+            }
+        });
+        Box::new(ReactorRobotConnect { cancel, shared })
+    }
+
+    /// Waits for the connect for at most `timeout` (`None`: for as long as it
+    /// takes), and hands out its robot: [`reactor_robot_connect_wait`] for a
+    /// Rust host. Must not be called from a thread of this library's async
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// The status and message [`reactor_robot_connect_wait`] would return.
+    pub fn wait(&self, timeout: Option<Duration>) -> Result<Box<ReactorRobot>, Failure> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut outcome = self.shared.outcome.lock().unwrap();
+        while matches!(*outcome, ConnectOutcome::Pending) {
+            match deadline {
+                None => outcome = self.shared.done.wait(outcome).unwrap(),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err((REACTOR_ROBOT_PENDING, "the connect is still running".into()));
+                    }
+                    outcome = self
+                        .shared
+                        .done
+                        .wait_timeout(outcome, deadline - now)
+                        .unwrap()
+                        .0;
+                }
+            }
+        }
+        match std::mem::replace(&mut *outcome, ConnectOutcome::Taken) {
+            ConnectOutcome::Connected(robot) => Ok(robot),
+            ConnectOutcome::Failed(failure) => {
+                *outcome = ConnectOutcome::Failed(failure.clone());
+                Err(failure)
+            }
+            ConnectOutcome::Taken => Err(invalid("the robot was already taken")),
+            ConnectOutcome::Pending => unreachable!("waited above"),
+        }
+    }
+
+    /// Cancels the connect: [`reactor_robot_connect_cancel`] for a Rust host.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for ReactorRobotConnect {
+    fn drop(&mut self) {
+        let outcome = {
+            let mut slot = self.shared.outcome.lock().unwrap();
+            self.shared.freed.store(true, Ordering::SeqCst);
+            std::mem::replace(&mut *slot, ConnectOutcome::Taken)
+        };
+        self.cancel.cancel();
+        if let ConnectOutcome::Connected(robot) = outcome {
+            runtime().spawn(robot.close_async());
+        }
+    }
+}
+
+/// Wait for `connect` for at most `timeout_ms` milliseconds (negative: for as
+/// long as it takes; 0: only look), and on success store its robot in
+/// `*robot_out`, for the caller to release with [`reactor_robot_destroy`].
+///
+/// The robot is handed out once: a later wait returns
+/// `REACTOR_ROBOT_INVALID_ARGUMENT`. A failure is returned again by every
+/// later wait.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_PENDING` when the connect is still running at the timeout;
+/// it goes on. `REACTOR_ROBOT_CANCELLED` once it was cancelled.
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `connect` or `robot_out`, or a
+/// robot already taken. `REACTOR_ROBOT_UNKNOWN_CAMERA` for a camera the model
+/// does not declare as a video input. `REACTOR_ROBOT_CORE_ERROR` when the
+/// session, the transport, a publish or the robot's `join` failed for good.
+/// `*robot_out` is untouched on error.
+///
+/// # Safety
+///
+/// `connect` must be null or a live connect. `robot_out` and `error_out` must
+/// be null or writable. Must not be called from a thread of this library's
+/// async runtime, nor from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_connect_wait(
+    connect: *mut ReactorRobotConnect,
+    timeout_ms: i64,
+    robot_out: *mut *mut ReactorRobot,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let Some(connect) = connect.as_ref() else {
+        return fail(error_out, invalid("connect is null"));
+    };
+    if robot_out.is_null() {
+        return fail(error_out, invalid("robot_out is null"));
+    }
+    let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
+    match connect.wait(timeout) {
         Ok(robot) => {
             *robot_out = Box::into_raw(robot);
             REACTOR_ROBOT_OK
         }
         Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Cancel `connect`: the attempt running stops where it stands, and what it
+/// started is disconnected; its wait then returns `REACTOR_ROBOT_CANCELLED`.
+/// A connect that already ended keeps its outcome. Null is accepted.
+///
+/// # Safety
+///
+/// `connect` must be null or a live connect.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_connect_cancel(connect: *mut ReactorRobotConnect) {
+    if let Some(connect) = connect.as_ref() {
+        connect.cancel();
+    }
+}
+
+/// Release `connect`, cancelling it if it still runs. A robot it connected
+/// and nobody took is disconnected and released. Null is accepted.
+///
+/// # Safety
+///
+/// `connect` must be null or a live connect, not waited on by another
+/// thread, and must not be used again.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_connect_free(connect: *mut ReactorRobotConnect) {
+    if !connect.is_null() {
+        drop(Box::from_raw(connect));
     }
 }
 
@@ -392,6 +634,20 @@ pub fn connect(
     config: RobotConfig,
     jwt: Option<String>,
 ) -> Result<Box<ReactorRobot>, (c_int, String)> {
+    let (deps, peer_events, media) = webrtc_deps(&config, jwt);
+    connect_with_media(config, deps, peer_events, media)
+}
+
+/// This library's WebRTC transport and HTTP client for a robot with
+/// `config`, the events of its transport, and the media it counts.
+fn webrtc_deps(
+    config: &RobotConfig,
+    jwt: Option<String>,
+) -> (
+    ReactorDeps,
+    UnboundedReceiver<PeerEvent>,
+    Arc<MediaReceived>,
+) {
     let media = Arc::new(MediaReceived::default());
     let (video, audio) = (Arc::clone(&media), Arc::clone(&media));
     let (peer_tx, peer_rx) = futures::channel::mpsc::unbounded::<PeerEvent>();
@@ -408,7 +664,7 @@ pub fn connect(
         platform: Arc::new(TokioPlatform::new()),
         peer: Arc::new(peer),
     };
-    connect_with_media(config, deps, peer_rx, media)
+    (deps, peer_rx, media)
 }
 
 /// Runs `future` to completion on this library's async runtime, for a Rust
@@ -427,9 +683,16 @@ impl ReactorRobot {
     /// Disconnects the robot and stops its tasks: [`reactor_robot_destroy`]
     /// for a Rust host, which has no C callback to wait for.
     pub fn close(self) {
-        // The gate guards C callbacks only; a Rust host set none.
+        runtime().block_on(self.close_async());
+    }
+
+    /// [`ReactorRobot::close`] from a task of this library's async runtime,
+    /// for a robot nobody took from its connect.
+    async fn close_async(self) {
+        // The gate guards C callbacks only; a Rust host set none, and a robot
+        // nobody took has none either.
         let _ = self.gate.retire();
-        runtime().block_on(self.robot.disconnect());
+        self.robot.disconnect().await;
         stop_tasks(&self.tasks);
     }
 }

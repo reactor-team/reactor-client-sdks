@@ -328,12 +328,12 @@ impl Host {
 }
 
 /// A robot connected to a local runtime, which started the session.
-async fn robot(runtime: &Arc<Runtime>) -> (Robot, Host) {
+async fn robot(runtime: &Arc<Runtime>) -> (Arc<Robot>, Host) {
     let mut host = Host::new();
-    let robot = Robot::new(
+    let robot = Arc::new(Robot::new(
         host.deps(runtime, None),
         RobotConfig::new(API_URL, MODEL).with_local(true),
-    );
+    ));
     host.wire(robot.reactor());
     tokio::time::timeout(Duration::from_secs(5), robot.connect())
         .await
