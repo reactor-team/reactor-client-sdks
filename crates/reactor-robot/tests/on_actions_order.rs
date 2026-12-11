@@ -416,11 +416,19 @@ async fn a_chunk_still_queued_at_disconnect_is_never_played() {
 
     robot.disconnect().await;
     release.send(()).unwrap();
-    wait_for("step 2 to reach on_actions", || calls.steps() == [1, 2]).await;
-
-    // The player is called before on_actions: step 2 was never offered.
-    assert_eq!(robot.playback_stats().unwrap().chunks, 1);
+    wait_for("step 1 to leave on_actions", || {
+        calls.steps().first() == Some(&1)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Step 2 reached the robot before the loss when it was dispatched before
+    // it: nothing hands it on then. When the transport dispatched it only
+    // after, on_actions may still get it. Either way, the player was closed
+    // at the disconnect and never gets it.
+    let steps = calls.steps();
+    assert!(steps == [1] || steps == [1, 2], "{steps:?}");
+    assert_eq!(robot.playback_stats().unwrap().chunks, 1);
     let rows = rows.lock().unwrap().clone();
     assert!(rows.iter().all(|(step, _)| *step == 1), "{rows:?}");
 }

@@ -500,6 +500,19 @@ impl Reactor {
         self.dispatcher.subscribe()
     }
 
+    /// How many step results the data channel has delivered to an awaiting
+    /// [`Reactor::step`] since the client was created. Read in a
+    /// [`Reactor::subscribe_tapped`] tap, it tells how many results came
+    /// before the event, as the data channel interleaved them with the
+    /// model's messages.
+    ///
+    /// Each result is counted before its step can read it: a step that
+    /// reads this once its result came reads a count that includes it, its
+    /// place among the results while no other step runs at once.
+    pub fn step_results_received(&self) -> u64 {
+        self.data.step_results_received()
+    }
+
     /// [`Reactor::subscribe`], with `tap` called with each event on the
     /// thread that dispatches it, before it is queued for the receiver.
     pub fn subscribe_tapped(

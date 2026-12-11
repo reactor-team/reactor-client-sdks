@@ -251,7 +251,7 @@ impl Robot {
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
         let clock = Clock::new();
         let holds = Arc::new(HoldMonitor::start(clock, config.action_timeout_ms));
-        let actions = ActionsDelivery::start(reactor.subscribe(), Arc::downgrade(&holds));
+        let actions = ActionsDelivery::start_ordered(&reactor, Arc::downgrade(&holds));
         let status = StatusDelivery::start(reactor.subscribe());
         Self {
             reactor,
@@ -957,7 +957,12 @@ impl Robot {
             if !stepped {
                 return;
             }
-            driver.drive(&reactor, deliver_step_actions(actions)).await;
+            driver
+                .drive(
+                    &reactor,
+                    deliver_step_actions(actions, Arc::clone(&reactor)),
+                )
+                .await;
         }
     }
 

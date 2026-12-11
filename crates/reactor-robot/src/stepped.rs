@@ -191,6 +191,26 @@ pub struct StepStats {
     pub earlier_frames: u64,
 }
 
+/// Tells, step after step, whether the core received a result for the step
+/// that just ended, from its running count of results.
+#[derive(Debug)]
+struct Answers {
+    received: u64,
+}
+
+impl Answers {
+    fn new(received: u64) -> Self {
+        Self { received }
+    }
+
+    /// Whether the count moved since the step before, now that it reads `now`.
+    fn next(&mut self, now: u64) -> bool {
+        let answered = now > self.received;
+        self.received = now;
+        answered
+    }
+}
+
 /// What is called with each step's outcome, on the task that drives the
 /// steps: the stamp of its capture, and its result.
 pub type StepDone = Box<dyn FnMut(i64, Result<StepOutput, CoreError>) + Send>;
@@ -199,20 +219,34 @@ pub type StepDone = Box<dyn FnMut(i64, Result<StepOutput, CoreError>) + Send>;
 /// `actions`, which delivers them as an `actions` message of a streamed
 /// session ([`PolicyMessage::from_step`](crate::PolicyMessage::from_step)),
 /// and logs a step that did not run or whose result never came and tells
-/// `actions` of it, which ends the wait of its capture.
-pub fn deliver_step_actions(actions: StepActions) -> StepDone {
-    Box::new(move |capture_time_us, outcome| match outcome {
-        Ok(output) => {
-            log::debug!(
-                "step {} of capture {capture_time_us} us took {:.3} s",
-                output.step,
-                output.elapsed
-            );
-            actions.deliver(capture_time_us, &output);
-        }
-        Err(error) => {
-            log::warn!("the step of capture {capture_time_us} us failed: {error}");
-            actions.fail(capture_time_us, &error);
+/// `actions` of it, which ends the wait of its capture. A failed step the
+/// model answered is told as counted, as the core counted its result;
+/// `reactor`, the robot's core client, tells it apart from one refused
+/// before it left.
+pub fn deliver_step_actions(actions: StepActions, reactor: Arc<Reactor>) -> StepDone {
+    // At most one step runs at a time, so the results the core received
+    // since the step before are this step's: one when the model answered it,
+    // refused or failed included, none when it was refused here before it
+    // left or lost on the way.
+    let mut answers = Answers::new(reactor.step_results_received());
+    Box::new(move |capture_time_us, outcome| {
+        // Read once the step ended: the count includes its result, if one
+        // came, which is that result's place among the core's.
+        let received = reactor.step_results_received();
+        let answered = answers.next(received);
+        match outcome {
+            Ok(output) => {
+                log::debug!(
+                    "step {} of capture {capture_time_us} us took {:.3} s",
+                    output.step,
+                    output.elapsed
+                );
+                actions.deliver(received, capture_time_us, &output);
+            }
+            Err(error) => {
+                log::warn!("the step of capture {capture_time_us} us failed: {error}");
+                actions.fail(answered.then_some(received), capture_time_us, &error);
+            }
         }
     })
 }
@@ -645,6 +679,17 @@ impl StepDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_is_answered_only_when_the_core_counted_a_result_for_it() {
+        let mut answers = Answers::new(3);
+        assert!(answers.next(4), "the model answered it");
+        assert!(
+            !answers.next(4),
+            "refused here before it left: nothing counted"
+        );
+        assert!(answers.next(5));
+    }
 
     #[test]
     fn a_window_looks_back_no_further_than_the_frames_kept() {
