@@ -45,7 +45,7 @@ public final class Ffi {
      * than the crates still links and still resolves every symbol, and only misbehaves at the call
      * — which looks like a hang, or like an operation silently doing nothing.
      */
-    public static final int ABI_VERSION = 3;
+    public static final int ABI_VERSION = 4;
 
     /**
      * {@code size_t}, as every platform this SDK publishes for defines it. All five are 64-bit; a

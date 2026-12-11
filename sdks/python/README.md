@@ -475,6 +475,25 @@ robot.close()
 - `send()` consumes the capture, whether or not it succeeds. Leaving the `with`
   block closes it to more frames; leaving it on an exception releases it unsent.
 
+Each attempt at a task runs as an episode, for the length of a `with` (or
+`async with`) block:
+
+```python
+with robot.episode(task="pick the cube", seed=7, metadata={"scene": "a"}) as ep:
+    ...  # capture and send; each Actions carries ep.id as its episode_id
+```
+
+- Entering starts the episode once the model announces it; leaving ends it, as
+  aborted when the block raised. An episode the model already ended (its step
+  limit, an operator, a reset) is left as it is, and the block's exception always
+  propagates.
+- The actions callback never gets a chunk of an episode other than the one
+  running: one still on its way after its episode ended, or after the next one
+  started, is dropped. A model without episodes names none (`episode_id` is
+  `None`), and its chunks are all handed on.
+- `robot.start_episode(...)` and `robot.end_episode(ep, aborted=...)` do the same
+  without a block.
+
 An `Operator` joins the session a robot started, by its id, and watches what the
 model shows. A model shows each camera it reads on an output of its own, the
 camera's view, `<camera>_view`:

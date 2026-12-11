@@ -55,6 +55,10 @@ class FakeRobotLib:
         self.callback: Any = None
         self.session_id: bytes | None = b"sess_1"
         self.media = (0, 0)
+        self.episode_status = _ffi.ROBOT_OK
+        self.episodes_started = 0
+        self.running_episode: int | None = None
+        self.episode_calls: list[tuple[str, Any]] = []
         self._next = 100
         self._strings: list[Any] = []
 
@@ -144,6 +148,29 @@ class FakeRobotLib:
         video_out._obj.value, audio_out._obj.value = self.media
         return _ffi.ROBOT_OK
 
+    def reactor_robot_start_episode(self, robot, start_json, episode_id_out, error_out) -> int:
+        assert _value(robot) == 42
+        start = json.loads(start_json) if start_json is not None else None
+        self.episode_calls.append(("start", start))
+        if self.episode_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.episode_status)
+        self.episodes_started += 1
+        self.running_episode = self.episodes_started
+        episode_id_out._obj.value = self.episodes_started
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_end_episode(self, robot, episode_id, aborted, ended_out, error_out) -> int:
+        assert _value(robot) == 42
+        episode_id, aborted = _value(episode_id), _value(aborted)
+        self.episode_calls.append(("end", (episode_id, aborted)))
+        if self.episode_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.episode_status)
+        ended = self.running_episode == episode_id
+        if ended:
+            self.running_episode = None
+        ended_out._obj.value = int(ended)
+        return _ffi.ROBOT_OK
+
     # -- the policy ----------------------------------------------------------
 
     def deliver(
@@ -153,6 +180,7 @@ class FakeRobotLib:
         chunk: list[list[float]],
         names: list[str] | None = None,
         extra: dict[str, Any] | None = None,
+        episode_id: int = 0,
     ) -> None:
         """Hand one actions message to the callback, from another thread, and
         wait for the callback to return, as the library's thread does."""
@@ -172,6 +200,7 @@ class FakeRobotLib:
                 extra_json=json.dumps(extra or {}).encode(),
                 generate_ms=3.5,
                 observation_age_ms=7.25,
+                episode_id=episode_id,
             )
             self.callback(ctypes.pointer(raw), None)
 
@@ -425,9 +454,21 @@ class TestActions:
             extra={"k": 1},
             generate_ms=3.5,
             observation_age_ms=7.25,
+            episode_id=None,
         )
         assert first.shape == (2, 2)
         assert (second.step, second.names, second.extra) == (1, None, {})
+
+    def test_the_episode_of_a_chunk_is_read_and_zero_means_none(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[Actions] = []
+        robot.on_actions(seen.append)
+        lib.deliver(0, 1, [[0.0]], episode_id=3)
+        lib.deliver(1, 2, [[0.0]], episode_id=0)
+
+        assert robot.dispatch() == 2
+        assert [a.episode_id for a in seen] == [3, None]
 
     def test_dispatch_with_nothing_waiting_returns_zero(self, robot: Robot) -> None:
         assert robot.dispatch(timeout=0.01) == 0
@@ -541,6 +582,161 @@ class TestActions:
         lib.deliver(0, 1, [[0.0]])
 
         assert robot.dispatch() == 0
+
+
+# ── episodes ───────────────────────────────────────────────────────────────
+
+
+class TestEpisodes:
+    def test_the_block_starts_the_episode_with_its_fields_and_ends_it(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        with robot.episode(task="pick the cube", seed=7, metadata={"operator": "a"}) as ep:
+            assert ep == reactor_robot.Episode(
+                id=1, task="pick the cube", seed=7, metadata={"operator": "a"}
+            )
+            assert lib.running_episode == 1
+        assert lib.episode_calls == [
+            ("start", {"task": "pick the cube", "seed": 7, "metadata": {"operator": "a"}}),
+            ("end", (1, 0)),
+        ]
+        assert lib.running_episode is None
+
+    def test_an_episode_with_nothing_asked_sends_no_field(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        with robot.episode() as ep:
+            assert (ep.task, ep.seed, ep.metadata) == (None, None, {})
+        assert lib.episode_calls[0] == ("start", {})
+
+    def test_an_exception_in_the_block_ends_the_episode_as_aborted_and_propagates(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        with pytest.raises(ValueError, match="gripper stuck"):
+            with robot.episode(task="pick the cube"):
+                raise ValueError("gripper stuck")
+        assert lib.episode_calls[-1] == ("end", (1, 1))
+
+    def test_a_failed_end_on_the_way_out_of_an_exception_does_not_hide_it(
+        self, lib: FakeRobotLib, robot: Robot, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with pytest.raises(ValueError, match="gripper stuck"):
+            with robot.episode():
+                lib.episode_status = _ffi.ROBOT_NOT_CONNECTED
+                raise ValueError("gripper stuck")
+        assert "could not end episode 1 as aborted" in caplog.text
+
+    def test_an_episode_that_already_ended_is_left_as_it_is(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        with robot.episode() as ep:
+            lib.running_episode = None  # the model's step limit ended it
+        assert lib.episode_calls[-1] == ("end", (ep.id, 0))
+        assert robot.end_episode(ep) is False
+
+    def test_a_refused_start_raises_and_runs_no_block(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.episode_status = _ffi.ROBOT_CORE_ERROR
+        lib.error_message = b"command 'start_episode' failed (episode_running)"
+        ran = False
+        with pytest.raises(RobotError, match="episode_running"):
+            with robot.episode():
+                ran = True
+        assert not ran
+        assert [call for call, _ in lib.episode_calls] == ["start"]
+
+    async def test_the_async_block_starts_and_ends_off_the_loop(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        loop_thread = threading.current_thread()
+        threads: list[threading.Thread] = []
+        start, end = lib.reactor_robot_start_episode, lib.reactor_robot_end_episode
+
+        def start_off_loop(*args: Any) -> int:
+            threads.append(threading.current_thread())
+            return start(*args)
+
+        def end_off_loop(*args: Any) -> int:
+            threads.append(threading.current_thread())
+            return end(*args)
+
+        lib.reactor_robot_start_episode = start_off_loop  # type: ignore[method-assign]
+        lib.reactor_robot_end_episode = end_off_loop  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="lost the arm"):
+            async with robot.episode(task="pick the cube", seed=3) as ep:
+                assert (ep.id, ep.task, ep.seed) == (1, "pick the cube", 3)
+                raise RuntimeError("lost the arm")
+        assert lib.episode_calls[-1] == ("end", (1, 1))
+        assert len(threads) == 2 and loop_thread not in threads
+
+    async def test_a_cancelled_async_entry_ends_the_episode_it_started_as_aborted(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        called, release = threading.Event(), threading.Event()
+        start = lib.reactor_robot_start_episode
+
+        def slow_start(*args: Any) -> int:
+            called.set()
+            release.wait(timeout=5)
+            return start(*args)
+
+        lib.reactor_robot_start_episode = slow_start  # type: ignore[method-assign]
+        ran = False
+
+        async def block() -> None:
+            nonlocal ran
+            async with robot.episode(task="pick the cube"):
+                ran = True
+
+        task = asyncio.ensure_future(block())
+        assert await asyncio.to_thread(called.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done(), "the cancellation waits for the start under way"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not ran
+        assert lib.episode_calls == [("start", {"task": "pick the cube"}), ("end", (1, 1))]
+        assert lib.running_episode is None
+
+    def test_a_library_without_the_episode_functions_keeps_its_older_accessors(
+        self, lib: FakeRobotLib, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in _ffi.ROBOT_EPISODES:
+            monkeypatch.delattr(FakeRobotLib, name)
+        assert _ffi.has_robot_accessors(lib)
+        assert not _ffi.has_robot_episodes(lib)
+
+        robot = Robot.connect("robot-echo", local=True)
+        assert robot.session_id == "sess_1"
+        assert robot.media_received.video_frames == 0
+        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+            robot.start_episode()
+        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+            robot.end_episode(1)
+        robot.close()
+
+    def test_binding_a_library_without_the_episode_functions_binds_its_older_accessors(
+        self,
+    ) -> None:
+        class Symbol:
+            restype: Any = None
+            argtypes: Any = None
+
+        names = _ffi.ROBOT_FUNCTIONS + _ffi.ROBOT_ACCESSORS
+        old = type("OldLib", (), {name: Symbol() for name in names})()
+        _ffi._bind_robot(old)  # type: ignore[arg-type]
+
+        assert old.reactor_robot_session_id.restype is ctypes.c_void_p
+        assert old.reactor_robot_media_received.restype is ctypes.c_int
+        assert not _ffi.has_robot_episodes(old)
+
+    def test_a_closed_robot_starts_no_episode(self, robot: Robot) -> None:
+        robot.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            robot.start_episode()
 
 
 # ── against the real library ─────────────────────────────────────────────
