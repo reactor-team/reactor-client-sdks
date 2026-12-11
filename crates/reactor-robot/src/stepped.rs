@@ -25,38 +25,90 @@
 //! request, never while it waits: a capture replaced in the slot sends
 //! nothing at all.
 //!
+//! A model whose observation holds a history, more than one instant spaced by
+//! its period (the `history` and `period_us` of its `joined` answer, set with
+//! [`Stepper::set_history`]), builds that window from the frames the requests
+//! carry. A request with only its capture's frames would leave the instants
+//! between two steps to be filled by repeating the frames nearest them. So,
+//! with a history above 1, a capture replaced in the slot keeps its frames,
+//! and the next step's request carries, with its capture's frames, those
+//! nearest the instants of the window that fall since the last request: at
+//! most `history - 1` per camera, and none the model already holds a nearer
+//! frame for, the capture's own or the last request's. A camera missing from
+//! the capture takes them too, with the capture's stamp as its newest
+//! instant. The request sends all its frames in stamp order
+//! ([`request_frames`]). A step refused before anything was sent leaves the
+//! frames kept, and what the model holds, as they were, for the next request.
+//! With a history of 1, or no period, a replaced capture is dropped whole, as
+//! before.
+//!
 //! A step's result answers its capture: its data holds the fields of the
 //! `actions` message every other connection receives for the step, and
 //! [`deliver_step_actions`] hands them to the robot's actions thread, so the
 //! robot gets the same [`Actions`](crate::Actions) as in a streamed session,
 //! through the same callback and pending captures.
 
+use std::collections::{BTreeSet, HashMap};
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
-use futures::future::{ready, BoxFuture};
+use futures::future::BoxFuture;
 use reactor_core::error::CoreError;
 use reactor_core::reactor::Reactor;
 use reactor_core::step::{StepCommand, StepOutput};
 use serde_json::{json, Value};
 
 use crate::actions::StepActions;
-use crate::capture::Capture;
+use crate::capture::{Capture, CapturedFrame};
 use crate::send::{to_bgra, OBSERVE};
 
 /// Where a [`Stepper`] sends each capture: the step requests of a stepped
 /// session.
 pub trait StepSink: Send + Sync + 'static {
     /// Sends the step request of `capture`, and returns the future of the
-    /// step's result.
+    /// step's result, or why the step was refused before anything was sent.
+    ///
+    /// `earlier` are frames of captures sent since the last request, in stamp
+    /// order, each older than the capture's frame of its camera, or than the
+    /// capture's stamp for a camera the capture has no frame of, for the
+    /// model's history window; empty with a history of 1. They go out with
+    /// the capture's frames, all in stamp order ([`request_frames`]).
     ///
     /// Everything up to the request going out happens before this returns,
-    /// on the caller's thread: the capture's frames, then its request. Only
-    /// the wait for the result is left to the future.
-    fn step(&self, capture: Capture) -> BoxFuture<'static, Result<StepOutput, CoreError>>;
+    /// on the caller's thread: the frames, then the request. Only the wait
+    /// for the result is left to the future.
+    fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt;
 }
+
+/// What [`StepSink::step`] did with a step.
+pub enum StepAttempt {
+    /// The step was refused before any of its frames or its request was
+    /// sent: the model holds nothing more than before it.
+    Refused(CoreError),
+    /// The step's frames went out, and its request with them unless the
+    /// future says otherwise: the future of the step's result.
+    Sent(BoxFuture<'static, Result<StepOutput, CoreError>>),
+}
+
+/// The frames a step request sends: `earlier`, then the capture's own, sorted
+/// by `capture_time_us` with ties kept in that order, so the whole request is
+/// in stamp order even when frames were stamped by their camera
+/// ([`Capture::frame_at`]) in another order than they were added.
+pub fn request_frames<'a>(
+    capture: &'a Capture,
+    earlier: &'a [CapturedFrame],
+) -> Vec<&'a CapturedFrame> {
+    let mut frames: Vec<&CapturedFrame> = earlier.iter().chain(capture.frames()).collect();
+    frames.sort_by_key(|frame| frame.capture_time_us);
+    frames
+}
+
+/// The most frames a [`Stepper`] keeps from the captures replaced in its slot
+/// since the last request, for the model's history. Past it, the oldest is
+/// dropped.
+pub const MAX_EARLIER_FRAMES: usize = 256;
 
 /// The `observe` call a capture's state goes as in its step request, `None`
 /// for a capture with no state.
@@ -71,21 +123,22 @@ pub fn observe_command(capture_time_us: i64, state: Option<Value>) -> Option<Ste
 
 impl StepSink for Arc<Reactor> {
     /// Checks the step first, so a step the core refuses (a session that is
-    /// not a ready stepped one) leaves no frame behind; then pushes each
-    /// frame, stamped with its `capture_time_us` as the frame's own capture
-    /// time, and begins the step with the `observe` call, so the frames go
-    /// out ahead of the request.
-    fn step(&self, capture: Capture) -> BoxFuture<'static, Result<StepOutput, CoreError>> {
+    /// not a ready stepped one) leaves no frame behind and is
+    /// [`StepAttempt::Refused`]; then pushes the request's frames in stamp
+    /// order ([`request_frames`]), each stamped with its `capture_time_us` as
+    /// the frame's own capture time, and begins the step with the `observe`
+    /// call, so the frames go out ahead of the request.
+    fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt {
         let capture_time_us = capture.capture_time_us();
-        let (frames, state) = capture.into_parts();
-        let commands: Vec<StepCommand> = observe_command(capture_time_us, state)
-            .into_iter()
-            .collect();
+        let commands: Vec<StepCommand> =
+            observe_command(capture_time_us, capture.captured_state().cloned())
+                .into_iter()
+                .collect();
         if let Err(error) = self.check_step(&Value::Null, &commands) {
-            return Box::pin(ready(Err(error)));
+            return StepAttempt::Refused(error);
         }
         let mut bgra = Vec::new();
-        for frame in &frames {
+        for frame in request_frames(&capture, earlier) {
             to_bgra(frame, &mut bgra);
             self.push_video_frame_with_metadata_at(
                 &frame.track,
@@ -98,7 +151,7 @@ impl StepSink for Arc<Reactor> {
         }
         let request = self.begin_step(Value::Null, commands);
         let reactor = Arc::clone(self);
-        Box::pin(async move { reactor.send_step(request?).await })
+        StepAttempt::Sent(Box::pin(async move { reactor.send_step(request?).await }))
     }
 }
 
@@ -132,6 +185,10 @@ pub struct StepStats {
     /// Steps that ended with an error: refused, failed, or lost with the
     /// connection.
     pub failed: u64,
+    /// Frames of captures replaced in the slot that a later request sent
+    /// with its capture's, for the model's history; a request refused before
+    /// it sent anything counts none. Always 0 with a history of 1.
+    pub earlier_frames: u64,
 }
 
 /// What is called with each step's outcome, on the task that drives the
@@ -182,6 +239,7 @@ struct Shared {
     started: AtomicU64,
     completed: AtomicU64,
     failed: AtomicU64,
+    earlier_frames: AtomicU64,
 }
 
 #[derive(Default)]
@@ -194,6 +252,151 @@ struct Slot {
     /// step in flight to end.
     drivers: Vec<Waker>,
     closed: bool,
+    /// The model's history window, when it holds more than one instant.
+    window: Option<Window>,
+    /// The frames of the captures replaced since the last request, while
+    /// `window` is set, oldest first.
+    earlier: Vec<CapturedFrame>,
+    /// The stamp of the last frame a request carried, by camera.
+    last_sent: HashMap<String, i64>,
+    /// How many times the slot was cleared: frames taken before a clear are
+    /// not put back after it, and what a request sent before it is not
+    /// what the model holds after it.
+    clears: u64,
+}
+
+/// The instants of a model's history window before the capture's own:
+/// `extra` of them, `period_us` apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Window {
+    extra: usize,
+    period_us: i64,
+}
+
+impl Window {
+    /// The window of a model with `history` instants `period_us` apart;
+    /// `None` when it holds only the capture's own, or has no period.
+    ///
+    /// At most [`MAX_EARLIER_FRAMES`] instants before the capture's own are
+    /// looked for, as no more frames are kept: a larger `history`, whether
+    /// real or a malformed `joined`, costs no more than that per request.
+    fn of(history: usize, period_us: Option<i64>) -> Option<Window> {
+        let period_us = period_us.filter(|p| *p > 0)?;
+        (history > 1).then_some(Window {
+            extra: (history - 1).min(MAX_EARLIER_FRAMES),
+            period_us,
+        })
+    }
+
+    /// How far back from the newest capture a kept frame may be: one period
+    /// past the oldest instant of the window.
+    fn span_us(self) -> i64 {
+        (self.extra as i64 + 1).saturating_mul(self.period_us)
+    }
+
+    /// Which of `earlier`, oldest first, the request of `capture` carries
+    /// with its own frames: one flag per frame.
+    ///
+    /// For each camera of the capture or of `earlier`, each instant of the
+    /// window before the newest instant of that camera, `k` periods earlier,
+    /// takes the earlier frame of that camera nearest it, older than the
+    /// newest instant and newer than the last one sent; it is carried only if
+    /// it is nearer the instant than both the capture's frame and the last
+    /// one sent, which the model already holds. The newest instant is the
+    /// stamp of the capture's frame of the camera, or the capture's own stamp
+    /// for a camera it has no frame of. A frame nearest several instants goes
+    /// once.
+    fn pick(
+        self,
+        earlier: &[CapturedFrame],
+        capture: &Capture,
+        last_sent: &HashMap<String, i64>,
+    ) -> Vec<bool> {
+        let mut chosen = vec![false; earlier.len()];
+        let tracks: BTreeSet<&str> = capture
+            .frames()
+            .iter()
+            .chain(earlier)
+            .map(|f| f.track.as_str())
+            .collect();
+        for track in tracks {
+            let own = capture
+                .frames()
+                .iter()
+                .find(|f| f.track == track)
+                .map(|f| f.capture_time_us);
+            let newest_us = own.unwrap_or(capture.capture_time_us());
+            let held = last_sent.get(track).copied();
+            let candidates: Vec<usize> = (0..earlier.len())
+                .filter(|&i| {
+                    let frame = &earlier[i];
+                    frame.track == track
+                        && frame.capture_time_us < newest_us
+                        && held.is_none_or(|h| frame.capture_time_us > h)
+                })
+                .collect();
+            for k in 1..=self.extra {
+                let instant = newest_us.saturating_sub((k as i64).saturating_mul(self.period_us));
+                let distance = |stamp: i64| stamp.abs_diff(instant);
+                let Some(nearest) = candidates
+                    .iter()
+                    .copied()
+                    .min_by_key(|&i| distance(earlier[i].capture_time_us))
+                else {
+                    break;
+                };
+                let theirs = distance(earlier[nearest].capture_time_us);
+                if own.is_none_or(|o| theirs < distance(o))
+                    && held.is_none_or(|h| theirs < distance(h))
+                {
+                    chosen[nearest] = true;
+                }
+            }
+        }
+        chosen
+    }
+}
+
+impl Slot {
+    /// Keeps the frames of `replaced`, a capture dropped from the slot for
+    /// one stamped `newest_us`, while the window is set: in stamp order, and
+    /// no older than the window's span before `newest_us`, nor more than
+    /// [`MAX_EARLIER_FRAMES`].
+    fn keep(&mut self, replaced: Capture, newest_us: i64) {
+        let Some(window) = self.window else {
+            return;
+        };
+        let (frames, _) = replaced.into_parts();
+        self.insert(frames);
+        let oldest_us = newest_us.saturating_sub(window.span_us());
+        self.earlier.retain(|f| f.capture_time_us >= oldest_us);
+    }
+
+    /// Puts `frames` among those kept, in stamp order, after any kept with
+    /// the same stamp, and drops the oldest past [`MAX_EARLIER_FRAMES`].
+    fn insert(&mut self, frames: impl IntoIterator<Item = CapturedFrame>) {
+        for frame in frames {
+            let at = self
+                .earlier
+                .partition_point(|f| f.capture_time_us <= frame.capture_time_us);
+            self.earlier.insert(at, frame);
+        }
+        let over = self.earlier.len().saturating_sub(MAX_EARLIER_FRAMES);
+        self.earlier.drain(..over);
+    }
+}
+
+/// A capture taken from the slot for its step, with the frames kept for the
+/// model's history: those its request carries, and the rest, until the step
+/// was sent or refused.
+struct Taken {
+    capture: Capture,
+    /// The kept frames the request carries, oldest first.
+    earlier: Vec<CapturedFrame>,
+    /// The kept frames it does not, oldest first.
+    passed: Vec<CapturedFrame>,
+    /// [`Slot::clears`] when the capture was taken.
+    clears: u64,
 }
 
 impl Default for Stepper {
@@ -220,22 +423,43 @@ impl Stepper {
         }
     }
 
+    /// Sets the model's history: `history` instants, the capture's own
+    /// included, `period_us` apart, from its `joined` answer.
+    ///
+    /// With a history above 1 and a period, a capture replaced in the slot
+    /// keeps its frames for the next request, which carries those nearest
+    /// the instants of the window ([`stepped`](crate::stepped)). Otherwise, the
+    /// default, a replaced capture is dropped whole, and any frames kept are
+    /// dropped now.
+    pub fn set_history(&self, history: usize, period_us: Option<i64>) {
+        let mut slot = self.shared.slot.lock().unwrap();
+        slot.window = Window::of(history, period_us);
+        if slot.window.is_none() {
+            slot.earlier.clear();
+        }
+    }
+
     /// Puts `capture` in the slot, without waiting, and returns where it
     /// went.
     ///
     /// The slot holds one capture: one already there, not started yet, is
-    /// replaced and dropped, and counted in [`StepStats::replaced`]. The
-    /// capture starts a step once the step in flight, if any, ended.
+    /// replaced and dropped, and counted in [`StepStats::replaced`]; with a
+    /// history set ([`Stepper::set_history`]) its frames are kept for the
+    /// next request. The capture starts a step once the step in flight, if
+    /// any, ended.
     pub fn submit(&self, capture: Capture) -> Slotted {
         let shared = &self.shared;
         shared.submitted.fetch_add(1, Ordering::Relaxed);
+        let newest_us = capture.capture_time_us();
         let mut slot = shared.slot.lock().unwrap();
         let replaced = slot.waiting.replace(capture);
         let slotted = match replaced {
             Some(old) => {
                 shared.replaced.fetch_add(1, Ordering::Relaxed);
+                let replaced_capture_time_us = old.capture_time_us();
+                slot.keep(old, newest_us);
                 Slotted::Replaced {
-                    replaced_capture_time_us: old.capture_time_us(),
+                    replaced_capture_time_us,
                 }
             }
             None if slot.in_flight.is_some() => Slotted::Waiting,
@@ -248,9 +472,16 @@ impl Stepper {
     }
 
     /// Drops the capture waiting in the slot, if any, counted as replaced,
-    /// and returns its stamp. The step in flight is left to end on its own.
+    /// and returns its stamp, with the frames kept for the next request; the
+    /// next request carries the frames since then only. The step in flight
+    /// is left to end on its own.
     pub fn clear(&self) -> Option<i64> {
-        let dropped = self.shared.slot.lock().unwrap().waiting.take();
+        let mut slot = self.shared.slot.lock().unwrap();
+        slot.earlier.clear();
+        slot.last_sent.clear();
+        slot.clears += 1;
+        let dropped = slot.waiting.take();
+        drop(slot);
         let stamp = dropped.as_ref().map(Capture::capture_time_us);
         if stamp.is_some() {
             self.shared.replaced.fetch_add(1, Ordering::Relaxed);
@@ -283,6 +514,7 @@ impl Stepper {
             started: shared.started.load(Ordering::Relaxed),
             completed: shared.completed.load(Ordering::Relaxed),
             failed: shared.failed.load(Ordering::Relaxed),
+            earlier_frames: shared.earlier_frames.load(Ordering::Relaxed),
         }
     }
 }
@@ -292,6 +524,7 @@ impl Drop for Stepper {
         let mut slot = self.shared.slot.lock().unwrap();
         slot.closed = true;
         slot.waiting = None;
+        slot.earlier.clear();
         let drivers = std::mem::take(&mut slot.drivers);
         drop(slot);
         drivers.into_iter().for_each(Waker::wake);
@@ -303,15 +536,54 @@ impl StepDriver {
     /// waits for its result and hands it to `done`, then takes the next, one
     /// step at a time, until the [`Stepper`] is dropped.
     ///
-    /// The capture leaves the slot as its step starts, so the slot is free
-    /// again for the one after it while the step runs. A step that fails does
-    /// not stop the steps: the next capture starts the next step all the
-    /// same.
+    /// The capture leaves the slot as its step starts, with the frames kept
+    /// for the model's history that its request carries, so the slot is free
+    /// again for the one after it while the step runs. Once its frames went
+    /// out, the frames kept before it are dropped and the model holds those
+    /// it sent; a step the sink refused before sending anything puts every
+    /// frame it took back among those kept, for the next request, and leaves
+    /// what the model holds as it was. A step that fails does not stop the
+    /// steps: the next capture starts the next step all the same.
     pub async fn drive(self, sink: &dyn StepSink, mut done: StepDone) {
-        while let Some(capture) = self.next().await {
+        while let Some(taken) = self.next().await {
+            let Taken {
+                capture,
+                earlier,
+                passed,
+                clears,
+            } = taken;
             let capture_time_us = capture.capture_time_us();
             self.shared.started.fetch_add(1, Ordering::Relaxed);
-            let outcome = sink.step(capture).await;
+            let mut sent: HashMap<String, i64> = HashMap::new();
+            for frame in request_frames(&capture, &earlier) {
+                let newest = sent.entry(frame.track.clone()).or_insert(i64::MIN);
+                *newest = (*newest).max(frame.capture_time_us);
+            }
+            let attempt = sink.step(capture, &earlier);
+            {
+                let mut slot = self.shared.slot.lock().unwrap();
+                // A clear since the capture was taken started over: nothing
+                // from before it is kept, nor held by the model.
+                let cleared = slot.clears != clears;
+                match &attempt {
+                    StepAttempt::Refused(_) if !cleared && slot.window.is_some() => {
+                        slot.insert(earlier.into_iter().chain(passed));
+                    }
+                    StepAttempt::Refused(_) => {}
+                    StepAttempt::Sent(_) => {
+                        self.shared
+                            .earlier_frames
+                            .fetch_add(earlier.len() as u64, Ordering::Relaxed);
+                        if !cleared {
+                            slot.last_sent.extend(sent);
+                        }
+                    }
+                }
+            }
+            let outcome = match attempt {
+                StepAttempt::Refused(error) => Err(error),
+                StepAttempt::Sent(result) => result.await,
+            };
             let counter = match &outcome {
                 Ok(_) => &self.shared.completed,
                 Err(_) => &self.shared.failed,
@@ -329,9 +601,10 @@ impl StepDriver {
         }
     }
 
-    /// Waits for a capture in the slot, takes it and marks its step in
-    /// flight; `None` once the stepper is dropped.
-    async fn next(&self) -> Option<Capture> {
+    /// Waits for a capture in the slot, takes it with the frames kept for
+    /// its request, and marks its step in flight; `None` once the stepper is
+    /// dropped.
+    async fn next(&self) -> Option<Taken> {
         poll_fn(|cx| {
             let mut slot = self.shared.slot.lock().unwrap();
             if slot.closed {
@@ -343,7 +616,21 @@ impl StepDriver {
             match slot.waiting.take_if(|_| free) {
                 Some(capture) => {
                     slot.in_flight = Some(capture.capture_time_us());
-                    Poll::Ready(Some(capture))
+                    let kept = std::mem::take(&mut slot.earlier);
+                    let chosen = match slot.window {
+                        Some(window) => window.pick(&kept, &capture, &slot.last_sent),
+                        None => vec![false; kept.len()],
+                    };
+                    let (earlier, passed): (Vec<_>, Vec<_>) = kept
+                        .into_iter()
+                        .zip(chosen)
+                        .partition(|(_, chosen)| *chosen);
+                    Poll::Ready(Some(Taken {
+                        capture,
+                        earlier: earlier.into_iter().map(|(frame, _)| frame).collect(),
+                        passed: passed.into_iter().map(|(frame, _)| frame).collect(),
+                        clears: slot.clears,
+                    }))
                 }
                 None => {
                     slot.drivers.push(cx.waker().clone());
@@ -358,6 +645,14 @@ impl StepDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_looks_back_no_further_than_the_frames_kept() {
+        let window = Window::of(usize::MAX, Some(10_000)).unwrap();
+        assert_eq!(window.extra, MAX_EARLIER_FRAMES);
+        assert_eq!(Window::of(3, Some(10_000)).unwrap().extra, 2);
+        assert_eq!(Window::of(1, Some(10_000)), None);
+    }
 
     #[test]
     fn the_state_goes_as_an_observe_call_with_the_capture_stamp() {
@@ -386,5 +681,122 @@ mod tests {
         assert_eq!(stepper.clear(), Some(2));
         assert_eq!(stepper.waiting(), None);
         assert_eq!(stepper.stats().replaced, 2);
+    }
+
+    fn frame(track: &str, capture_time_us: i64) -> CapturedFrame {
+        CapturedFrame {
+            track: track.into(),
+            width: 1,
+            height: 1,
+            format: crate::capture::PixelFormat::Rgb8,
+            data: vec![0, 0, 0],
+            capture_time_us,
+        }
+    }
+
+    fn stamps(frames: &[CapturedFrame]) -> Vec<(String, i64)> {
+        frames
+            .iter()
+            .map(|f| (f.track.clone(), f.capture_time_us))
+            .collect()
+    }
+
+    /// The frames of `earlier` that `window` picks for `capture`.
+    fn picked(
+        window: Window,
+        earlier: &[CapturedFrame],
+        capture: &Capture,
+        last_sent: &HashMap<String, i64>,
+    ) -> Vec<CapturedFrame> {
+        let chosen = window.pick(earlier, capture, last_sent);
+        earlier
+            .iter()
+            .zip(chosen)
+            .filter(|(_, chosen)| *chosen)
+            .map(|(frame, _)| frame.clone())
+            .collect()
+    }
+
+    fn scene_at(stamp: i64) -> Capture {
+        let mut capture = Capture::at(stamp).unwrap();
+        capture
+            .frame("scene", crate::capture::Image::rgb8(1, 1, &[0, 0, 0]))
+            .unwrap();
+        capture
+    }
+
+    #[test]
+    fn no_window_without_a_history_above_1_and_a_period() {
+        assert_eq!(Window::of(1, Some(100)), None);
+        assert_eq!(Window::of(4, None), None);
+        assert_eq!(Window::of(4, Some(0)), None);
+        assert_eq!(
+            Window::of(4, Some(100)),
+            Some(Window {
+                extra: 3,
+                period_us: 100
+            })
+        );
+    }
+
+    #[test]
+    fn each_instant_takes_the_nearest_frame_once() {
+        let window = Window::of(4, Some(100)).unwrap();
+        // Frames every 30 us since 100; the capture at 400 has instants at
+        // 300, 200 and 100.
+        let earlier: Vec<_> = (0..10).map(|i| frame("scene", 100 + 30 * i)).collect();
+        let picked = picked(window, &earlier, &scene_at(400), &HashMap::new());
+        assert_eq!(
+            stamps(&picked),
+            [
+                ("scene".into(), 100),
+                ("scene".into(), 190),
+                ("scene".into(), 310)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_the_model_holds_nearer_is_not_sent_again() {
+        let window = Window::of(4, Some(100)).unwrap();
+        // The last request carried 210, nearer the instants at 200 and 100
+        // than any frame since; 290 is the one nearest 300.
+        let earlier = vec![
+            frame("scene", 250),
+            frame("scene", 290),
+            frame("scene", 390),
+        ];
+        let last_sent = HashMap::from([("scene".to_string(), 210)]);
+        let picked = picked(window, &earlier, &scene_at(400), &last_sent);
+        assert_eq!(stamps(&picked), [("scene".into(), 290)]);
+    }
+
+    #[test]
+    fn kept_frames_stay_in_order_within_the_span_and_the_cap() {
+        let mut slot = Slot {
+            window: Window::of(2, Some(100)),
+            ..Slot::default()
+        };
+        slot.keep(scene_at(30), 300);
+        slot.keep(scene_at(150), 300);
+        slot.keep(scene_at(120), 300);
+        // The span is two periods: 30 is too old for 300.
+        assert_eq!(
+            stamps(&slot.earlier),
+            [("scene".into(), 120), ("scene".into(), 150)]
+        );
+        let mut slot = Slot {
+            window: Window::of(2, Some(i64::MAX / 4)),
+            ..Slot::default()
+        };
+        for stamp in 1..=(MAX_EARLIER_FRAMES as i64 + 2) {
+            slot.keep(scene_at(stamp), stamp + 1);
+        }
+        assert_eq!(slot.earlier.len(), MAX_EARLIER_FRAMES);
+        assert_eq!(slot.earlier[0].capture_time_us, 3);
+        // Without a window nothing is kept.
+        let mut slot = Slot::default();
+        slot.keep(scene_at(1), 2);
+        assert!(slot.earlier.is_empty());
     }
 }

@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::oneshot;
-use futures::future::BoxFuture;
 use reactor_core::error::CoreError;
 use reactor_core::step::StepOutput;
-use reactor_robot::{Capture, Image, Slotted, StepDone, StepSink, StepStats, Stepper};
+use reactor_robot::{
+    Capture, CapturedFrame, Image, Slotted, StepAttempt, StepDone, StepSink, StepStats, Stepper,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -61,7 +62,9 @@ impl HeldSteps {
 }
 
 impl StepSink for HeldSteps {
-    fn step(&self, capture: Capture) -> BoxFuture<'static, Result<StepOutput, CoreError>> {
+    fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt {
+        // No history is set: a replaced capture leaves no frame behind.
+        assert!(earlier.is_empty());
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_in_flight.fetch_max(now, Ordering::SeqCst);
         let (release, released) = oneshot::channel();
@@ -77,11 +80,11 @@ impl StepSink for HeldSteps {
         };
         self.sent.send(request).unwrap();
         let in_flight = Arc::clone(&self.in_flight);
-        Box::pin(async move {
+        StepAttempt::Sent(Box::pin(async move {
             let outcome = released.await.unwrap_or(Err(CoreError::Aborted));
             in_flight.fetch_sub(1, Ordering::SeqCst);
             outcome
-        })
+        }))
     }
 }
 
@@ -193,6 +196,7 @@ async fn at_most_one_step_in_flight_and_one_capture_waiting_the_newest() {
             started: 2,
             completed: 2,
             failed: 0,
+            earlier_frames: 0,
         }
     );
 }
