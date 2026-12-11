@@ -14,19 +14,27 @@
 //! [`Operator::on_frame`], under the robot's name for the camera and with the
 //! stamp of the capture each one shows, which the model sends in each view
 //! frame's metadata, `{"capture_time_us": ...}`.
+//!
+//! The model's actions reach the callback set with [`Operator::on_actions`],
+//! each joined to the frames of the capture its step observed, as
+//! [`join`](crate::join) describes.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex as SyncMutex};
 use std::thread;
 
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::executor::block_on;
 use futures::lock::Mutex;
+use futures::StreamExt;
 use reactor_core::error::CoreError;
+use reactor_core::events::ReactorEvent;
 use reactor_core::protocol::session::{TrackCapability, TrackDirection, TrackKind};
 use reactor_core::reactor::{ConnectOptions, Reactor, ReactorDeps, ReactorOptions};
 use reactor_core::state::ReactorStatus;
-use serde_json::Value;
 
-use crate::actions::as_integer;
+use crate::actions::{as_integer, PolicyMessage};
+use crate::join::{join, FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US};
 
 /// How many frames wait for the operator's callback. When one more arrives,
 /// the oldest waiting is dropped.
@@ -38,6 +46,10 @@ pub const FRAME_DELIVERY_BYTES: usize = 128 * 1024 * 1024;
 
 /// The key of the capture stamp in the metadata of a view frame.
 pub const VIEW_STAMP_KEY: &str = "capture_time_us";
+
+/// How many joined actions wait for the operator's callback. When one more
+/// arrives, the oldest waiting is dropped.
+pub const ACTIONS_DELIVERY_QUEUE: usize = 64;
 
 /// The suffix of the output on which a model shows one of its cameras.
 pub const VIEW_SUFFIX: &str = "_view";
@@ -96,6 +108,9 @@ pub struct ViewFrame {
 /// the frame.
 pub type FrameCallback = Arc<dyn Fn(&str, ViewFrame) + Send + Sync + 'static>;
 
+/// The callback the joined actions are handed to.
+pub type JoinedActionsCallback = Arc<dyn Fn(JoinedActions) + Send + Sync + 'static>;
+
 /// The configuration of an [`Operator`].
 ///
 /// Built with [`OperatorConfig::new`], then adjusted with the `with_*`
@@ -109,6 +124,10 @@ pub struct OperatorConfig {
     pub session_id: String,
     /// Talk to a local runtime's HTTP API instead of the coordinator.
     pub local: bool,
+    /// How far back, in microseconds of capture time, the frames of each
+    /// watched view are kept to join actions to. Defaults to
+    /// [`DEFAULT_FRAME_WINDOW_US`].
+    pub frame_window_us: i64,
 }
 
 impl OperatorConfig {
@@ -119,7 +138,16 @@ impl OperatorConfig {
             api_url: api_url.into(),
             session_id: session_id.into(),
             local: false,
+            frame_window_us: DEFAULT_FRAME_WINDOW_US,
         }
+    }
+
+    /// Keeps the frames of each watched view for `window_us` microseconds of
+    /// capture time, to join actions to. An action whose capture is older than
+    /// that, next to the newest frame of a view, finds no frame there.
+    pub fn with_frame_window_us(mut self, window_us: i64) -> Self {
+        self.frame_window_us = window_us;
+        self
     }
 
     /// Talks to a local runtime (`true`) or to the coordinator (`false`).
@@ -166,7 +194,7 @@ impl Operator {
     /// [`std::thread::spawn`] does.
     pub fn new(deps: ReactorDeps, config: OperatorConfig) -> Self {
         let reactor = Arc::new(Reactor::new(deps, config.reactor_options()));
-        let frames = Frames::start();
+        let frames = Frames::start(reactor.subscribe(), config.frame_window_us);
         Self {
             reactor,
             config,
@@ -296,7 +324,37 @@ impl Operator {
     /// The callback may be set before [`Operator::connect`], and stays set
     /// across connections.
     pub fn on_frame(&self, callback: impl Fn(&str, ViewFrame) + Send + Sync + 'static) {
-        *self.frames.delivery.callback.lock().unwrap() = Some(Arc::new(callback));
+        self.frames
+            .delivery
+            .set(Arc::new(move |(track, frame): (String, ViewFrame)| {
+                callback(&track, frame)
+            }));
+    }
+
+    /// Sets the callback that receives the model's actions, each joined to
+    /// the frames of the capture its step observed, replacing the one set
+    /// before.
+    ///
+    /// For each watched camera's view, the frame stamped with the actions'
+    /// `capture_time_us` is looked up among the recent frames of that view,
+    /// those of the last [`OperatorConfig::frame_window_us`] of capture time:
+    /// found, it is in [`JoinedActions::frames`] under the camera's name;
+    /// lost, never arrived, unstamped or too old, the camera is in
+    /// [`JoinedActions::missing`]. The frames of a view are those handed to
+    /// [`Operator::on_frame`] by the time the actions arrive. Outputs that are
+    /// no camera's view are not joined.
+    ///
+    /// Every `actions` message is handed over, in the order they arrived; a
+    /// malformed one, and every `actions_failed`, are logged and not handed
+    /// on. The callback runs on one thread of the SDK, never the caller's, one
+    /// call at a time. Up to [`ACTIONS_DELIVERY_QUEUE`] actions wait for it,
+    /// and actions joined while that many wait drop the oldest of them.
+    /// Actions joined while no callback is set are dropped.
+    ///
+    /// The callback may be set before [`Operator::connect`], and stays set
+    /// across connections.
+    pub fn on_actions(&self, callback: impl Fn(JoinedActions) + Send + Sync + 'static) {
+        self.frames.actions.set(Arc::new(callback));
     }
 
     /// Hands the operator a frame its transport decoded on the output
@@ -346,76 +404,171 @@ impl Operator {
 impl Drop for Operator {
     fn drop(&mut self) {
         self.frames.delivery.close();
+        self.frames.actions.close();
     }
 }
 
-/// The frames of an operator's watched outputs, queued for the callback.
+/// The frames of an operator's watched outputs: matched to their stamps, then
+/// queued for the callback.
 struct Frames {
     watching: SyncMutex<Watching>,
-    delivery: Arc<FrameDelivery>,
+    /// How far back the frames of each view are kept, in microseconds of
+    /// capture time.
+    window_us: i64,
+    delivery: Arc<Delivery<(String, ViewFrame)>>,
+    actions: Arc<Delivery<JoinedActions>>,
 }
 
 /// What the operator watches, as the frames see it.
 #[derive(Default)]
 struct Watching {
-    /// Each watched view's camera, by the view's output.
-    views: HashMap<String, String>,
+    /// Each watched view by its output.
+    views: HashMap<String, View>,
     /// The watched outputs that are no camera's view.
     outputs: Vec<String>,
+    /// The step of the newest actions joined, to tell a session that started
+    /// over, whose steps count from 0 again.
+    last_step: Option<u64>,
+}
+
+/// One watched camera's view, and its recent frames.
+struct View {
+    camera: String,
+    ring: FrameRing<ViewFrame>,
+}
+
+impl View {
+    /// Keeps `frame` in the ring when it has a stamp, and hands it, with the
+    /// camera, to `delivery`.
+    fn arrived(&mut self, frame: ViewFrame, delivery: &Delivery<(String, ViewFrame)>) {
+        if let Some(stamp) = frame.capture_time_us {
+            self.ring.push(stamp, frame.clone());
+        }
+        delivery.push((self.camera.clone(), frame));
+    }
 }
 
 impl Frames {
-    /// Starts the thread that calls the callback.
-    fn start() -> Arc<Frames> {
-        Arc::new(Frames {
+    /// Starts the thread that reads the model's actions from `events`, a
+    /// subscription to the core client, and the ones that call the callbacks.
+    fn start(events: UnboundedReceiver<ReactorEvent>, window_us: i64) -> Arc<Frames> {
+        let frames = Arc::new(Frames {
             watching: SyncMutex::default(),
-            delivery: FrameDelivery::start(),
-        })
+            window_us,
+            delivery: Delivery::start(
+                "reactor-operator-frames",
+                FRAME_DELIVERY_QUEUE,
+                FRAME_DELIVERY_BYTES,
+                |(_, frame)| frame.data.len(),
+            ),
+            actions: Delivery::start(
+                "reactor-operator-actions",
+                ACTIONS_DELIVERY_QUEUE,
+                usize::MAX,
+                |_| 0,
+            ),
+        });
+        let reader = Arc::clone(&frames);
+        thread::Builder::new()
+            .name("reactor-operator-messages".into())
+            .spawn(move || reader.read_messages(events))
+            .expect("failed to start the operator's messages thread");
+        frames
     }
 
     /// Delivers the frames of `watched`, out of the model's `tracks`, from now
-    /// on. Frames already queued for an output no longer watched are dropped.
+    /// on. A view watched before keeps its frames; any other starts anew. Frames already queued for an output no longer watched are
+    /// dropped.
     fn watch(&self, tracks: &[TrackCapability], watched: &[String]) {
         let mut watching = self.watching.lock().unwrap();
-        watching.views.clear();
-        watching.outputs.clear();
+        let mut views = std::mem::take(&mut watching.views);
+        let mut outputs = Vec::new();
         for output in watched {
             match camera_of_view(tracks, output) {
                 Some(camera) => {
-                    watching.views.insert(output.clone(), camera);
+                    let view = views.remove(output).unwrap_or_else(|| View {
+                        camera,
+                        ring: FrameRing::new(self.window_us),
+                    });
+                    watching.views.insert(output.clone(), view);
                 }
-                None => watching.outputs.push(output.clone()),
+                None => outputs.push(output.clone()),
             }
         }
+        watching.outputs = outputs;
         let delivered: Vec<&str> = watching
             .views
             .values()
-            .map(String::as_str)
+            .map(|view| view.camera.as_str())
             .chain(watching.outputs.iter().map(String::as_str))
             .collect();
-        self.delivery.retain(&delivered);
+        self.delivery
+            .retain(|(track, _)| delivered.contains(&track.as_str()));
     }
 
     /// A frame of `output`, as the transport decoded it, with its metadata.
     fn receive(&self, output: &str, mut frame: ViewFrame, metadata: &[u8]) {
-        let watching = self.watching.lock().unwrap();
-        if let Some(camera) = watching.views.get(output) {
+        let mut watching = self.watching.lock().unwrap();
+        if let Some(view) = watching.views.get_mut(output) {
             frame.capture_time_us = view_stamp(metadata);
-            self.delivery.push(camera.clone(), frame);
+            view.arrived(frame, &self.delivery);
         } else if watching.outputs.iter().any(|o| o == output) {
-            self.delivery.push(output.to_string(), frame);
+            self.delivery.push((output.to_string(), frame));
         }
     }
-}
 
-/// The capture stamp a view frame's metadata carries, if it is a JSON object
-/// with an integer `capture_time_us`.
-fn view_stamp(metadata: &[u8]) -> Option<i64> {
-    if metadata.is_empty() {
-        return None;
+    /// The messages thread: one event at a time, until the core client is
+    /// gone.
+    fn read_messages(&self, mut events: UnboundedReceiver<ReactorEvent>) {
+        while let Some(event) = block_on(events.next()) {
+            let ReactorEvent::Message(message) = event else {
+                continue;
+            };
+            match PolicyMessage::parse(&message) {
+                None => {}
+                Some(Ok(PolicyMessage::Actions(actions))) => {
+                    let joined = self.join(actions);
+                    self.actions.push(joined);
+                }
+                Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(
+                    "the policy failed on step {} (capture {} us): {}",
+                    failed.step,
+                    failed.capture_time_us,
+                    failed.reason
+                ),
+                Some(Err(error)) => log::warn!("refused a message from the policy: {error}"),
+            }
+        }
     }
-    let value: Value = serde_json::from_slice(metadata).ok()?;
-    value.get(VIEW_STAMP_KEY).and_then(as_integer)
+
+    /// `actions`, with the frames of its observation out of each watched
+    /// view's ring.
+    ///
+    /// A session that started over numbers its steps from 0 again and stamps
+    /// its captures anew: actions whose step is not past the newest joined
+    /// drop every view's frames first, so none of the session before joins
+    /// them.
+    fn join(&self, actions: crate::actions::Actions) -> JoinedActions {
+        let mut watching = self.watching.lock().unwrap();
+        if watching.last_step.is_some_and(|last| actions.step <= last) {
+            for view in watching.views.values_mut() {
+                view.ring.clear();
+            }
+        }
+        watching.last_step = Some(actions.step);
+        let (frames, missing) = join(
+            actions.capture_time_us,
+            watching
+                .views
+                .values()
+                .map(|view| (view.camera.as_str(), &view.ring)),
+        );
+        JoinedActions {
+            actions,
+            frames,
+            missing,
+        }
+    }
 }
 
 /// The camera whose view `output` is, if it is one: `<camera>_view` for a
@@ -432,38 +585,78 @@ fn camera_of_view(tracks: &[TrackCapability], output: &str) -> Option<String> {
         .then(|| camera.to_string())
 }
 
-/// Hands frames to the operator's callback, on one thread.
-struct FrameDelivery {
-    queue: SyncMutex<DeliveryQueue>,
-    ready: Condvar,
-    callback: SyncMutex<Option<FrameCallback>>,
+/// The capture stamp a view frame's metadata carries, if it is a JSON object
+/// with an integer `capture_time_us`.
+fn view_stamp(metadata: &[u8]) -> Option<i64> {
+    if metadata.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(metadata).ok()?;
+    value.get(VIEW_STAMP_KEY).and_then(as_integer)
 }
 
-#[derive(Default)]
-struct DeliveryQueue {
-    frames: VecDeque<(String, ViewFrame)>,
-    /// The bytes of the frames queued.
+/// A callback a [`Delivery`] hands its items to.
+type DeliveryCallback<T> = Arc<dyn Fn(T) + Send + Sync + 'static>;
+
+/// Hands items to one of the operator's callbacks, on a thread of its own,
+/// in the order they were pushed.
+struct Delivery<T> {
+    queue: SyncMutex<DeliveryQueue<T>>,
+    ready: Condvar,
+    /// The most items waiting; one more drops the oldest.
+    capacity: usize,
+    /// The most bytes of items waiting; past it, the oldest is dropped.
+    max_bytes: usize,
+    /// The bytes of one item, as counted against `max_bytes`.
+    bytes_of: fn(&T) -> usize,
+    callback: SyncMutex<Option<DeliveryCallback<T>>>,
+}
+
+struct DeliveryQueue<T> {
+    items: VecDeque<T>,
+    /// The bytes of the items queued.
     bytes: usize,
     closed: bool,
 }
 
-impl FrameDelivery {
-    fn start() -> Arc<FrameDelivery> {
-        let delivery = Arc::new(FrameDelivery {
-            queue: SyncMutex::default(),
+impl<T: Send + 'static> Delivery<T> {
+    /// A delivery with no thread, for [`Delivery::start`] and the tests.
+    fn new(capacity: usize, max_bytes: usize, bytes_of: fn(&T) -> usize) -> Delivery<T> {
+        Delivery {
+            queue: SyncMutex::new(DeliveryQueue {
+                items: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+            }),
             ready: Condvar::new(),
+            capacity,
+            max_bytes,
+            bytes_of,
             callback: SyncMutex::new(None),
-        });
+        }
+    }
+
+    fn start(
+        name: &str,
+        capacity: usize,
+        max_bytes: usize,
+        bytes_of: fn(&T) -> usize,
+    ) -> Arc<Delivery<T>> {
+        let delivery = Arc::new(Delivery::new(capacity, max_bytes, bytes_of));
         let thread = Arc::clone(&delivery);
         thread::Builder::new()
-            .name("reactor-operator-frames".into())
+            .name(name.into())
             .spawn(move || thread.deliver())
-            .expect("failed to start the operator's frames thread");
+            .unwrap_or_else(|e| panic!("failed to start the operator's thread {name}: {e}"));
         delivery
     }
 
-    fn push(&self, track: String, frame: ViewFrame) {
-        // Arrived while no callback is set: dropped, not kept for one set later.
+    fn set(&self, callback: DeliveryCallback<T>) {
+        *self.callback.lock().unwrap() = Some(callback);
+    }
+
+    fn push(&self, item: T) {
+        // Pushed while no callback is set: dropped, not kept for one set later.
         if self.callback.lock().unwrap().is_none() {
             return;
         }
@@ -471,49 +664,43 @@ impl FrameDelivery {
         if queue.closed {
             return;
         }
-        queue.bytes += frame.data.len();
-        queue.frames.push_back((track, frame));
-        while queue.frames.len() > FRAME_DELIVERY_QUEUE
-            || (queue.bytes > FRAME_DELIVERY_BYTES && queue.frames.len() > 1)
+        queue.bytes += (self.bytes_of)(&item);
+        queue.items.push_back(item);
+        while queue.items.len() > self.capacity
+            || (queue.bytes > self.max_bytes && queue.items.len() > 1)
         {
-            let (_, dropped) = queue
-                .frames
-                .pop_front()
-                .expect("more than one frame queued");
-            queue.bytes -= dropped.data.len();
+            let dropped = queue.items.pop_front().expect("more than one item queued");
+            queue.bytes -= (self.bytes_of)(&dropped);
         }
         self.ready.notify_one();
     }
 
-    /// Drops the queued frames of every track not in `tracks`, so an output
-    /// no longer watched delivers nothing more.
-    fn retain(&self, tracks: &[&str]) {
+    /// Drops every queued item `keep` refuses.
+    fn retain(&self, keep: impl Fn(&T) -> bool) {
         let mut queue = self.queue.lock().unwrap();
-        queue
-            .frames
-            .retain(|(track, _)| tracks.contains(&track.as_str()));
-        queue.bytes = queue.frames.iter().map(|(_, f)| f.data.len()).sum();
+        queue.items.retain(keep);
+        queue.bytes = queue.items.iter().map(self.bytes_of).sum();
     }
 
     fn close(&self) {
         let mut queue = self.queue.lock().unwrap();
         queue.closed = true;
-        queue.frames.clear();
+        queue.items.clear();
         queue.bytes = 0;
         self.ready.notify_one();
     }
 
-    /// The frames thread: one frame at a time, until the operator is gone.
+    /// The delivery thread: one item at a time, until the operator is gone.
     fn deliver(&self) {
         loop {
-            let (track, frame) = {
+            let item = {
                 let mut queue = self.queue.lock().unwrap();
                 loop {
                     if queue.closed {
                         return;
                     }
-                    if let Some(next) = queue.frames.pop_front() {
-                        queue.bytes -= next.1.data.len();
+                    if let Some(next) = queue.items.pop_front() {
+                        queue.bytes -= (self.bytes_of)(&next);
                         break next;
                     }
                     queue = self.ready.wait(queue).unwrap();
@@ -522,10 +709,10 @@ impl FrameDelivery {
             // Taken out of the lock, so the callback may set another.
             let current = self.callback.lock().unwrap().clone();
             if let Some(current) = current {
-                // A panic is logged, and the thread goes on with the next frame.
-                let call = std::panic::AssertUnwindSafe(|| current(&track, frame));
+                // A panic is logged, and the thread goes on with the next item.
+                let call = std::panic::AssertUnwindSafe(|| current(item));
                 if std::panic::catch_unwind(call).is_err() {
-                    log::error!("the operator's frame callback panicked; delivery goes on");
+                    log::error!("an operator callback panicked; delivery goes on");
                 }
             }
         }
@@ -598,56 +785,83 @@ mod tests {
         }
     }
 
+    fn frame_delivery() -> Delivery<(String, ViewFrame)> {
+        Delivery::new(8, usize::MAX, |(_, frame)| frame.data.len())
+    }
+
     #[test]
     fn frames_queued_for_an_output_no_longer_watched_are_dropped() {
-        let delivery = FrameDelivery {
-            queue: SyncMutex::default(),
-            ready: Condvar::new(),
-            callback: SyncMutex::new(Some(Arc::new(|_: &str, _: ViewFrame| {}))),
-        };
-        delivery.push("scene".into(), frame());
-        delivery.push("main_video".into(), frame());
-        delivery.push("scene".into(), frame());
+        let delivery = frame_delivery();
+        delivery.set(Arc::new(|_| {}));
+        delivery.push(("scene".into(), frame()));
+        delivery.push(("main_video".into(), frame()));
+        delivery.push(("scene".into(), frame()));
 
-        delivery.retain(&["main_video"]);
+        delivery.retain(|(track, _)| track == "main_video");
 
         let queue = delivery.queue.lock().unwrap();
-        let tracks: Vec<&str> = queue.frames.iter().map(|(t, _)| t.as_str()).collect();
+        let tracks: Vec<&str> = queue.items.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(tracks, ["main_video"]);
+        assert_eq!(queue.bytes, 4);
     }
 
     #[test]
     fn frames_matched_while_no_callback_is_set_never_reach_one_set_later() {
-        let delivery = FrameDelivery {
-            queue: SyncMutex::default(),
-            ready: Condvar::new(),
-            callback: SyncMutex::new(None),
-        };
-        delivery.push("scene".into(), frame());
-        *delivery.callback.lock().unwrap() = Some(Arc::new(|_: &str, _: ViewFrame| {}));
+        let delivery = frame_delivery();
+        delivery.push(("scene".into(), frame()));
+        delivery.set(Arc::new(|_| {}));
 
-        assert!(delivery.queue.lock().unwrap().frames.is_empty());
+        assert!(delivery.queue.lock().unwrap().items.is_empty());
     }
 
     #[test]
-    fn a_frame_callback_that_panics_never_stops_delivery() {
-        let delivery = FrameDelivery::start();
+    fn frames_past_the_byte_budget_drop_the_oldest_but_keep_the_newest() {
+        let delivery = Delivery::new(8, 6, |(_, frame): &(String, ViewFrame)| frame.data.len());
+        delivery.set(Arc::new(|_| {}));
+        for width in 1..=3 {
+            delivery.push(("scene".into(), ViewFrame { width, ..frame() }));
+        }
+        let big = ViewFrame {
+            width: 4,
+            data: vec![0; 16],
+            ..frame()
+        };
+        delivery.push(("scene".into(), big));
+
+        let queue = delivery.queue.lock().unwrap();
+        let widths: Vec<u32> = queue.items.iter().map(|(_, f)| f.width).collect();
+        assert_eq!(
+            widths,
+            [4],
+            "a frame larger than the budget still waits, alone"
+        );
+        assert_eq!(queue.bytes, 16);
+    }
+
+    #[test]
+    fn a_callback_that_panics_never_stops_delivery() {
+        let delivery = Delivery::start(
+            "test-delivery",
+            8,
+            usize::MAX,
+            |(_, frame): &(String, ViewFrame)| frame.data.len(),
+        );
         let (seen_tx, seen) = std::sync::mpsc::channel();
         let seen_tx = std::sync::Mutex::new(seen_tx);
-        *delivery.callback.lock().unwrap() = Some(Arc::new(move |_: &str, f: ViewFrame| {
+        delivery.set(Arc::new(move |(_, f): (String, ViewFrame)| {
             if f.width == 1 {
                 panic!("the first frame's callback panics");
             }
             seen_tx.lock().unwrap().send(f.width).unwrap();
         }));
-        delivery.push("scene".into(), frame());
-        delivery.push(
+        delivery.push(("scene".into(), frame()));
+        delivery.push((
             "scene".into(),
             ViewFrame {
                 width: 2,
                 ..frame()
             },
-        );
+        ));
 
         let wait = std::time::Duration::from_secs(5);
         assert_eq!(seen.recv_timeout(wait).unwrap(), 2);

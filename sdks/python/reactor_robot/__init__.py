@@ -28,11 +28,13 @@ shows: a camera by its name, which resumes the camera's view
 
     op = Operator.connect(session_id, token)
     op.watch(["scene"])
+    async for a in op.actions():  # each step's actions, joined to its frames
+        print(a.step, a.frames.get("scene"), a.missing)
 
 Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
 """
 
-from ._operator import Operator
+from ._operator import Operator, OperatorActions, ViewFrame
 from ._robot import (
     Actions,
     Capture,
@@ -48,6 +50,8 @@ from ._robot import (
 __all__ = [
     "Robot",
     "Operator",
+    "OperatorActions",
+    "ViewFrame",
     "Capture",
     "Actions",
     "now_us",
