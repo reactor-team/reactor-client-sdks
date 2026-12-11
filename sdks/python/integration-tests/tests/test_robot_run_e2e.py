@@ -1,6 +1,6 @@
 """A Python robot built in one call runs its loop and gets actions back.
 
-`reactor_robot.Robot(model, hz=..., cameras={...}, state=..., on_actions=...)`
+`reactor_sdk.robot.Robot(model, hz=..., cameras={...}, state=..., on_actions=...)`
 end to end — real `libreactor_ffi`, real WebRTC — against the reference robot
 policy, `reactor/robot-echo` by default (override with
 `REACTOR_ROBOT_MODEL_NAME`). `run()` connects, ticks at `HZ`, reads the
@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create
 
-from reactor_robot import Actions, Robot, RunStats, UnknownCameraError
+from reactor_sdk.robot import Actions, Robot, RunStats, UnknownCameraError
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_MODEL_NAME", "reactor/robot-echo")
 CAMERA = "scene"

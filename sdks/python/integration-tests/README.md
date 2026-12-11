@@ -77,11 +77,11 @@ REACTOR_LOCAL=true REACTOR_API_URL=http://localhost:8080 REACTOR_MODEL_NAME=my-m
   uv run --group dev pytest integration-tests/tests -v
 ```
 
-`test_robot_streamed_e2e.py` drives `reactor_robot.Robot` instead, against
+`test_robot_streamed_e2e.py` drives `reactor_sdk.robot.Robot` instead, against
 the reference robot policy, `reactor/robot-echo` by default; point it at
 another with `REACTOR_ROBOT_MODEL_NAME`. Its module docstring says what it
 expects the model to return. `test_operator_e2e.py` adds a
-`reactor_robot.Operator` that joins the robot's session and watches its
+`reactor_sdk.robot.Operator` that joins the robot's session and watches its
 camera's view, against the same model, which must show the camera on
 `scene_view`.
 

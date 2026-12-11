@@ -22,7 +22,7 @@ that needs more of a model adds it here.
 
 ## The robot policy
 
-`robot-echo/` is the robot policy the Python suite's `reactor_robot` tests
+`robot-echo/` is the robot policy the Python suite's `reactor_sdk.robot` tests
 run against, a `ReactorRobotApp`. Each step answers its observation with
 what it observed: every action's `extra` holds `skew_us`, the stamp of each
 camera's frame minus the observation's stamp, and `state`, the state it
@@ -54,7 +54,7 @@ REACTOR_API_URL=http://localhost:18080 \
 REACTOR_SECOND_API_URL=http://localhost:18081 \
   mise run test:python:integration-tests
 
-# With the robot policy's runtimes too, for the reactor_robot tests:
+# With the robot policy's runtimes too, for the reactor_sdk.robot tests:
 ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084 history:18085" mise run integration:runtime:start
 REACTOR_LOCAL=true \
 REACTOR_API_URL=http://localhost:18080 \

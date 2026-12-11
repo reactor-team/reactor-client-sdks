@@ -17,8 +17,8 @@ from typing import Any
 
 import pytest
 
-from reactor_robot import Robot
 from reactor_sdk import Reactor, _ffi, client
+from reactor_sdk.robot import Robot
 
 
 @pytest.fixture(autouse=True, scope="session")

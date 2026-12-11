@@ -22,7 +22,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from reactor_robot import (
+from reactor_sdk import _ffi
+from reactor_sdk.robot import (
     Actions,
     InvalidArgumentError,
     NotConnectedError,
@@ -32,8 +33,7 @@ from reactor_robot import (
     RunStats,
     UnknownCameraError,
 )
-from reactor_robot import _robot as robot_module
-from reactor_sdk import _ffi
+from reactor_sdk.robot import _robot as robot_module
 
 MODEL_CAMERAS = ["scene", "wrist"]
 

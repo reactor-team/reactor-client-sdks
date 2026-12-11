@@ -1,6 +1,6 @@
 """The managed loop survives a lost connection: run, execute and on_hold.
 
-`reactor_robot.Robot` with `run()`, `execute` and `on_hold` end to end — real
+`reactor_sdk.robot.Robot` with `run()`, `execute` and `on_hold` end to end — real
 `libreactor_ffi`, real WebRTC — against the variant of the reference robot
 policy that waits for the robot to play each chunk before it steps again
 (``trigger = "executed"``), `reactor/robot-echo-executed` by default
@@ -44,7 +44,7 @@ from conftest import (
     wait_until,
 )
 
-from reactor_robot import ActionRow, Actions, ConnectionEvent, Hold, Robot, RunStats
+from reactor_sdk.robot import ActionRow, Actions, ConnectionEvent, Hold, Robot, RunStats
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_EXECUTED_MODEL_NAME", "reactor/robot-echo-executed")
 DROP_COMMAND = "drop_robot_connection"

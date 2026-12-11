@@ -389,7 +389,7 @@ jobs:
       # integration-tests/echo (the SDK's local mode); see
       # integration-tests/README.md. No secret, no Reactor environment.
       # Plus one runtime per variant of integration-tests/robot-echo, the
-      # robot policy the reactor_robot tests run against.
+      # robot policy the reactor_sdk.robot tests run against.
       - name: Start the local runtimes
         env:
           ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085

@@ -23,7 +23,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from reactor_robot import (
+from reactor_sdk import _ffi
+from reactor_sdk.robot import (
     Actions,
     CaptureFailedError,
     CaptureOtherEpisodeError,
@@ -33,7 +34,6 @@ from reactor_robot import (
     Robot,
     UnknownCameraError,
 )
-from reactor_sdk import _ffi
 
 
 def _value(arg: Any) -> Any:

@@ -6,7 +6,7 @@ Every observation is a capture with one stamp, read once from the robot's
 clock; the model pairs frames and state by it, and every `Actions` names the
 stamp of the capture it answers. Example::
 
-    from reactor_robot import Robot
+    from reactor_sdk.robot import Robot
 
     with Robot("my-policy", api_key="...") as robot:
         robot.on_actions(lambda a: print(a.step, a.capture_time_us, a.chunk[0]))
@@ -68,7 +68,7 @@ An `Operator` joins the session a robot started and watches what the model
 shows: a camera by its name, which resumes the camera's view
 (``<camera>_view``), or any other output. Everything else stays paused::
 
-    from reactor_robot import Operator
+    from reactor_sdk.robot import Operator
 
     op = Operator.connect(session_id, token)
     op.watch(["scene"])

@@ -1,6 +1,6 @@
 """One robot script, the same assertions, in streamed and in stepped mode.
 
-`reactor_robot.Robot` end to end — real `libreactor_ffi`, real WebRTC —
+`reactor_sdk.robot.Robot` end to end — real `libreactor_ffi`, real WebRTC —
 against the reference robot policy, which must run both streamed and stepped
 sessions. CI runs it against a local runtime serving
 `integration-tests/robot-echo` (`REACTOR_ROBOT_API_URL`, the runtime version
@@ -39,7 +39,7 @@ from typing import Any, Literal
 import pytest
 from conftest import API_KEY, LOCAL, ROBOT_API_URL, pace_session_create, wait_until
 
-from reactor_robot import Actions, Robot
+from reactor_sdk.robot import Actions, Robot
 
 MODEL_NAME = os.environ.get("REACTOR_ROBOT_MODEL_NAME", "reactor/robot-echo")
 CAMERA = "scene"
