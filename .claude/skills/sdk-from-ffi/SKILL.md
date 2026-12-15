@@ -678,7 +678,7 @@ copy one of the existing per-SDK jobs, and point its API check at that SDK's own
 `release-<lang>.yml` release-job name (read it off that file — don't assume it matches another
 SDK's).
 
-**Both a real release and a failed endurance run post to Slack's `#sdk-releases` (REA-5887) —
+**Both a real release and a failed endurance run post to Slack's `#sdk-releases` —
 wire a new binding into both.** `notify-slack-on-release.yml` mirrors
 `endurance-tests-on-release.yml`'s own shape (same `workflow_run` trigger on `"Release <Lang>
 SDK"`, same "check the specific completed run's own publish step/job via `gh api`" technique,
