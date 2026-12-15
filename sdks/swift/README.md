@@ -296,11 +296,12 @@ cannot tell them apart:
 | `REACTOR_SWIFT_DEV=1` | the crate's header, linking a cargo build. `scripts/swift.sh` sets it, so every `mise run *:swift` is this |
 | neither | the XCFramework a release publishes — the only shape that works for an app |
 
-The third has no URL yet: no release exists, and the checksum of an archive has
-to be committed beside the version that produces it. Until then it falls back to
-the development shape rather than failing, so a bare `swift build` and Xcode
-opening this package keep working. Filling in `releasedFFI` is what makes the
-consumer's answer the default.
+The third is `releasedFFI` in `Package.swift`: the URL and checksum of the
+archive the last release published, committed on that release's own pull request
+beside the version that produces it. So with neither variable set, a bare
+`swift build` and Xcode opening this package download and link that release's
+binary, not a build of this checkout. Were `releasedFFI` `nil`, the package
+would fall back to the development shape rather than fail.
 
 | Slice | Architectures | Minimum |
 |---|---|---|

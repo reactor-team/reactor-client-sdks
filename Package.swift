@@ -37,13 +37,14 @@ import PackageDescription
 //                                native library needs a Rust toolchain and a
 //                                libwebrtc download.
 //
-// That last one has no URL yet, because no release exists: the tag namespace and
-// the release workflow arrive with REA-5588, and the checksum of an archive has
-// to be committed alongside the version that produces it. Until then it falls
-// back to the development shape rather than failing, so a bare `swift build` —
-// and Xcode opening this package — keep working exactly as they do today. The day
-// a release is cut, filling in `releasedFFI` makes the consumer's answer the
-// default without anything else here moving.
+// That last one is `releasedFFI` below: the URL and checksum of the archive the
+// last release published. release-swift.yml commits them on each release's own
+// pull request, because the checksum of an archive has to be committed alongside
+// the version that produces it. So with neither variable set, a bare
+// `swift build` and Xcode opening this package download and link that release's
+// binary, not a build of this checkout; REACTOR_SWIFT_DEV=1, which
+// scripts/swift.sh sets, links a cargo build instead. Were `releasedFFI` `nil`,
+// the package would fall back to that development shape rather than fail.
 //
 // A real URL plus a real sha256 checksum cannot fit `.swift-format`'s
 // 100-column limit on one line, and neither token can be wrapped without
