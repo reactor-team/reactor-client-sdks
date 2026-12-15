@@ -457,6 +457,11 @@ case "${1:-}" in
         # target's path, and where build-swift-xcframework.sh leaves it.
         : "${REACTOR_XCFRAMEWORK:=target/xcframework/ReactorFFI.xcframework}"
         : "${SIMULATOR_DESTINATION:=platform=tvOS Simulator,name=Apple TV 4K (3rd generation),OS=latest}"
+        # How long xcodebuild searches for the destination, in seconds. A
+        # hosted CI runner can take longer to list its tvOS simulators than
+        # xcodebuild waits by default: one run found the simulator after
+        # 27 seconds, and the next gave up after 60 with none listed.
+        : "${SIMULATOR_DESTINATION_TIMEOUT:=300}"
         if ! (cd "$REPO_ROOT" && [ -d "$REACTOR_XCFRAMEWORK" ]); then
             echo "swift.sh: no XCFramework at $REACTOR_XCFRAMEWORK." >&2
             echo "  Build it first: mise run build:xcframework:tvos-only" >&2
@@ -473,6 +478,7 @@ case "${1:-}" in
             REACTOR_XCFRAMEWORK="$REACTOR_XCFRAMEWORK" "$xcodebuild_bin" test \
                 -scheme reactor-sdk-Package \
                 -destination "$SIMULATOR_DESTINATION" \
+                -destination-timeout "$SIMULATOR_DESTINATION_TIMEOUT" \
                 -derivedDataPath "$derived_data" \
                 -skip-testing:IntegrationTests \
                 -skip-testing:EnduranceTests \
