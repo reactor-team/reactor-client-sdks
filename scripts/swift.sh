@@ -28,7 +28,7 @@ export REACTOR_SWIFT_DEV=1
 FORMAT_CONFIG="$REPO_ROOT/sdks/swift/.swift-format"
 
 usage() {
-    echo "usage: ${0##*/} <format|lint|build|build-ios|build-tvos|test|integration-tests|integration-tests-ios-simulator|endurance-tests|run <example> [args...]>" >&2
+    echo "usage: ${0##*/} <format|lint|build|build-ios|build-tvos|test|test-tvos-simulator|integration-tests|integration-tests-ios-simulator|endurance-tests|run <example> [args...]>" >&2
     exit 2
 }
 
@@ -281,12 +281,13 @@ case "${1:-}" in
         swift_bin="$TOOL"
         resolve_device_sdk appletvos AppleTVOS
         triple="$(device_triple tvOS)"
-        # build-ios's twin, and for tvOS the only compile there is: the
-        # XCFramework's tvOS slice is opt-in, so no other task builds anything
-        # for an Apple TV. Without this, the `os(tvOS)` branches and the
-        # `@available(tvOS, unavailable)` on `Camera` and `Microphone` are
-        # checked by nobody, and the platform Package.swift declares can stop
-        # compiling without a single gate noticing.
+        # build-ios's twin, and for the Swift sources the only tvOS compile
+        # there is: the XCFramework's tvOS slices are the Rust library, and no
+        # other task compiles Swift for an Apple TV. Without this, the
+        # `os(tvOS)` branches and the `@available(tvOS, unavailable)` on
+        # `Camera` and `Microphone` are checked by nobody, and the platform
+        # Package.swift declares can stop compiling without a single gate
+        # noticing.
         build_libraries_for_device "$swift_bin" "$triple" "$DEVICE_SDK"
         ;;
     test)
@@ -431,6 +432,53 @@ case "${1:-}" in
             -xctestrun "$xctestrun" \
             -destination "$SIMULATOR_DESTINATION" \
             -only-testing:IntegrationTests ${serial_flags[@]+"${serial_flags[@]}"}
+        ;;
+    test-tvos-simulator)
+        # The unit suites on a tvOS Simulator destination, through xcodebuild
+        # and Package.swift. Nothing else has SwiftPM pick the XCFramework's
+        # tvOS simulator slice for a destination, link it into the examples
+        # and the test bundles, and run code from it: the XCFramework build
+        # links that slice with the linker directly, and build-tvos compiles
+        # the libraries and links nothing. Needs the XCFramework built first
+        # (`mise run build:xcframework:tvos-only` is enough).
+        #
+        # The unit targets, as in `test` above: IntegrationTests and
+        # EnduranceTests want a live model.
+        #
+        # -ObjC as a build setting, because the unit targets do not declare it
+        # the way IntegrationTests does in Package.swift. Without it a test
+        # bundle that links the tvOS slice crashes on load, on the libwebrtc
+        # category method an app's binary would miss too. `swift test` on a
+        # Mac links the cargo-built library and needs no such flag, so it
+        # stays out of the manifest.
+        resolve_tool xcodebuild
+        xcodebuild_bin="$TOOL"
+        # Relative to the package root, as SwiftPM wants a local binary
+        # target's path, and where build-swift-xcframework.sh leaves it.
+        : "${REACTOR_XCFRAMEWORK:=target/xcframework/ReactorFFI.xcframework}"
+        : "${SIMULATOR_DESTINATION:=platform=tvOS Simulator,name=Apple TV 4K (3rd generation),OS=latest}"
+        if ! (cd "$REPO_ROOT" && [ -d "$REACTOR_XCFRAMEWORK" ]); then
+            echo "swift.sh: no XCFramework at $REACTOR_XCFRAMEWORK." >&2
+            echo "  Build it first: mise run build:xcframework:tvos-only" >&2
+            exit 1
+        fi
+
+        derived_data="$(mktemp -d)"
+        trap 'rm -rf "$derived_data"' EXIT
+
+        (
+            cd "$REPO_ROOT"
+            # $(inherited) is for Xcode to expand, not the shell.
+            # shellcheck disable=SC2016
+            REACTOR_XCFRAMEWORK="$REACTOR_XCFRAMEWORK" "$xcodebuild_bin" test \
+                -scheme reactor-sdk-Package \
+                -destination "$SIMULATOR_DESTINATION" \
+                -derivedDataPath "$derived_data" \
+                -skip-testing:IntegrationTests \
+                -skip-testing:EnduranceTests \
+                -skipMacroValidation \
+                'OTHER_LDFLAGS=$(inherited) -Xlinker -ObjC'
+        )
         ;;
     run)
         # `swift run 01_connect_and_receive` on its own fails with a wall of

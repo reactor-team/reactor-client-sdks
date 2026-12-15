@@ -36,8 +36,8 @@ mise run test:swift:integration-tests:ios-simulator
 The same suite, same source, run through `xcodebuild` against an iOS Simulator destination
 instead of a plain `swift test` — a real, hardware-free check that the iOS slice of the
 XCFramework actually links and behaves like the macOS slice against a live session. This
-target depends on `build:xcframework`, which cross-compiles all four Apple slices (minutes,
-~13 GB of build tree) — see that task's own description.
+target depends on `build:xcframework:ios-simulator-only`, which cross-compiles that one slice
+(about 3 GB of build tree) — see that task's own description.
 
 Two things specific to this path, both found the hard way while wiring it up:
 

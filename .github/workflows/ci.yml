@@ -158,7 +158,7 @@ jobs:
               - 'sdks/swift/**'
               - 'Package.swift'
               - 'scripts/swift.sh'
-            # Narrower than `swift` on purpose: this one builds four Rust target
+            # Narrower than `swift` on purpose: this one builds six Rust target
             # triples, each downloading its own prebuilt libwebrtc. It is worth
             # that for a change to packaging or to the library the package
             # carries, and not worth it for a change to the Swift object model.
@@ -174,12 +174,13 @@ jobs:
 
       # Overrides the raw filter results above with `false` when this push is
       # bot-checksum's own commit — see that step's comment. Done once, here,
-      # rather than in each of the four Swift jobs' own `if:` (swift,
-      # swift-package, and both swift-integration-tests jobs all key off
-      # `needs.changes.outputs.swift`/`swift_package`): a job-by-job repeat of
-      # this condition is a fifth place to keep in sync, and Codex review on
-      # the equivalent release-swift.yml check already flagged how easy a
-      # partial version of this guard is to get wrong.
+      # rather than in each of the five Swift jobs' own `if:` (swift,
+      # swift-package, swift-tvos-simulator and both swift-integration-tests
+      # jobs all key off `needs.changes.outputs.swift`/`swift_package`): a
+      # job-by-job repeat of this condition is one more place each to keep in
+      # sync, and Codex review on the equivalent release-swift.yml check
+      # already flagged how easy a partial version of this guard is to get
+      # wrong.
       - name: Effective swift filters (a bot-checksum-only push never counts)
         id: effective
         run: |
@@ -239,7 +240,7 @@ jobs:
       #
       # Polls instead of failing immediately when the checksum isn't there
       # yet — which it never is on the very first push, since
-      # release-swift.yml's build takes on the order of ten minutes. This
+      # release-swift.yml's build takes a quarter of an hour or more. This
       # is cosmetic, not load-bearing: stage-release's own commit is a new
       # push to this branch, which reruns ci.yml on its own regardless, and
       # that later run is what actually determines whether the PR can
@@ -277,7 +278,7 @@ jobs:
           fi
 
           BRANCH="${{ github.head_ref }}"
-          DEADLINE=$((SECONDS + 1200))   # 20 minutes — build-xcframework alone runs ~10
+          DEADLINE=$((SECONDS + 1800))   # 30 minutes — build-xcframework ran 15 with four targets, and builds six
           while [ "$SECONDS" -lt "$DEADLINE" ]; do
             git fetch origin "$BRANCH"
             if git show "origin/${BRANCH}:Package.swift" \
@@ -1081,7 +1082,7 @@ jobs:
     env:
       # Prunes the one target triple this job builds after copying its
       # archive out — cheap insurance on disk, though with only one slice
-      # (see below) it is no longer the 13-GB-across-4-slices concern
+      # (see below) it is no longer the 14-GB-across-six-targets concern
       # swift-package's own job has.
       REACTOR_XCFRAMEWORK_PRUNE: "1"
     steps:
@@ -1091,7 +1092,7 @@ jobs:
           cache-on-failure: true
           cache-key: ${{ hashFiles('mise.lock') }}
           # Its own key, not swift-package's reactor-swift-xcframework-<hash>:
-          # that job builds all 4 slices, this one only 1 (see below) — sharing
+          # that job builds all six targets, this one only 1 (see below) — sharing
           # a key would mean whichever job's cache save runs last overwrites
           # the other's with a mismatched shape.
           cache-shared-key: reactor-swift-xcframework-ios-sim-${{ hashFiles('mise.lock') }}
@@ -1111,7 +1112,7 @@ jobs:
       # build:xcframework:ios-simulator-only (mise.toml), not the full
       # build:xcframework swift-package uses: this suite only ever runs
       # xcodebuild against a Simulator destination (see swift.sh's own
-      # comment on it), so building the macOS and iOS-device slices too —
+      # comment on it), so building the other four slices too —
       # each its own cargo build plus a multi-GB libwebrtc-prebuilt download —
       # would be pure waste here. One line still does build-then-run, same
       # reasoning as swift-package's own single-line job.
@@ -1135,6 +1136,52 @@ jobs:
           name: swift-integration-tests-ios-simulator-runtime-logs
           path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
+
+  swift-tvos-simulator:
+    name: Swift SDK unit tests (tvOS Simulator, through Package.swift)
+    needs: changes
+    # swift_package as well as swift: this job links what
+    # scripts/build-swift-xcframework.sh builds, and that script is in the
+    # narrower filter alone.
+    if: >-
+      github.event_name == 'push' ||
+      needs.changes.outputs.swift == 'true' ||
+      needs.changes.outputs.swift_package == 'true'
+    runs-on: macos-latest
+    env:
+      # No xcodebuild is a failure here and not a skip, as in the swift job.
+      REACTOR_REQUIRE_SWIFT: "1"
+      # Each tvOS triple's build tree goes once its archive is copied out, and
+      # the copies go once the framework exists.
+      REACTOR_XCFRAMEWORK_PRUNE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-on-failure: true
+          cache-key: ${{ hashFiles('mise.lock') }}
+          # Its own key, for the reason the iOS Simulator job above has one:
+          # this job builds the two tvOS targets and no other.
+          cache-shared-key: reactor-swift-xcframework-tvos-${{ hashFiles('mise.lock') }}
+      - name: Read mise pin
+        shell: bash
+        run: bash .github/scripts/mise-pin.sh >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v4
+        with:
+          version: ${{ env.MISE_VERSION }}
+          sha256: ${{ env.MISE_SHA256 }}
+      # The one place a tvOS slice is linked the way an app links it, and then
+      # run. xcodebuild resolves Package.swift's binary target to the
+      # XCFramework, picks its tvOS simulator slice for the destination, links
+      # the examples and the unit test bundles against it, and runs the unit
+      # suites in a tvOS Simulator. swift-package links that slice with the
+      # linker directly, and the swift job's build:swift:tvos links nothing.
+      #
+      # test:swift:tvos-simulator depends on build:xcframework:tvos-only
+      # (mise.toml), so this one line builds the two tvOS slices and then
+      # tests. No model and no secret: these are the unit suites.
+      - name: Swift SDK unit tests, tvOS Simulator
+        run: mise run test:swift:tvos-simulator
 
   swift:
     name: Swift SDK
@@ -1187,10 +1234,11 @@ jobs:
       # Libraries only and no link step, so it costs a compile rather than an
       # XCFramework build.
       - run: mise run build:swift:ios
-      # The same for tvOS, and the only tvOS compile in this pipeline: the
-      # XCFramework's tvOS slice is opt-in and no job builds it. Without this
-      # step nothing checks the platform Package.swift declares, its `os(tvOS)`
-      # branches, or the `@available(tvOS, unavailable)` devices.
+      # The same for tvOS, and the only tvOS compile of the Swift sources in
+      # this pipeline: the XCFramework job builds the Rust library for tvOS, not
+      # this code. Without this step nothing checks the platform Package.swift
+      # declares, its `os(tvOS)` branches, or the `@available(tvOS,
+      # unavailable)` devices.
       - run: mise run build:swift:tvos
       - run: mise run test:swift
 
@@ -1200,9 +1248,8 @@ jobs:
     if: github.event_name == 'push' || needs.changes.outputs.swift_package == 'true'
     runs-on: macos-latest
     env:
-      # Keep one target triple's build tree at a time. Four of them come to about
-      # 13 GB — the iOS device triple alone is 8 GB — and a macOS runner has
-      # roughly 14 GB free.
+      # Keep one target triple's build tree at a time. Six of them come to about
+      # 14 GB — an iOS one is 3 GB — and a macOS runner has roughly 14 GB free.
       REACTOR_XCFRAMEWORK_PRUNE: "1"
     steps:
       - uses: actions/checkout@v7
@@ -1210,8 +1257,8 @@ jobs:
         with:
           cache-on-failure: true
           cache-key: ${{ hashFiles('mise.lock') }}
-          # Shared with swift-integration-tests-ios-simulator below: both
-          # cross-compile the full four-slice XCFramework, so pooling this
+          # Shared with release-swift.yml's build-xcframework job: both
+          # cross-compile every target of the XCFramework, so pooling this
           # cache is worth far more here than on the plain macOS-host jobs —
           # see the swift job's own comment on cache-shared-key vs cache-key.
           cache-shared-key: reactor-swift-xcframework-${{ hashFiles('mise.lock') }}
@@ -1226,12 +1273,13 @@ jobs:
       # a separate `mise run build:xcframework` line before it would be a second
       # mise invocation rather than a cache hit — the build task declares no
       # sources/outputs, so mise has no freshness rule to skip it with, and all
-      # four slices (minutes, ~13 GB of build tree) would be built twice.
+      # six targets (minutes, ~14 GB of build tree) would be built twice.
       #
-      # So this one line does both: builds every slice, links an iOS dylib
-      # against exactly the framework list Package.swift declares — the only
-      # thing that catches a framework missing from it, since a static library
-      # links nothing and the failure would otherwise land in a consumer's app —
+      # So this one line does both: builds every slice, links the iOS device
+      # slice and both tvOS slices against exactly the framework list
+      # Package.swift declares — the only thing that catches a framework missing
+      # from it, since a static library links nothing and the failure would
+      # otherwise land in a consumer's app —
       # then consumes the result from a throwaway package, moves the tree, and
       # builds and runs again.
       - run: mise run test:swift:package
@@ -1258,6 +1306,7 @@ jobs:
         swift,
         swift-integration-tests,
         swift-integration-tests-ios-simulator,
+        swift-tvos-simulator,
         swift-package,
       ]
     if: always()
@@ -1286,6 +1335,7 @@ jobs:
                    "${{ needs.swift.result }}" \
                    "${{ needs.swift-integration-tests.result }}" \
                    "${{ needs.swift-integration-tests-ios-simulator.result }}" \
+                   "${{ needs['swift-tvos-simulator'].result }}" \
                    "${{ needs['swift-package'].result }}"; do
             if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
               echo "::error::a required job failed ($r)"; exit 1

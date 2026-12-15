@@ -98,8 +98,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # One target triple's build tree at a time — four of them come to about
-  # 13 GB, and a macOS runner has roughly 14 GB free. Same as ci.yml's
+  # One target triple's build tree at a time — six of them come to about
+  # 14 GB, and a macOS runner has roughly 14 GB free. Same as ci.yml's
   # swift-package job.
   REACTOR_XCFRAMEWORK_PRUNE: "1"
 
@@ -291,7 +291,7 @@ jobs:
           cache-on-failure: true
           cache-key: ${{ hashFiles('mise.lock') }}
           # Shared with ci.yml's swift-package job — both cross-compile the
-          # same four slices, and cache-shared-key (not cache-key) is the
+          # same six targets, and cache-shared-key (not cache-key) is the
           # input that actually pools a cache across jobs/workflows.
           cache-shared-key: reactor-swift-xcframework-${{ hashFiles('mise.lock') }}
       - name: Read mise pin
@@ -425,12 +425,13 @@ jobs:
       - name: Unzip the archive this run built
         run: unzip -q target/xcframework/ReactorFFI.xcframework.zip -d target/xcframework/
       # scripts/swift.sh directly, not `mise run test:swift:integration-
-      # tests:ios-simulator`: that task `depends = ["build:xcframework"]` in
-      # mise.toml, and build-swift-xcframework.sh's own first step is
-      # `rm -rf ... "$FRAMEWORK"` — going through mise here would delete the
-      # archive just downloaded and cross-compile a fresh one in its place,
-      # both defeating the point (testing the exact bytes about to ship) and
-      # wasting a full four-slice rebuild this job has no reason to pay for.
+      # tests:ios-simulator`: that task depends on
+      # `build:xcframework:ios-simulator-only` in mise.toml, and
+      # build-swift-xcframework.sh starts with `rm -rf ... "$FRAMEWORK"` —
+      # going through mise here would delete the archive just downloaded and
+      # cross-compile a fresh simulator slice in its place, both defeating the
+      # point (testing the exact bytes about to ship) and paying for a rebuild
+      # this job has no reason to.
       # The script itself needs neither mise nor a Rust toolchain — Xcode's
       # own xcodebuild is all it calls — which is also why this job has
       # neither setup step the adjacent Swift jobs do.
@@ -564,10 +565,10 @@ jobs:
           .package(url: "https://github.com/${{ github.repository }}", from: "${VERSION}")
           \`\`\`
 
-          Ships as an XCFramework (macOS arm64+x86_64, iOS 16+ arm64 device and
-          simulator) resolved automatically by SwiftPM — nothing to install by
-          hand. See \`sdks/swift/README.md\` for the platform table and
-          \`sdks/swift/CHANGELOG.md\` for what changed.
+          Ships as an XCFramework (macOS arm64+x86_64; iOS 16+ and, experimental,
+          tvOS 17+, each arm64 device and simulator) resolved automatically by
+          SwiftPM — nothing to install by hand. See \`sdks/swift/README.md\` for
+          the platform table and \`sdks/swift/CHANGELOG.md\` for what changed.
 
           Checksum: \`${CHECKSUM}\`
           EOF
@@ -720,10 +721,10 @@ jobs:
           .package(url: "https://github.com/${{ github.repository }}", from: "${VERSION}")
           \`\`\`
 
-          Ships as an XCFramework (macOS arm64+x86_64, iOS 16+ arm64 device and
-          simulator) resolved automatically by SwiftPM — nothing to install by
-          hand. See \`sdks/swift/README.md\` for the platform table and
-          \`sdks/swift/CHANGELOG.md\` for what changed.
+          Ships as an XCFramework (macOS arm64+x86_64; iOS 16+ and, experimental,
+          tvOS 17+, each arm64 device and simulator) resolved automatically by
+          SwiftPM — nothing to install by hand. See \`sdks/swift/README.md\` for
+          the platform table and \`sdks/swift/CHANGELOG.md\` for what changed.
 
           Checksum: \`${MAIN_CHECKSUM}\`
           EOF
