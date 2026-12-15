@@ -144,17 +144,16 @@ let package = Package(
             // and a missing one is an undefined-symbol failure in the
             // *consumer's* build, naming a symbol they have never heard of.
             //
-            // `Network` is on the iOS list and **not** in what build.rs emits:
+            // `Network` is on the iOS list because a link found it missing:
             // libwebrtc's RTCNetworkMonitor calls nw_path_monitor_create and
             // friends, and an iOS link without it fails with nine undefined
-            // `_nw_*` symbols. Found by linking, not by reading the list. The
-            // gap is upstream's; declaring it here is what makes this package
-            // usable in the meantime.
+            // `_nw_*` symbols. build.rs did not emit it either at the time; it
+            // has since reactor-webrtc 0.17.1.
             //
-            // scripts/build-swift-xcframework.sh links an iOS cdylib against
-            // exactly this list, so a framework going missing is a failed build
-            // here rather than a failed build in someone's app — and a tvOS one
-            // too when it builds the tvOS slice.
+            // scripts/build-swift-xcframework.sh links the iOS device slice
+            // against exactly this list, so a framework going missing is a
+            // failed build here rather than a failed build in someone's app —
+            // and the tvOS slice too when it builds one.
             //
             // tvOS takes the iOS list: libwebrtc is built for it as an iOS
             // variant (gn's `target_os="ios"`, `target_platform="tvos"`), so it

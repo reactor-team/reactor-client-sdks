@@ -99,7 +99,7 @@ concurrency:
 
 env:
   # One target triple's build tree at a time — four of them come to about
-  # 13 GB, and a macOS runner has roughly 14 GB free. Same as ci.yml's
+  # 9 GB, and a macOS runner has roughly 14 GB free. Same as ci.yml's
   # swift-package job.
   REACTOR_XCFRAMEWORK_PRUNE: "1"
 

@@ -331,11 +331,11 @@ A static library carries none of the flags its own build emitted, so the app
 that links this package is where they have to be declared — and a missing one
 surfaces as undefined symbols in *the consumer's* build.
 
-`Network` is on that list and is **not** among the flags
-`reactor-webrtc-sys`'s `build.rs` emits for iOS: libwebrtc's `RTCNetworkMonitor`
-calls `nw_path_monitor_create` and friends. `build:xcframework` links an iOS
-dylib against exactly the list in the manifest, so a framework going missing
-fails there rather than in someone's app.
+`Network` is on that list because a link found it missing: libwebrtc's
+`RTCNetworkMonitor` calls `nw_path_monitor_create` and friends.
+`build:xcframework` links the iOS device slice against exactly the list the
+manifest gives the `Reactor` target, so a framework going missing fails there
+rather than in someone's app.
 
 **`-ObjC` is not on that list, because it cannot be — and a consumer needs it
 anyway**, on iOS and tvOS alike. Add it to your app's own "Other Linker Flags" in Xcode, or it

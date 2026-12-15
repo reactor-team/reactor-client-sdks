@@ -87,7 +87,7 @@ IOS_SIM_TARGET=aarch64-apple-ios-sim
 TVOS_DEVICE_TARGET=aarch64-apple-tvos
 
 # Matches Package.swift's `.tvOS(.v17)`, which says why it is 17. Not exported
-# here: it is handed to the tvOS slice's own cargo invocations (see
+# here: it is handed to the tvOS slice's own cargo invocation (see
 # build_tvos_slice), so the default run sees exactly the environment it always
 # did.
 TVOS_FLOOR="${TVOS_DEPLOYMENT_TARGET:-17.0}"
@@ -95,7 +95,7 @@ TVOS_FLOOR="${TVOS_DEPLOYMENT_TARGET:-17.0}"
 log() { printf '\n▸ %s\n' "$1"; }
 
 build_slice() {
-    local target="$1" keep="${2:-}"
+    local target="$1"
     log "building libreactor_ffi.a for $target"
     # --crate-type staticlib rather than the manifest's [cdylib, staticlib]: see
     # the header comment. `cargo rustc` is what lets a single crate type be
@@ -105,12 +105,12 @@ build_slice() {
     mkdir -p "$SLICES"
     cp "$REPO_ROOT/target/$target/release/libreactor_ffi.a" "$SLICES/$target.a"
 
-    # Four target triples cost about 13 GB of build tree between them — the iOS
-    # device one alone is 8 GB — and a macOS CI runner has roughly 14 GB free.
-    # Keeping only the archive that was just copied out puts the peak at one
-    # triple instead of four. Off by default, because on a laptop this is a cache
-    # somebody wants to keep.
-    if [ -n "${REACTOR_XCFRAMEWORK_PRUNE:-}" ] && [ -z "$keep" ]; then
+    # Four target triples cost about 9 GB of build tree between them — an iOS
+    # one is 3 GB — and a macOS CI runner has roughly 14 GB free. Keeping only
+    # the archive that was just copied out puts the peak at one triple instead
+    # of four. Off by default, because on a laptop this is a cache somebody
+    # wants to keep.
+    if [ -n "${REACTOR_XCFRAMEWORK_PRUNE:-}" ]; then
         log "pruning target/$target (REACTOR_XCFRAMEWORK_PRUNE)"
         rm -rf "${REPO_ROOT:?}/target/$target"
     fi
@@ -120,68 +120,129 @@ slice_path() {
     echo "$SLICES/$1.a"
 }
 
-# The frameworks Package.swift declares for one platform: the unconditional
-# entries plus the `.when(platforms: [.<platform>])` ones.
+# The frameworks Package.swift declares for one platform on its `Reactor`
+# target: the unconditional entries plus the `.when(platforms: [.<platform>])`
+# ones.
 #
 # Parsed out of the manifest rather than repeated here, because a second copy of
 # this list is a second thing to forget. The manifest is where a consumer's link
 # gets its flags, so the manifest is the list — and
 # `scripts/swift-package-check.sh` reads it from here for the same reason, via
 # the `frameworks` subcommand.
+#
+# That one target's linkerSettings and no other's. It is the target that links
+# the binary, and an app may depend on it alone; ReactorMedia declares
+# frameworks of its own, and counting those here would hide the same ones going
+# missing from this list.
 platform_frameworks() {
-    local platform="$1" line name
+    local platform="$1" line trimmed name where=manifest found=""
     while IFS= read -r line; do
-        case "$line" in
-        *".linkedFramework("*) ;;
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        case "$where" in
+        manifest)
+            if [ "$trimmed" = 'name: "Reactor",' ]; then
+                where=target
+            fi
+            continue
+            ;;
+        target)
+            case "$trimmed" in
+            'linkerSettings: ['*) where=list ;;
+            # The next target began: this one declares no list.
+            '.target('* | .*'Target('*) break ;;
+            esac
+            continue
+            ;;
+        esac
+
+        # In the list, which ends at the first line that opens with `]`.
+        case "$trimmed" in
+        ']'*) break ;;
+        '.linkedFramework('*) ;;
         *) continue ;;
         esac
-        name="${line#*.linkedFramework(\"}"
+        name="${trimmed#.linkedFramework(\"}"
         name="${name%%\"*}"
         # A conditional entry counts only if the condition names this platform.
-        case "$line" in
+        case "$trimmed" in
         *".when("*)
-            case "$line" in
+            case "$trimmed" in
             *".$platform"*) ;;
             *) continue ;;
             esac
             ;;
         esac
         printf '%s\n' "$name"
+        found=1
     done < "$REPO_ROOT/Package.swift"
+
+    if [ -z "$found" ]; then
+        echo "No linkedFramework for $platform in the Reactor target's linkerSettings" >&2
+        echo "in Package.swift: has the target or its list been renamed or moved?" >&2
+        return 1
+    fi
 }
 
-# Link a device dynamic library (iOS, or tvOS) against exactly the frameworks
-# the manifest declares for that platform.
+# Link one slice into a dynamic library against exactly the frameworks the
+# manifest declares for its platform, with every member of the archive loaded.
+# That is stricter than an app's link, which loads the members it refers to and,
+# under -ObjC, those that define a class or a category: a framework only an
+# unreferenced member needs is still asked for here.
 #
 # A static library links nothing, so nothing here would otherwise notice a
 # framework missing from that list — the failure would surface in a consumer's
 # app, naming symbols they have never heard of. This is the cheap way to find out
-# now: if the list is complete, an iOS cdylib links; if it is not, the linker
-# names what is missing.
+# now: if the list is complete, the slice links; if it is not, the linker names
+# what is missing.
+#
+# The linker is run on the archive itself rather than through cargo. A cargo
+# link is also given the frameworks reactor-webrtc-sys's build.rs asks for, and
+# those now cover the manifest's list: a cdylib built by cargo, which is how
+# this check used to run, links with no framework from the manifest at all.
+#
+# The same link refuses an archive whose objects are for another platform,
+# simulator for device included, which a static library takes in silence.
 #
 # It found one already. libwebrtc's RTCNetworkMonitor calls nw_path_monitor_*,
-# and `Network` is absent from what reactor-webrtc-sys's build.rs emits for iOS,
-# so the first iOS link failed with nine undefined `_nw_*` symbols.
+# and `Network` was absent from what reactor-webrtc-sys's build.rs emitted for
+# iOS, so the first iOS link failed with nine undefined `_nw_*` symbols.
 verify_link() {
-    local platform="$1" target="$2"
-    log "verifying the $platform framework list by linking a dylib against it"
+    local target="$1" platform sdk triple
+    case "$target" in
+    "$IOS_DEVICE_TARGET")
+        platform=iOS sdk=iphoneos triple="arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET"
+        ;;
+    "$TVOS_DEVICE_TARGET")
+        platform=tvOS sdk=appletvos triple="arm64-apple-tvos$TVOS_FLOOR"
+        ;;
+    *)
+        echo "verify_link: no SDK is known for $target." >&2
+        exit 1
+        ;;
+    esac
+    log "verifying the $platform framework list by linking the $target slice against it"
 
-    local flags="" framework
+    local sysroot frameworks=() framework
+    sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
     while IFS= read -r framework; do
-        flags="$flags -C link-arg=-framework -C link-arg=$framework"
+        frameworks+=(-framework "$framework")
     done < <(platform_frameworks "$platform")
-    flags="$flags -C link-arg=-lc++"
 
-    if ! (cd "$REPO_ROOT" &&
-        RUSTFLAGS="$flags" cargo rustc -p reactor-ffi --lib --release \
-            --target "$target" --crate-type cdylib); then
+    # `${a[@]+"${a[@]}"}` because bash 3.2 calls an empty array unbound under
+    # `set -u`.
+    if ! xcrun clang -dynamiclib -target "$triple" -isysroot "$sysroot" \
+        -Wl,-all_load "$(slice_path "$target")" \
+        ${frameworks[@]+"${frameworks[@]}"} -lc++ \
+        -o "$STAGING/link-check.dylib"; then
         echo "" >&2
-        echo "The $platform link failed. Either a framework is missing from Package.swift's" >&2
-        echo "linkerSettings — the undefined symbols above say which — or libwebrtc" >&2
-        echo "started needing one it did not need before. Add it to the manifest;" >&2
-        echo "this check reads the list from there." >&2
+        echo "The $target slice does not link against the frameworks Package.swift" >&2
+        echo "declares for $platform. Undefined symbols mean one is missing from its" >&2
+        echo "linkerSettings, or libwebrtc started needing one it did not need before:" >&2
+        echo "add it to the manifest, where this check reads the list. An object file" >&2
+        echo "\"built for\" another platform means the slice holds the wrong libwebrtc." >&2
         exit 1
     fi
+    rm -f "$STAGING/link-check.dylib"
 }
 
 print_summary() {
@@ -220,8 +281,8 @@ MODULEMAP
 
 # Only the iOS Simulator slice — see this script's header comment for who
 # this is for and why. No lipo (one architecture), no macOS/iOS-device
-# builds, no verify_link (that check is about the device slice's own
-# framework list, which this mode never produces).
+# builds, no verify_link (the suite this mode exists for links the slice
+# itself, through the manifest, as soon as it runs).
 build_ios_simulator_only() {
     build_slice "$IOS_SIM_TARGET"
 
@@ -292,11 +353,12 @@ require_libwebrtc() {
     fi
 }
 
-# The tvOS device slice, its framework-list link check, and the guard above.
+# The tvOS device slice, the guard above, and its framework-list link check.
 #
-# A subshell, so that its environment ends with it: TVOS_DEPLOYMENT_TARGET and
-# REACTOR_WEBRTC_LIB_DIR reach this triple's cargo invocations and nothing else.
-# rustc and cc both read TVOS_DEPLOYMENT_TARGET for a tvOS target.
+# The build is in a subshell, so that its environment ends with it:
+# TVOS_DEPLOYMENT_TARGET and REACTOR_WEBRTC_LIB_DIR reach this triple's cargo
+# invocation and nothing else. rustc and cc both read TVOS_DEPLOYMENT_TARGET for
+# a tvOS target.
 build_tvos_slice() {
     local lib_dir="$1"
     (
@@ -304,13 +366,10 @@ build_tvos_slice() {
         if [ -n "$lib_dir" ]; then
             export REACTOR_WEBRTC_LIB_DIR="$lib_dir"
         fi
-        build_slice "$TVOS_DEVICE_TARGET" keep
-        require_libwebrtc "$(slice_path "$TVOS_DEVICE_TARGET")"
-        verify_link tvOS "$TVOS_DEVICE_TARGET"
+        build_slice "$TVOS_DEVICE_TARGET"
     )
-    if [ -n "${REACTOR_XCFRAMEWORK_PRUNE:-}" ]; then
-        rm -rf "${REPO_ROOT:?}/target/$TVOS_DEVICE_TARGET"
-    fi
+    require_libwebrtc "$(slice_path "$TVOS_DEVICE_TARGET")"
+    verify_link "$TVOS_DEVICE_TARGET"
 }
 
 # Only the tvOS device slice: the shape an Apple TV app links, without the
@@ -349,15 +408,8 @@ build_all_slices() {
         build_slice "$target"
     done
 
-    # `keep`, because the check below links a cdylib out of this triple's tree
-    # and so has to run before it is pruned. Passed as an argument rather than as
-    # an environment prefix: whether such a prefix survives a *function* call is
-    # exactly the kind of shell detail that differs between shells.
-    build_slice "$IOS_DEVICE_TARGET" keep
-    verify_link iOS "$IOS_DEVICE_TARGET"
-    if [ -n "${REACTOR_XCFRAMEWORK_PRUNE:-}" ]; then
-        rm -rf "${REPO_ROOT:?}/target/$IOS_DEVICE_TARGET"
-    fi
+    build_slice "$IOS_DEVICE_TARGET"
+    verify_link "$IOS_DEVICE_TARGET"
 
     build_slice "$IOS_SIM_TARGET"
 
