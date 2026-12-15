@@ -104,6 +104,7 @@ build_slice() {
 
     mkdir -p "$SLICES"
     cp "$REPO_ROOT/target/$target/release/libreactor_ffi.a" "$SLICES/$target.a"
+    require_libwebrtc "$SLICES/$target.a" "$target"
 
     # Four target triples cost about 9 GB of build tree between them — an iOS
     # one is 3 GB — and a macOS CI runner has roughly 14 GB free. Keeping only
@@ -113,6 +114,35 @@ build_slice() {
     if [ -n "${REACTOR_XCFRAMEWORK_PRUNE:-}" ]; then
         log "pruning target/$target (REACTOR_XCFRAMEWORK_PRUNE)"
         rm -rf "${REPO_ROOT:?}/target/$target"
+    fi
+}
+
+# reactor-webrtc-sys does not fail when it finds no libwebrtc for a target, or
+# when its download fails: it warns, builds its Rust API alone, and leaves the
+# failure to the final link. A static library has no final link, so the result
+# would be a slice with no WebRTC in it that only a consumer's app would notice.
+# The C++ glue the crate compiles is the tell — it is built only beside a real
+# libwebrtc, and lands in the archive as cc's `<hash>-reactor_webrtc.o`.
+#
+# Every slice is checked: a failed download can leave any of them without one,
+# and this script links only the iOS device slice, and the tvOS one when it
+# builds it.
+#
+# grep without -q: an early exit would SIGPIPE `ar`, and pipefail would then
+# report a match as a failure.
+require_libwebrtc() {
+    local archive="$1" target="$2"
+    if ! ar t "$archive" | grep -- '-reactor_webrtc\.o$' > /dev/null; then
+        echo "" >&2
+        echo "$archive has no libwebrtc in it: reactor-webrtc-sys found none for" >&2
+        echo "$target and built its Rust API alone. It only warns when its download" >&2
+        echo "fails, and cargo shows that warning only when the crate is a path" >&2
+        echo "dependency, so a failed download is the likely cause: run this again." >&2
+        if [ "$target" = "$TVOS_DEVICE_TARGET" ]; then
+            echo "For tvOS it downloads none: point REACTOR_WEBRTC_TVOS_LIB_DIR at a tvOS" >&2
+            echo "webrtc-build output." >&2
+        fi
+        exit 1
     fi
 }
 
@@ -332,28 +362,7 @@ tvos_lib_dir() {
     printf '%s' "$dir"
 }
 
-# reactor-webrtc-sys does not fail when it finds no libwebrtc for a target: it
-# warns, builds its Rust API alone, and leaves the failure to the final link.
-# A static library has no final link, so the result would be a tvOS slice with
-# no WebRTC in it that only a consumer's app would notice. The C++ glue the
-# crate compiles is the tell — it is built only beside a real libwebrtc, and
-# lands in the archive as cc's `<hash>-reactor_webrtc.o`.
-#
-# grep without -q: an early exit would SIGPIPE `ar`, and pipefail would then
-# report a match as a failure.
-require_libwebrtc() {
-    local archive="$1"
-    if ! ar t "$archive" | grep -- '-reactor_webrtc\.o$' > /dev/null; then
-        echo "" >&2
-        echo "$archive has no libwebrtc in it: reactor-webrtc-sys found none for" >&2
-        echo "$TVOS_DEVICE_TARGET and built its Rust API alone (cargo shows that crate's" >&2
-        echo "warning only when it is a path dependency). Point REACTOR_WEBRTC_TVOS_LIB_DIR" >&2
-        echo "at a tvOS webrtc-build output." >&2
-        exit 1
-    fi
-}
-
-# The tvOS device slice, the guard above, and its framework-list link check.
+# The tvOS device slice and its framework-list link check.
 #
 # The build is in a subshell, so that its environment ends with it:
 # TVOS_DEPLOYMENT_TARGET and REACTOR_WEBRTC_LIB_DIR reach this triple's cargo
@@ -368,7 +377,6 @@ build_tvos_slice() {
         fi
         build_slice "$TVOS_DEVICE_TARGET"
     )
-    require_libwebrtc "$(slice_path "$TVOS_DEVICE_TARGET")"
     verify_link "$TVOS_DEVICE_TARGET"
 }
 

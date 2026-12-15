@@ -314,7 +314,7 @@ consumer's answer the default.
 `build:xcframework` leaves it out unless `REACTOR_XCFRAMEWORK_TVOS=1`, and
 `mise run build:xcframework:tvos-only` builds it alone. Either way its libwebrtc
 comes from `REACTOR_WEBRTC_TVOS_LIB_DIR`, a local `webrtc-build` output, and
-the build refuses an archive with no libwebrtc in it. There is no tvOS
+the build refuses any slice with no libwebrtc in it. There is no tvOS
 simulator slice.
 
 **The Intel-Mac simulator is not supported.** `reactor-webrtc-sys` maps
