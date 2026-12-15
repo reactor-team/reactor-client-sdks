@@ -281,12 +281,13 @@ case "${1:-}" in
         swift_bin="$TOOL"
         resolve_device_sdk appletvos AppleTVOS
         triple="$(device_triple tvOS)"
-        # build-ios's twin, and for tvOS the only compile there is: the
-        # XCFramework's tvOS slice is opt-in, so no other task builds anything
-        # for an Apple TV. Without this, the `os(tvOS)` branches and the
-        # `@available(tvOS, unavailable)` on `Camera` and `Microphone` are
-        # checked by nobody, and the platform Package.swift declares can stop
-        # compiling without a single gate noticing.
+        # build-ios's twin, and for the Swift sources the only tvOS compile
+        # there is: the XCFramework's tvOS slices are the Rust library, and no
+        # other task compiles Swift for an Apple TV. Without this, the
+        # `os(tvOS)` branches and the `@available(tvOS, unavailable)` on
+        # `Camera` and `Microphone` are checked by nobody, and the platform
+        # Package.swift declares can stop compiling without a single gate
+        # noticing.
         build_libraries_for_device "$swift_bin" "$triple" "$DEVICE_SDK"
         ;;
     test)

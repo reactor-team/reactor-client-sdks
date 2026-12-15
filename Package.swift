@@ -29,7 +29,7 @@ import PackageDescription
 //                                build:xcframework puts it — already is.
 //   REACTOR_SWIFT_DEV=1          the crate's header, with the library linked from
 //                                a cargo build by scripts/swift.sh. The inner
-//                                loop: waiting for four Rust slices before every
+//                                loop: waiting for six Rust targets before every
 //                                `swift test` is not a loop anyone would use.
 //   neither                      the XCFramework a release publishes, which is
 //                                the only shape that works for an app — there is
@@ -87,9 +87,8 @@ let package = Package(
     // `Camera` and `Microphone`, whose capture classes arrived in 17, are
     // unavailable on tvOS.)
     //
-    // The XCFramework's tvOS slice is opt-in (scripts/build-swift-xcframework.sh)
-    // until a published libwebrtc covers it, so a released archive may carry no
-    // tvOS slice; this line is what lets SwiftPM resolve the package for tvOS.
+    // The XCFramework has a tvOS device slice and a tvOS simulator slice from
+    // the release after 1.8.0, whose archive has neither.
     platforms: [
         .macOS(.v13),
         .iOS(.v16),
@@ -151,9 +150,9 @@ let package = Package(
             // has since reactor-webrtc 0.17.1.
             //
             // scripts/build-swift-xcframework.sh links the iOS device slice
-            // against exactly this list, so a framework going missing is a
-            // failed build here rather than a failed build in someone's app —
-            // and the tvOS slice too when it builds one.
+            // and both tvOS slices against exactly this list, so a framework
+            // going missing is a failed build here rather than a failed build
+            // in someone's app.
             //
             // tvOS takes the iOS list: libwebrtc is built for it as an iOS
             // variant (gn's `target_os="ios"`, `target_platform="tvos"`), so it
