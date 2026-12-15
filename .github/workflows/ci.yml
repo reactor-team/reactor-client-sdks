@@ -158,6 +158,8 @@ jobs:
               - 'sdks/swift/**'
               - 'Package.swift'
               - 'scripts/swift.sh'
+              - 'scripts/check-privacy-manifest.py'
+              - 'scripts/test_check_privacy_manifest.py'
             # Narrower than `swift` on purpose: this one builds six Rust target
             # triples, each downloading its own prebuilt libwebrtc. It is worth
             # that for a change to packaging or to the library the package
@@ -1230,6 +1232,7 @@ jobs:
         run: mise run build:ffi
       - run: mise run lint:swift
       - run: mise run build:swift
+      - run: mise run test:swift:privacy-manifest
       # The only thing in this pipeline that compiles the `#if os(iOS)` code.
       # Libraries only and no link step, so it costs a compile rather than an
       # XCFramework build.

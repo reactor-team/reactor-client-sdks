@@ -351,6 +351,81 @@ package unusable as anyone's dependency. Found on the integration-tests
 suite's own iOS Simulator run, not in code review — the crash is on load,
 before anything this SDK does runs at all.
 
+### The privacy manifest, and what your app's own has to declare
+
+The SDK's binary uses two of the API categories Apple asks an app to give a
+reason for:
+
+- **File Timestamp** (`C617.1`, `3B52.1`). An upload by path reads the file's
+  length with `fstat`, and the backtrace symbolizer reads the length of your
+  app's own executable the same way. `C617.1` covers files in your app's
+  container, and `3B52.1` a file the user picked and your app passed to an
+  upload.
+- **System Boot Time** (`35F9.1`, `8FFB.1`). libwebrtc's clock is built on
+  `mach_absolute_time`, to measure elapsed time and drive timers, and the
+  capture times the SDK sends are elapsed time, not time since boot. libwebrtc
+  also turns that clock, plus an offset, into wall-clock timestamps for media
+  events and sends them, in RTCP sender reports for one: that is the use
+  `8FFB.1` names.
+
+The package ships both in its own `PrivacyInfo.xcprivacy`, in the `Reactor`
+target's resource bundle. **Your app's manifest has to declare them too.** The
+SDK is a static library, so its code ends up in your app's executable, and your
+app's manifest is the one that covers what that executable calls. Add this to
+the top-level dictionary of your app's `PrivacyInfo.xcprivacy`:
+
+```xml
+<key>NSPrivacyAccessedAPITypes</key>
+<array>
+    <dict>
+        <key>NSPrivacyAccessedAPIType</key>
+        <string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+        <key>NSPrivacyAccessedAPITypeReasons</key>
+        <array>
+            <string>C617.1</string>
+            <string>3B52.1</string>
+        </array>
+    </dict>
+    <dict>
+        <key>NSPrivacyAccessedAPIType</key>
+        <string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+        <key>NSPrivacyAccessedAPITypeReasons</key>
+        <array>
+            <string>35F9.1</string>
+            <string>8FFB.1</string>
+        </array>
+    </dict>
+</array>
+```
+
+If your manifest already declares one of these categories, add the reason codes
+to its existing entry rather than a second entry for the same category.
+
+**What the SDK collects is in the SDK's manifest.** The SDK reports client
+stats: media metrics, and the OS version, architecture and device model. Its
+manifest declares them as Performance Data and Other Diagnostic Data, not linked
+to the user and not used for tracking, for App Functionality and Analytics.
+Apple does not ask your app's manifest to repeat data an SDK's manifest
+declares.
+
+**The capture times the SDK sends carry no uptime.** They count from the first
+time the process read the SDK's clock, `Reactor.timeMicros()`, starting at one
+hour. If your app stamps the frames it pushes, stamp them with
+`Reactor.timeMicros()`. A stamp taken from host time, such as a capture
+buffer's presentation time or `CACurrentMediaTime()`, is still delivered, and it
+puts the device's uptime in the stamp.
+
+**`SystemVersion.plist` is read on macOS.** On iOS the binary can read it, but
+only if the `kern.osproductversion` sysctl fails, which is not expected on a
+device, and that read imports nothing the binary does not already import. On
+macOS the SDK reads it every time, to report the OS version (the `os_info`
+crate), and Apple's required-reason rule names iOS, iPadOS, tvOS, visionOS and
+watchOS, not macOS.
+
+**Your app's own media is your app's to declare.** The video and audio it
+sends, the files it uploads and the recordings it keeps are its data. The SDK's
+manifest does not cover them: it declares what the SDK itself always collects.
+
 ## tvOS (experimental)
 
 tvOS is a port in progress, not a supported platform. The XCFramework has a

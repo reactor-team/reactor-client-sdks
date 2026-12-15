@@ -548,6 +548,13 @@ run = "scripts/swift.sh build-tvos"
 description = "[Testing] Swift SDK tests via swift-testing"
 run = "scripts/swift.sh test"
 
+[tasks."test:swift:privacy-manifest"]
+description = "[Testing] The Swift package carries its privacy manifest, with the declared reasons"
+run = [
+    "python3 scripts/test_check_privacy_manifest.py",
+    "scripts/swift.sh privacy-manifest",
+]
+
 [tasks."test:swift:integration-tests"]
 description = "[Testing] Swift SDK integration tests (real FFI, real model) on macOS"
 run = "scripts/swift.sh integration-tests"

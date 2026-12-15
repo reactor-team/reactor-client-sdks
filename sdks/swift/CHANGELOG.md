@@ -16,6 +16,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
   the tvOS simulator on Apple Silicon, so an app links the package for either
   from this release. Built on reactor-webrtc 0.34.0, which adds a published
   libwebrtc for tvOS.
+- A privacy manifest. The package ships `PrivacyInfo.xcprivacy`, which declares
+  the two required-reason API categories the SDK's binary uses, File Timestamp
+  (`C617.1`, `3B52.1`) and System Boot Time (`35F9.1`, `8FFB.1`), and the data
+  the SDK collects: Performance Data and Other Diagnostic Data, not linked to
+  the user and not used for tracking. The SDK is a static library, so an app
+  still adds the two API entries to its own manifest; the README has them to
+  copy.
 
 ### Changed
 

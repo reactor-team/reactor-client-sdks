@@ -135,6 +135,9 @@ let package = Package(
             name: "Reactor",
             dependencies: ["CReactorFFI"],
             path: "sdks/swift/Sources/Reactor",
+            // The privacy manifest. It lives on this target because CReactorFFI
+            // is a static library in an XCFramework, which cannot carry one.
+            resources: [.process("PrivacyInfo.xcprivacy")],
             // The frameworks libwebrtc needs at final link.
             //
             // A **static** library carries none of the link flags its build
