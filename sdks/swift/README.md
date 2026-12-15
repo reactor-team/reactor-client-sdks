@@ -475,6 +475,17 @@ change to the Swift SDK:
 mise run build:swift:tvos
 ```
 
+To link and run on tvOS, the unit suites go through `xcodebuild` to a tvOS
+Simulator. It builds the two tvOS slices, has SwiftPM pick the simulator one
+through `Package.swift`, links the examples and the test bundles against it
+with `-ObjC`, and runs the tests there. CI runs this too. It takes a simulator
+named "Apple TV 4K (3rd generation)" unless `SIMULATOR_DESTINATION` names
+another:
+
+```bash
+mise run test:swift:tvos-simulator
+```
+
 ## What's still unverified
 
 - **The app-size delta.** Not yet measured. The unlinked static archive is
@@ -487,8 +498,8 @@ mise run build:swift:tvos
   this package on a Vision Pro yet, simulator or device. Also tracked in
   REA-5587 — this section will name the visionOS version and what was
   actually observed once it has.
-- **tvOS, past one receive-only run.** The sources compile for tvOS, and the
-  unit suite passes in a tvOS Simulator against the XCFramework's simulator
+- **tvOS, past one receive-only run.** The sources compile for tvOS, and CI
+  runs the unit suites in a tvOS Simulator against the XCFramework's simulator
   slice. With a device slice built against a tvOS libwebrtc made locally, an
   app on an Apple TV 4K (1st generation, tvOS 26.6.1) received
   `reactor/helios` at about 18 fps (1280x768) and `reactor/pika-h3-flex` at

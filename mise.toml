@@ -573,6 +573,17 @@ description = "[Testing] The same suite, run on an iOS Simulator destination via
 depends = ["build:xcframework:ios-simulator-only"]
 run = "scripts/swift.sh integration-tests-ios-simulator"
 
+[tasks."test:swift:tvos-simulator"]
+description = "[Testing] Swift SDK unit tests on a tvOS Simulator destination via xcodebuild"
+# The unit suites, linked through Package.swift against the XCFramework's tvOS
+# simulator slice and run there. The XCFramework build links that slice with the
+# linker directly and build:swift:tvos links nothing, so this is the one task
+# where SwiftPM picks the slice for a destination and code from it runs. Only
+# the two tvOS slices are built for it, for the reason
+# test:swift:integration-tests:ios-simulator builds one.
+depends = ["build:xcframework:tvos-only"]
+run = "scripts/swift.sh test-tvos-simulator"
+
 [tasks."build:xcframework"]
 description = "[Build] Build ReactorFFI.xcframework (macOS, iOS and tvOS; device and simulator)"
 # Six target triples, each downloading its own prebuilt libwebrtc — minutes, and
@@ -587,11 +598,11 @@ run = "scripts/build-swift-xcframework.sh ios-simulator-only"
 
 [tasks."build:xcframework:tvos-only"]
 description = "[Build] Build ReactorFFI.xcframework with just the tvOS device and simulator slices"
-# What an Apple TV app links, without the four other triples. Not a dependency
-# of anything. Either slice takes a libwebrtc built locally in place of the
-# published one: REACTOR_WEBRTC_TVOS_LIB_DIR (device) and
-# REACTOR_WEBRTC_TVOS_SIM_LIB_DIR (simulator), each a webrtc-build output — see
-# scripts/build-swift-xcframework.sh.
+# What an Apple TV app links, without the four other triples, and what
+# test:swift:tvos-simulator runs against. Either slice takes a libwebrtc built
+# locally in place of the published one: REACTOR_WEBRTC_TVOS_LIB_DIR (device)
+# and REACTOR_WEBRTC_TVOS_SIM_LIB_DIR (simulator), each a webrtc-build output —
+# see scripts/build-swift-xcframework.sh.
 run = "scripts/build-swift-xcframework.sh tvos-only"
 
 [tasks."test:swift:package"]

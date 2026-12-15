@@ -174,12 +174,13 @@ jobs:
 
       # Overrides the raw filter results above with `false` when this push is
       # bot-checksum's own commit — see that step's comment. Done once, here,
-      # rather than in each of the four Swift jobs' own `if:` (swift,
-      # swift-package, and both swift-integration-tests jobs all key off
-      # `needs.changes.outputs.swift`/`swift_package`): a job-by-job repeat of
-      # this condition is a fifth place to keep in sync, and Codex review on
-      # the equivalent release-swift.yml check already flagged how easy a
-      # partial version of this guard is to get wrong.
+      # rather than in each of the five Swift jobs' own `if:` (swift,
+      # swift-package, swift-tvos-simulator and both swift-integration-tests
+      # jobs all key off `needs.changes.outputs.swift`/`swift_package`): a
+      # job-by-job repeat of this condition is one more place each to keep in
+      # sync, and Codex review on the equivalent release-swift.yml check
+      # already flagged how easy a partial version of this guard is to get
+      # wrong.
       - name: Effective swift filters (a bot-checksum-only push never counts)
         id: effective
         run: |
@@ -1136,6 +1137,52 @@ jobs:
           path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
+  swift-tvos-simulator:
+    name: Swift SDK unit tests (tvOS Simulator, through Package.swift)
+    needs: changes
+    # swift_package as well as swift: this job links what
+    # scripts/build-swift-xcframework.sh builds, and that script is in the
+    # narrower filter alone.
+    if: >-
+      github.event_name == 'push' ||
+      needs.changes.outputs.swift == 'true' ||
+      needs.changes.outputs.swift_package == 'true'
+    runs-on: macos-latest
+    env:
+      # No xcodebuild is a failure here and not a skip, as in the swift job.
+      REACTOR_REQUIRE_SWIFT: "1"
+      # Each tvOS triple's build tree goes once its archive is copied out, and
+      # the copies go once the framework exists.
+      REACTOR_XCFRAMEWORK_PRUNE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-on-failure: true
+          cache-key: ${{ hashFiles('mise.lock') }}
+          # Its own key, for the reason the iOS Simulator job above has one:
+          # this job builds the two tvOS targets and no other.
+          cache-shared-key: reactor-swift-xcframework-tvos-${{ hashFiles('mise.lock') }}
+      - name: Read mise pin
+        shell: bash
+        run: bash .github/scripts/mise-pin.sh >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v4
+        with:
+          version: ${{ env.MISE_VERSION }}
+          sha256: ${{ env.MISE_SHA256 }}
+      # The one place a tvOS slice is linked the way an app links it, and then
+      # run. xcodebuild resolves Package.swift's binary target to the
+      # XCFramework, picks its tvOS simulator slice for the destination, links
+      # the examples and the unit test bundles against it, and runs the unit
+      # suites in a tvOS Simulator. swift-package links that slice with the
+      # linker directly, and the swift job's build:swift:tvos links nothing.
+      #
+      # test:swift:tvos-simulator depends on build:xcframework:tvos-only
+      # (mise.toml), so this one line builds the two tvOS slices and then
+      # tests. No model and no secret: these are the unit suites.
+      - name: Swift SDK unit tests, tvOS Simulator
+        run: mise run test:swift:tvos-simulator
+
   swift:
     name: Swift SDK
     needs: changes
@@ -1259,6 +1306,7 @@ jobs:
         swift,
         swift-integration-tests,
         swift-integration-tests-ios-simulator,
+        swift-tvos-simulator,
         swift-package,
       ]
     if: always()
@@ -1287,6 +1335,7 @@ jobs:
                    "${{ needs.swift.result }}" \
                    "${{ needs.swift-integration-tests.result }}" \
                    "${{ needs.swift-integration-tests-ios-simulator.result }}" \
+                   "${{ needs['swift-tvos-simulator'].result }}" \
                    "${{ needs['swift-package'].result }}"; do
             if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
               echo "::error::a required job failed ($r)"; exit 1
