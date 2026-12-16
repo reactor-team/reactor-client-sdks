@@ -353,6 +353,9 @@ before anything this SDK does runs at all.
 
 ### The privacy manifest, and what your app's own has to declare
 
+This section describes the release after 1.8.0. Releases up to 1.8.0 ship no
+privacy manifest, and the capture times they send count from boot.
+
 The SDK's binary uses two of the API categories Apple asks an app to give a
 reason for:
 
@@ -363,16 +366,20 @@ reason for:
   upload.
 - **System Boot Time** (`35F9.1`, `8FFB.1`). libwebrtc's clock is built on
   `mach_absolute_time`, to measure elapsed time and drive timers, and the
-  capture times the SDK sends are elapsed time, not time since boot. libwebrtc
+  capture times the SDK takes are elapsed time, not time since boot. libwebrtc
   also turns that clock, plus an offset, into wall-clock timestamps for media
   events and sends them, in RTCP sender reports for one: that is the use
   `8FFB.1` names.
 
 The package ships both in its own `PrivacyInfo.xcprivacy`, in the `Reactor`
-target's resource bundle. **Your app's manifest has to declare them too.** The
-SDK is a static library, so its code ends up in your app's executable, and your
-app's manifest is the one that covers what that executable calls. Add this to
-the top-level dictionary of your app's `PrivacyInfo.xcprivacy`:
+target's resource bundle. **On iOS, iPadOS and tvOS, your app's manifest has to
+declare them too.** The SDK is a static library, so its code ends up in your
+app's executable, and your app's manifest is the one that covers what that
+executable calls. Add these two entries to the `NSPrivacyAccessedAPITypes` array
+in your app's `PrivacyInfo.xcprivacy`. If the manifest has no such array, add
+the whole block to its top-level dictionary. If your app has no privacy
+manifest, create one first: in Xcode, add a new file of the App Privacy type
+(under Resource).
 
 ```xml
 <key>NSPrivacyAccessedAPITypes</key>
@@ -399,7 +406,9 @@ the top-level dictionary of your app's `PrivacyInfo.xcprivacy`:
 ```
 
 If your manifest already declares one of these categories, add the reason codes
-to its existing entry rather than a second entry for the same category.
+to its existing entry rather than a second entry for the same category. Do not
+add a second `NSPrivacyAccessedAPITypes` key either: a property list with the
+key twice still passes `plutil -lint`, and only one of the two arrays is read.
 
 **What the SDK collects is in the SDK's manifest.** The SDK reports client
 stats: media metrics, and the OS version, architecture and device model. Its
@@ -408,17 +417,17 @@ to the user and not used for tracking, for App Functionality and Analytics.
 Apple does not ask your app's manifest to repeat data an SDK's manifest
 declares.
 
-**The capture times the SDK sends carry no uptime.** They count from the first
-time the process read the SDK's clock, `Reactor.timeMicros()`, starting at one
-hour. If your app stamps the frames it pushes, stamp them with
-`Reactor.timeMicros()`. A stamp taken from host time, such as a capture
-buffer's presentation time or `CACurrentMediaTime()`, is still delivered, and it
-puts the device's uptime in the stamp.
+**The capture times the SDK takes itself carry no uptime.** They count from the
+first time the process read the SDK's clock, `Reactor.timeMicros()`, starting at
+one hour. If your app stamps the frames it pushes, stamp them with
+`Reactor.timeMicros()`. A stamp taken from host time, such as a capture buffer's
+presentation time or `CACurrentMediaTime()`, is still delivered, and it puts the
+device's uptime in the stamp.
 
-**`SystemVersion.plist` is read on macOS.** On iOS the binary can read it, but
-only if the `kern.osproductversion` sysctl fails, which is not expected on a
-device, and that read imports nothing the binary does not already import. On
-macOS the SDK reads it every time, to report the OS version (the `os_info`
+**`SystemVersion.plist` is read on macOS.** On iOS and tvOS the binary can read
+it, but only if the `kern.osproductversion` sysctl fails, which is not expected
+on a device, and that read imports nothing the binary does not already import.
+On macOS the SDK reads it every time, to report the OS version (the `os_info`
 crate), and Apple's required-reason rule names iOS, iPadOS, tvOS, visionOS and
 watchOS, not macOS.
 

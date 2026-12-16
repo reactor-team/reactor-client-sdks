@@ -236,20 +236,6 @@ collect_link_flags() {
     done < <(ffi_link_flags)
 }
 
-# Build the whole package for the host.
-#
-# A library target is compiled, not linked, so this stays useful without a
-# native library — the flags are added only when there is one.
-build_for_host() {
-    local swift_bin="$1"
-    if find_ffi_library; then
-        collect_link_flags
-        "$swift_bin" build --package-path "$REPO_ROOT" "${link_flags[@]}"
-    else
-        "$swift_bin" build --package-path "$REPO_ROOT"
-    fi
-}
-
 case "${1:-}" in
     format)
         resolve_tool swift-format
@@ -270,7 +256,14 @@ case "${1:-}" in
     build)
         resolve_tool swift
         swift_bin="$TOOL"
-        build_for_host "$swift_bin"
+        # A library target is compiled, not linked, so this stays useful without
+        # a native library — the flags are added only when there is one.
+        if find_ffi_library; then
+            collect_link_flags
+            "$swift_bin" build --package-path "$REPO_ROOT" "${link_flags[@]}"
+        else
+            "$swift_bin" build --package-path "$REPO_ROOT"
+        fi
         ;;
     build-ios)
         resolve_tool swift
@@ -304,7 +297,26 @@ case "${1:-}" in
         # the build puts in the Reactor target's resource bundle.
         resolve_tool swift
         swift_bin="$TOOL"
-        build_for_host "$swift_bin"
+        # The declaration first, as SwiftPM reads it. The bundle cannot stand in
+        # for it: the newest build system bundles a PrivacyInfo.xcprivacy that
+        # Package.swift does not declare, and the others leave an undeclared one
+        # out without a warning. A bundle built here can carry a manifest that
+        # an app built another way would not.
+        "$swift_bin" package --package-path "$REPO_ROOT" dump-package \
+            | python3 -c '
+import json, sys
+
+targets = {target["name"]: target for target in json.load(sys.stdin)["targets"]}
+resources = [resource["path"] for resource in targets["Reactor"].get("resources", [])]
+if "PrivacyInfo.xcprivacy" not in resources:
+    sys.exit(
+        "swift.sh: Package.swift does not declare PrivacyInfo.xcprivacy as a"
+        " resource of the Reactor target"
+    )
+'
+        # Only the target that carries it. A library target is compiled, not
+        # linked, so this needs no native library.
+        "$swift_bin" build --package-path "$REPO_ROOT" --target Reactor
         bin_path="$("$swift_bin" build --package-path "$REPO_ROOT" --show-bin-path)"
         # SwiftPM names the bundle <package>_<target>.bundle. Inside it the
         # layout differs between toolchains (flat on some, Contents/Resources/

@@ -14,8 +14,10 @@ nothing looser:
 * the accessed API categories are exactly File Timestamp (`C617.1`, `3B52.1`)
   and System Boot Time (`35F9.1`, `8FFB.1`).
 
-Reasons and purposes are compared as sets: their order means nothing. A change
-to what the SDK declares changes `EXPECTED` and the manifest together.
+Reasons and purposes are compared as sets: their order means nothing, but a
+value given twice is a problem. A change to what the SDK declares changes
+`EXPECTED`, the manifest and the block the README gives to copy
+(`sdks/swift/README.md`) together, and a test holds that block to the manifest.
 
 `scripts/swift.sh privacy-manifest` runs this on the manifest inside the built
 package, which is what proves the package carries it.
@@ -86,13 +88,16 @@ def _set_difference(field: str, got: Any, want: list[str]) -> str | None:
         return f"{field} is not an array of strings"
     missing = sorted(set(want) - found)
     extra = sorted(found - set(want))
-    if not missing and not extra:
+    repeated = sorted(item for item in found if got.count(item) > 1)
+    if not missing and not extra and not repeated:
         return None
     parts = []
     if missing:
         parts.append(f"lacks {', '.join(missing)}")
     if extra:
         parts.append(f"has unexpected {', '.join(extra)}")
+    if repeated:
+        parts.append(f"repeats {', '.join(repeated)}")
     return f"{field} {' and '.join(parts)}"
 
 

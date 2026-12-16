@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import plistlib
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,9 +18,9 @@ assert _spec is not None and _spec.loader is not None
 check = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check)
 
-SHIPPED = (
-    Path(__file__).resolve().parent.parent / "sdks/swift/Sources/Reactor/PrivacyInfo.xcprivacy"
-)
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SHIPPED = REPO_ROOT / "sdks/swift/Sources/Reactor/PrivacyInfo.xcprivacy"
+README = REPO_ROOT / "sdks/swift/README.md"
 
 
 def problems(manifest: dict) -> list[str]:
@@ -80,6 +83,102 @@ class Changed(unittest.TestCase):
         manifest = shipped()
         manifest["NSPrivacyCollectedDataTypes"][0]["NSPrivacyCollectedDataTypeLinked"] = True
         self.assertEqual(len(problems(manifest)), 1)
+
+    def test_an_integer_is_not_a_boolean(self):
+        manifest = shipped()
+        manifest["NSPrivacyTracking"] = 0
+        self.assertEqual(len(problems(manifest)), 1)
+
+    def test_a_category_the_sdk_does_not_declare_is_named(self):
+        manifest = shipped()
+        manifest["NSPrivacyAccessedAPITypes"].append(
+            {
+                "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults",
+                "NSPrivacyAccessedAPITypeReasons": ["CA92.1"],
+            }
+        )
+        found = problems(manifest)
+        self.assertEqual(len(found), 1)
+        self.assertIn("NSPrivacyAccessedAPICategoryUserDefaults", found[0])
+
+    def test_a_missing_category_is_named(self):
+        manifest = shipped()
+        manifest["NSPrivacyAccessedAPITypes"].remove(boot_time(manifest))
+        found = problems(manifest)
+        self.assertEqual(len(found), 1)
+        self.assertIn("NSPrivacyAccessedAPICategorySystemBootTime", found[0])
+
+    def test_a_category_declared_twice_is_a_problem(self):
+        manifest = shipped()
+        manifest["NSPrivacyAccessedAPITypes"].append(dict(boot_time(manifest)))
+        self.assertEqual(len(problems(manifest)), 1)
+
+    def test_a_key_apple_does_not_define_in_an_entry_is_named(self):
+        manifest = shipped()
+        boot_time(manifest)["NSPrivacyNotes"] = "anything"
+        self.assertIn("NSPrivacyNotes", problems(manifest)[0])
+
+    def test_a_repeated_reason_or_purpose_is_a_problem(self):
+        manifest = shipped()
+        boot_time(manifest)["NSPrivacyAccessedAPITypeReasons"].append("35F9.1")
+        found = problems(manifest)
+        self.assertEqual(len(found), 1)
+        self.assertIn("NSPrivacyAccessedAPITypeReasons", found[0])
+        self.assertIn("35F9.1", found[0])
+
+        manifest = shipped()
+        purposes = manifest["NSPrivacyCollectedDataTypes"][0]["NSPrivacyCollectedDataTypePurposes"]
+        purposes.append("NSPrivacyCollectedDataTypePurposeAnalytics")
+        found = problems(manifest)
+        self.assertEqual(len(found), 1)
+        self.assertIn("NSPrivacyCollectedDataTypePurposes", found[0])
+        self.assertIn("NSPrivacyCollectedDataTypePurposeAnalytics", found[0])
+
+
+class CommandLine(unittest.TestCase):
+    """The exit status is what scripts/swift.sh acts on."""
+
+    def run_main(self, path: Path) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = check.main([str(path)])
+        return status, out.getvalue(), err.getvalue()
+
+    def test_the_shipped_manifest_exits_zero(self):
+        self.assertEqual(self.run_main(SHIPPED), (0, f"privacy manifest ok: {SHIPPED}\n", ""))
+
+    def test_a_problem_exits_one_with_one_line_for_it(self):
+        manifest = shipped()
+        manifest["NSPrivacyTracking"] = True
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "PrivacyInfo.xcprivacy"
+            with path.open("wb") as file:
+                plistlib.dump(manifest, file)
+            status, out, err = self.run_main(path)
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(len(err.splitlines()), 1)
+
+    def test_a_file_that_is_not_a_property_list_exits_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "PrivacyInfo.xcprivacy"
+            path.write_text("not a property list")
+            status, out, err = self.run_main(path)
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(len(err.splitlines()), 1)
+
+
+class Readme(unittest.TestCase):
+    def test_the_entries_to_copy_are_the_ones_the_manifest_declares(self):
+        blocks = [
+            block.split("```", 1)[0]
+            for block in README.read_text(encoding="utf-8").split("```xml\n")[1:]
+        ]
+        found = [block for block in blocks if "NSPrivacyAccessedAPITypes" in block]
+        self.assertEqual(len(found), 1, "the README has one XML block of entries to copy")
+        copied = plistlib.loads(f'<plist version="1.0"><dict>{found[0]}</dict></plist>'.encode())
+        self.assertEqual(
+            copied, {"NSPrivacyAccessedAPITypes": shipped()["NSPrivacyAccessedAPITypes"]}
+        )
 
 
 if __name__ == "__main__":
