@@ -1154,6 +1154,13 @@ jobs:
       # Each tvOS triple's build tree goes once its archive is copied out, and
       # the copies go once the framework exists.
       REACTOR_XCFRAMEWORK_PRUNE: "1"
+      # Seconds xcodebuild searches for the tvOS simulator, in place of its own
+      # minute or so. A hosted runner has taken longer than that to list its
+      # simulators: one run found the simulator after 27 seconds, and the next
+      # gave up after 60 with none listed for any platform. Set here and not
+      # in scripts/swift.sh, so a destination that names nothing on a
+      # contributor's Mac still fails in a minute.
+      SIMULATOR_DESTINATION_TIMEOUT: "300"
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
