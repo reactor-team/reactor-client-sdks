@@ -11,9 +11,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.34.0, and its
-  libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p17`,
+- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.35.0, and its
+  libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p18`,
   which is built with H.265's RTP packetizer and SDP negotiation.
+- On macOS, `timeMicros()` counts from the first time the process reads it,
+  starting at about one hour, instead of from the machine's boot. Only the
+  difference between two readings taken in one process means anything. A
+  capture time taken from another clock, such as `System.nanoTime()`, no longer
+  matches it: stamp frames from `timeMicros()`. Linux and Windows are
+  unchanged.
 
 ## [1.5.0] - 2026-11-19
 
