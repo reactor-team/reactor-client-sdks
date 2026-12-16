@@ -959,8 +959,9 @@ the source name (`<lang>-sdk`) and every script's table. Read the docs repo's
 
 - [ ] A `00` quickstart example that holds exactly the code the docs quickstart shows, like
       `sdks/python/examples/00_quickstart.py` or `sdks/cpp/examples/00_quickstart.cpp`.
-- [ ] Docs regions around the code a page copies, in the file's own comment style:
-      `// docs:start quickstart` ... `// docs:end quickstart`. Names are lowercase-kebab-case.
+- [ ] Docs regions around the code a page copies: a start and an end marker comment, in the
+      file's own comment style. Copy their form from `sdks/python/examples/00_quickstart.py` or
+      the docstring of `scripts/check-docs-regions.py`. Names are lowercase-kebab-case.
       A region name is a contract with the docs page that reads it: rename the two together.
 - [ ] `mise run lint:docs-regions` passes (`scripts/check-docs-regions.py`, in the lints job).
       It fails on a region that is not closed, overlaps another, repeats a name, or sits outside
