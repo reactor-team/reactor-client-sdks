@@ -114,6 +114,34 @@ const char* fake_last_create_options(void);
 const char* fake_last_step_state(void);
 const char* fake_last_step_commands(void);
 void fake_complete_last_step_on_foreign_thread(int ok, const char* error_json);
+
+jlong Java_inc_reactor_sdk_android_internal_NativeClient_nativeOpenStream(JNIEnv*, jobject, jlong,
+                                                                         jstring, jobjectArray);
+jstring Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamId(JNIEnv*, jobject,
+                                                                              jlong);
+jstring Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteAudio(
+    JNIEnv*, jobject, jlong, jobject, jint, jint, jint);
+jstring Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteVideo(
+    JNIEnv*, jobject, jlong, jobject, jint, jint, jint, jboolean, jlong);
+jstring Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamEnd(JNIEnv*, jobject,
+                                                                               jlong);
+void Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamFree(JNIEnv*, jobject,
+                                                                             jlong);
+void fake_set_open_stream_fails(int fails);
+void fake_set_stream_calls_fail(int fails);
+long fake_streams_outstanding(void);
+const char* fake_last_stream_track(void);
+uint32_t fake_stream_audio_writes(void);
+uint32_t fake_stream_video_writes(void);
+uint32_t fake_stream_ends(void);
+uint32_t fake_last_stream_samples(void);
+uint32_t fake_last_stream_rate(void);
+uint32_t fake_last_stream_channels(void);
+size_t fake_last_stream_len(void);
+uint32_t fake_last_stream_width(void);
+uint32_t fake_last_stream_height(void);
+int fake_last_stream_has_capture_time(void);
+int64_t fake_last_stream_capture_time(void);
 }
 
 namespace {
@@ -706,6 +734,153 @@ void codec_preference_and_encodings_cross_and_free() {
   Java_inc_reactor_sdk_android_internal_NativeClient_nativeDestroy(g_env, nullptr, context);
 }
 
+/// A stream's calls read whole buffers, copy its borrowed id, free every owned error object once,
+/// and free the stream once.
+///
+/// The fake reads the last sample or byte of every write, so a buffer shorter than the counts say
+/// is an ASan report; the id lives inside the stream, so freeing it as an owned string is a free()
+/// of a pointer that was never malloc'd; and the stream is a new'd object, so a second free is a
+/// double free.
+void streams_cross_and_free_exactly_once() {
+  jlong context = create();
+  const long strings_before = fake_owned_strings_outstanding();
+  jclass string_class = g_env->FindClass("java/lang/String");
+  jobjectArray error_out = g_env->NewObjectArray(1, string_class, nullptr);
+  jstring track = g_env->NewStringUTF("agent_audio");
+
+  jlong stream = Java_inc_reactor_sdk_android_internal_NativeClient_nativeOpenStream(
+      g_env, nullptr, context, track, error_out);
+  check(stream != 0, "a stream opens");
+  check(std::strcmp(fake_last_stream_track(), "agent_audio") == 0, "on the track it was asked for");
+  check(g_env->GetObjectArrayElement(error_out, 0) == nullptr, "and leaves error_out empty");
+
+  bool ids_match = true;
+  for (int i = 0; i < 100; ++i) {
+    jstring id = Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamId(
+        g_env, nullptr, stream);
+    const char* chars = id == nullptr ? nullptr : g_env->GetStringUTFChars(id, nullptr);
+    ids_match = ids_match && chars != nullptr && std::strncmp(chars, "stream-", 7) == 0;
+    if (chars != nullptr) g_env->ReleaseStringUTFChars(id, chars);
+    if (id != nullptr) g_env->DeleteLocalRef(id);
+  }
+  check(ids_match, "100 reads of the borrowed id, copied and never freed");
+
+  const int samples = 2400;
+  void* pcm_raw = std::malloc(samples * 2);
+  std::memset(pcm_raw, 0x11, samples * 2);
+  jobject pcm = g_env->NewDirectByteBuffer(pcm_raw, samples * 2);
+  const uint32_t audio_before = fake_stream_audio_writes();
+  jstring ok = Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteAudio(
+      g_env, nullptr, stream, pcm, samples, 24000, 1);
+  check(ok == nullptr, "an accepted audio write returns no error and allocates nothing");
+  check(fake_stream_audio_writes() == audio_before + 1 && fake_last_stream_samples() == 2400 &&
+            fake_last_stream_rate() == 24000 && fake_last_stream_channels() == 1,
+        "the samples per channel, rate and channels cross as given, every sample read");
+
+  // Counts describing more than the buffer holds: refused here, before the library reads past it.
+  Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteAudio(
+      g_env, nullptr, stream, pcm, samples, 24000, 2);
+  check(g_env->ExceptionCheck() == JNI_TRUE && fake_stream_audio_writes() == audio_before + 1,
+        "a buffer shorter than its counts is refused at the boundary and reaches nothing");
+  g_env->ExceptionClear();
+
+  jclass byte_buffer = g_env->FindClass("java/nio/ByteBuffer");
+  jmethodID allocate =
+      g_env->GetStaticMethodID(byte_buffer, "allocate", "(I)Ljava/nio/ByteBuffer;");
+  jobject heap = g_env->CallStaticObjectMethod(byte_buffer, allocate, samples * 2);
+  Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteAudio(
+      g_env, nullptr, stream, heap, samples, 24000, 1);
+  check(g_env->ExceptionCheck() == JNI_TRUE && fake_stream_audio_writes() == audio_before + 1,
+        "a heap buffer, which has no address to read, is refused");
+  g_env->ExceptionClear();
+
+  const int picture = 8 * 8 * 4;
+  void* pixels_raw = std::malloc(picture);
+  std::memset(pixels_raw, 0x5A, picture);
+  jobject pixels = g_env->NewDirectByteBuffer(pixels_raw, picture);
+  jstring stamped = Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteVideo(
+      g_env, nullptr, stream, pixels, picture, 8, 8, JNI_TRUE, 1234567);
+  check(stamped == nullptr && fake_last_stream_len() == static_cast<size_t>(picture) &&
+            fake_last_stream_width() == 8 && fake_last_stream_height() == 8,
+        "a picture's length and size cross as given, every byte read");
+  check(fake_last_stream_has_capture_time() == 1 && fake_last_stream_capture_time() == 1234567,
+        "a capture time crosses with its flag set");
+  const uint32_t video_before = fake_stream_video_writes();
+  Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteVideo(
+      g_env, nullptr, stream, pixels, picture, 8, 8, JNI_FALSE, 0);
+  check(fake_stream_video_writes() == video_before + 1 && fake_last_stream_has_capture_time() == 0,
+        "no capture time crosses as a cleared flag");
+  Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteVideo(
+      g_env, nullptr, stream, pixels, picture * 2, 8, 16, JNI_FALSE, 0);
+  check(g_env->ExceptionCheck() == JNI_TRUE && fake_stream_video_writes() == video_before + 1,
+        "a length past the buffer's end is refused at the boundary");
+  g_env->ExceptionClear();
+
+  // A refused stream: every write and end answers with an owned error object to free once.
+  fake_set_stream_calls_fail(1);
+  for (int i = 0; i < 100; ++i) {
+    jstring audio = Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteAudio(
+        g_env, nullptr, stream, pcm, samples, 24000, 1);
+    jstring video = Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteVideo(
+        g_env, nullptr, stream, pixels, picture, 8, 8, JNI_FALSE, 0);
+    jstring ended = Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamEnd(
+        g_env, nullptr, stream);
+    if (i == 0) {
+      const char* chars = audio == nullptr ? nullptr : g_env->GetStringUTFChars(audio, nullptr);
+      check(chars != nullptr && std::strstr(chars, "stream_refused") != nullptr &&
+                video != nullptr && ended != nullptr,
+            "a refused stream's writes and end return the error object");
+      if (chars != nullptr) g_env->ReleaseStringUTFChars(audio, chars);
+    }
+    if (audio != nullptr) g_env->DeleteLocalRef(audio);
+    if (video != nullptr) g_env->DeleteLocalRef(video);
+    if (ended != nullptr) g_env->DeleteLocalRef(ended);
+  }
+  fake_set_stream_calls_fail(0);
+  check(fake_owned_strings_outstanding() == strings_before,
+        "every stream error object was returned through reactor_free_string");
+
+  const uint32_t ends_before = fake_stream_ends();
+  check(Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamEnd(
+            g_env, nullptr, stream) == nullptr &&
+            fake_stream_ends() == ends_before + 1,
+        "an accepted end returns no error");
+
+  Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamFree(g_env, nullptr, stream);
+  check(fake_streams_outstanding() == 0, "the stream is freed once");
+
+  // A refused open: 0, with the owned error object copied into error_out and freed.
+  fake_set_open_stream_fails(1);
+  jlong refused = Java_inc_reactor_sdk_android_internal_NativeClient_nativeOpenStream(
+      g_env, nullptr, context, track, error_out);
+  fake_set_open_stream_fails(0);
+  check(refused == 0, "a refused open returns no stream");
+  auto error = static_cast<jstring>(g_env->GetObjectArrayElement(error_out, 0));
+  const char* why = error == nullptr ? nullptr : g_env->GetStringUTFChars(error, nullptr);
+  check(why != nullptr && std::strstr(why, "INVALID_STATE") != nullptr,
+        "its error object is copied into error_out");
+  if (why != nullptr) g_env->ReleaseStringUTFChars(error, why);
+  check(fake_owned_strings_outstanding() == strings_before,
+        "and returned through reactor_free_string");
+  check(fake_streams_outstanding() == 0, "and leaves nothing to free");
+
+  check(Java_inc_reactor_sdk_android_internal_NativeClient_nativeOpenStream(
+            g_env, nullptr, /*context=*/0, track, error_out) == 0,
+        "a null context opens nothing without reaching the ABI");
+
+  g_env->DeleteLocalRef(pixels);
+  std::free(pixels_raw);
+  g_env->DeleteLocalRef(heap);
+  g_env->DeleteLocalRef(byte_buffer);
+  g_env->DeleteLocalRef(pcm);
+  std::free(pcm_raw);
+  g_env->DeleteLocalRef(track);
+  g_env->DeleteLocalRef(error_out);
+  g_env->DeleteLocalRef(string_class);
+  fake_set_destroy_result(0);
+  Java_inc_reactor_sdk_android_internal_NativeClient_nativeDestroy(g_env, nullptr, context);
+}
+
 /// The accessors copy what they answer: every array outlives the result it was read from.
 void step_accessors_copy_before_the_free() {
   ReactorStepResult* result = fake_new_step_result();
@@ -929,6 +1104,7 @@ int main() {
   step_results_are_freed_exactly_once();
   step_accessors_copy_before_the_free();
   codec_preference_and_encodings_cross_and_free();
+  streams_cross_and_free_exactly_once();
   destroy_minus_one_keeps_the_references_alive();
   strings_round_trip_outside_the_bmp();
 

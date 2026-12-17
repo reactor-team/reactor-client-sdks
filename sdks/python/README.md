@@ -175,6 +175,31 @@ Publishing is what puts a sender behind the slot, so `push_frame` before it rais
 as long as the session: a reconnect resumes recvonly tracks and nothing else, so
 publish again after one — `track.published` says which side of that you are on.
 
+### Streams
+
+> **Experimental.** Streams may change in a minor release.
+
+A stream sends an input track a run of frames with a start and an end, on the
+data channel, as fast as you have them: one reply of speech, say, that a
+talking-avatar model starts rendering before the whole reply has arrived. The
+model reads every frame tagged with the stream's id, then an end frame.
+
+```python
+with reactor.track("agent_audio").open_stream() as reply:
+    for chunk in tts.synthesize(text):          # int16 PCM, as it is generated
+        reply.write(chunk, sample_rate=24000)
+# leaving the block ends the stream; or call reply.end()
+```
+
+`write` takes what the track's kind takes, as `push_frame` does: interleaved
+int16 PCM from 8 to 192 kHz with 1 to 8 channels, or a picture. The first write
+fixes an audio stream's rate and channels. A stream needs no `publish()`, works
+in streamed and stepped sessions, and up to four can be open on a track at once.
+It needs reactor-runtime 3.13.0 or later; on an older runtime `open_stream()`
+raises `InvalidStateError`. When the runtime refuses a stream, `on_error` reports
+`StreamRefusedError` and every later `write` and `end` raises it. A stream ends
+with its connection: after a reconnect, open a new one.
+
 ### Audio devices
 
 The SDK opens no audio device: a sendonly audio track carries only the PCM you

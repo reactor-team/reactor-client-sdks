@@ -32,6 +32,7 @@ from ._ffi import (
     has_encoded_step_frames,
     has_step_codecs,
     has_stepped,
+    has_streams,
 )
 
 # Re-exported from `client` as well as their own modules: all of these have been
@@ -57,6 +58,7 @@ from .errors import (  # noqa: F401  (ReactorError/error_for_code/error_from_pay
     error_for_code,
     error_from_payload,
 )
+from .stream import InputStream
 from .track import Track, TrackDirection, TrackKind, TrackList
 
 # ---------------------------------------------------------------------------
@@ -1888,6 +1890,30 @@ class Reactor:
         if self._handle is None:
             return 0
         return int(get_lib().reactor_push_begin(ctypes.c_void_p(self._handle)))
+
+    def _open_stream(self, track: Track) -> InputStream:
+        """Open a stream on `track`; see :meth:`Track.open_stream`."""
+        self._require_handle()
+        lib = get_lib()
+        if not has_streams(lib):
+            raise RuntimeError(
+                "the loaded libreactor_ffi predates streams (it exports no "
+                "reactor_open_stream). Rebuild it with `cargo build -p reactor-ffi --release`."
+            )
+        error = ctypes.c_void_p()
+        pointer = lib.reactor_open_stream(
+            ctypes.c_void_p(self._handle), track.name.encode(), ctypes.byref(error)
+        )
+        if not pointer:
+            raw = None
+            if error.value:
+                try:
+                    raw = ctypes.cast(error.value, ctypes.c_char_p).value
+                finally:
+                    lib.reactor_free_string(error)
+            raise error_from_payload(raw)
+        assert track.kind is not None  # open_stream checked the direction, so it is resolved
+        return InputStream(lib, pointer, track.name, track.kind)
 
     def _push_audio_frame(
         self,

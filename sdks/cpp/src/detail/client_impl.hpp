@@ -25,6 +25,7 @@
 #include "detail/handlers.hpp"
 #include "detail/strings.hpp"
 #include "reactor/errors.hpp"
+#include "reactor/input_stream.hpp"
 #include "reactor/json.hpp"
 #include "reactor/reactor.hpp"
 #include "reactor/recording.hpp"
@@ -575,6 +576,11 @@ class ClientImpl : public std::enable_shared_from_this<ClientImpl> {
   /// The same split for `push_audio`; what comes back borrows `pcm`.
   std::function<void()> prepare_audio(const std::string& name, Samples pcm,
                                       std::uint32_t sample_rate, std::uint32_t channels);
+
+  /// A stream on the sendonly track `name`. Refuses an undeclared or recvonly
+  /// track and a session that is not `Ready` before reaching the library, and
+  /// throws the library's typed error when it refuses.
+  InputStream open_stream(const std::string& name);
 
   // ── Stepped generation ─────────────────────────────────────────────────────
 

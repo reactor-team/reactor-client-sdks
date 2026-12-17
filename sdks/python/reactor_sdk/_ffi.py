@@ -324,7 +324,63 @@ def _load() -> ctypes.CDLL:
     _bind_step_codecs(lib)
     _bind_robot(lib)
     _bind_operator(lib)
+    _bind_streams(lib)
     return lib
+
+
+#: The stream functions, which `InputStream` is built on. Added without an ABI
+#: bump, so bound only when present; `has_streams()` is what a caller asks before
+#: using one. Experimental: may change in a minor release.
+STREAM_FUNCTIONS = (
+    "reactor_open_stream",
+    "reactor_input_stream_id",
+    "reactor_input_stream_write_audio",
+    "reactor_input_stream_write_video",
+    "reactor_input_stream_end",
+    "reactor_input_stream_free",
+)
+
+
+def has_streams(lib: object) -> bool:
+    """Whether `lib` exports every stream function."""
+    return all(hasattr(lib, name) for name in STREAM_FUNCTIONS)
+
+
+def _bind_streams(lib: ctypes.CDLL) -> None:
+    if not has_streams(lib):
+        return
+    # Each call returns NULL on success and a heap error object on failure, to
+    # free with reactor_free_string, hence c_void_p, as reactor_unpublish_track.
+    lib.reactor_open_stream.restype = ctypes.c_void_p
+    lib.reactor_open_stream.argtypes = [
+        ctypes.c_void_p,  # handle
+        ctypes.c_char_p,  # track_name
+        ctypes.POINTER(ctypes.c_void_p),  # error_out
+    ]
+    lib.reactor_input_stream_id.restype = ctypes.c_char_p  # borrowed
+    lib.reactor_input_stream_id.argtypes = [ctypes.c_void_p]
+    lib.reactor_input_stream_write_audio.restype = ctypes.c_void_p
+    lib.reactor_input_stream_write_audio.argtypes = [
+        ctypes.c_void_p,  # stream
+        ctypes.c_void_p,  # data
+        ctypes.c_uint32,  # samples_per_channel
+        ctypes.c_uint32,  # sample_rate
+        ctypes.c_uint32,  # num_channels
+    ]
+    lib.reactor_input_stream_write_video.restype = ctypes.c_void_p
+    lib.reactor_input_stream_write_video.argtypes = [
+        ctypes.c_void_p,  # stream
+        ctypes.c_void_p,  # data (BGRA)
+        ctypes.c_size_t,  # len
+        ctypes.c_uint32,  # width
+        ctypes.c_uint32,  # height
+        ctypes.c_int,  # has_capture_time
+        ctypes.c_int64,  # capture_time_us
+    ]
+    lib.reactor_input_stream_end.restype = ctypes.c_void_p
+    lib.reactor_input_stream_end.argtypes = [ctypes.c_void_p]
+    lib.reactor_input_stream_free.restype = None
+    lib.reactor_input_stream_free.argtypes = [ctypes.c_void_p]
 
 
 #: The robot's functions, which `reactor_sdk.robot` is built on. Added without an

@@ -88,8 +88,16 @@ test('connect walks disconnected -> connecting -> waiting -> ready, and getters 
     }, NAME);
     const names = (s: typeof cached) => Object.keys(s?.paths ?? {}).sort();
 
+    // Contains rather than equals: echo grows commands for new SDK features
+    // (`get_streams`), and the suites also run against a deployed echo that
+    // may predate them.
     expect(names(requested)).toEqual(
-      ['/events/set_effect', '/events/set_intensity', '/events/set_overlay_image', '/events/get_status'].sort(),
+      expect.arrayContaining([
+        '/events/set_effect',
+        '/events/set_intensity',
+        '/events/set_overlay_image',
+        '/events/get_status',
+      ]),
     );
     expect(names(cached)).toEqual(names(requested));
   });

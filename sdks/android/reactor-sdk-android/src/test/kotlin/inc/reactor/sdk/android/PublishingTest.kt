@@ -76,6 +76,12 @@ class PublishingTest {
                 pushedAudio++
                 lastPcm = pcm
             }
+
+            // Streams are StreamsTest's subject.
+            override fun openStream(
+                track: String,
+                errorOut: Array<String?>,
+            ): StreamHandle? = null
         }
 
     private val declared =

@@ -21,6 +21,7 @@ set(REACTOR_EXAMPLES
   07_frame_metadata
   08_snapshot_and_rewind
   09_stepped_generation
+  10_stream
 )
 
 foreach(example IN LISTS REACTOR_EXAMPLES)

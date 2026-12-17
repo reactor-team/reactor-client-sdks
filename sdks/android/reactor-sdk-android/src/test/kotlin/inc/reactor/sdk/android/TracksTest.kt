@@ -69,6 +69,12 @@ class TracksTest {
                 sampleRate: Int,
                 channels: Int,
             ) = Unit
+
+            // Streams are StreamsTest's subject.
+            override fun openStream(
+                track: String,
+                errorOut: Array<String?>,
+            ): StreamHandle? = null
         }
 
     /** Deliberately not alphabetical: that is the whole point of the assertion. */

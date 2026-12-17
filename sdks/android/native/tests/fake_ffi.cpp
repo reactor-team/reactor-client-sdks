@@ -261,9 +261,118 @@ void reactor_push_audio_frame(ReactorHandle*, const char*, const int16_t* data,
     }
 }
 
+// ── Streams ──────────────────────────────────────────────────────────────────
+
+/// Allocated with new, so freeing one twice, or using one after reactor_input_stream_free, is an
+/// ASan report. The id lives inside it: borrowed, and gone with the stream.
+struct ReactorInputStream {
+    std::string id;
+};
+
+static std::atomic<long> g_streams{0};
+static long g_streams_opened = 0;
+static int g_open_stream_fails = 0;
+static int g_stream_calls_fail = 0;
+static uint32_t g_stream_audio_writes = 0;
+static uint32_t g_stream_video_writes = 0;
+static uint32_t g_stream_ends = 0;
+static uint32_t g_last_stream_samples = 0;
+static uint32_t g_last_stream_rate = 0;
+static uint32_t g_last_stream_channels = 0;
+static size_t g_last_stream_len = 0;
+static uint32_t g_last_stream_width = 0;
+static uint32_t g_last_stream_height = 0;
+static int g_last_stream_has_capture_time = -1;
+static int64_t g_last_stream_capture_time = 0;
+static std::string g_last_stream_track;
+
+/// Refuses through error_out on request, with an owned error object the bridge has to free.
+ReactorInputStream* reactor_open_stream(ReactorHandle*, const char* track_name, char** error_out) {
+    g_last_stream_track = track_name == nullptr ? "<null>" : track_name;
+    if (g_open_stream_fails) {
+        if (error_out != nullptr) {
+            *error_out = owned(
+                "{\"code\":\"INVALID_STATE\",\"message\":\"the runtime takes no streams\","
+                "\"operation\":\"open_stream\"}");
+        }
+        return nullptr;
+    }
+    g_streams.fetch_add(1);
+    auto* stream = new ReactorInputStream();
+    stream->id = "stream-" + std::to_string(++g_streams_opened);
+    return stream;
+}
+
+const char* reactor_input_stream_id(const ReactorInputStream* stream) {
+    return stream == nullptr ? nullptr : stream->id.c_str();
+}
+
+static char* stream_refused(const ReactorInputStream* stream) {
+    const std::string json =
+        "{\"code\":\"stream_refused\",\"message\":\"refused\",\"stream_id\":\"" + stream->id +
+        "\"}";
+    return owned(json.c_str());
+}
+
+/// Reads the last sample, so a buffer shorter than the counts say is a read past the end.
+char* reactor_input_stream_write_audio(ReactorInputStream* stream, const int16_t* data,
+                                       uint32_t samples_per_channel, uint32_t sample_rate,
+                                       uint32_t num_channels) {
+    g_stream_audio_writes++;
+    g_last_stream_samples = samples_per_channel;
+    g_last_stream_rate = sample_rate;
+    g_last_stream_channels = num_channels;
+    if (data != nullptr && samples_per_channel > 0 && num_channels > 0) {
+        g_last_pixel = static_cast<uint8_t>(
+            data[static_cast<size_t>(samples_per_channel) * num_channels - 1] & 0xFF);
+    }
+    return g_stream_calls_fail ? stream_refused(stream) : nullptr;
+}
+
+/// Reads the last byte of `len`, as the real library copies all of it.
+char* reactor_input_stream_write_video(ReactorInputStream* stream, const uint8_t* data, size_t len,
+                                       uint32_t width, uint32_t height, int has_capture_time,
+                                       int64_t capture_time_us) {
+    g_stream_video_writes++;
+    g_last_stream_len = len;
+    g_last_stream_width = width;
+    g_last_stream_height = height;
+    g_last_stream_has_capture_time = has_capture_time;
+    g_last_stream_capture_time = capture_time_us;
+    if (data != nullptr && len > 0) g_last_pixel = data[len - 1];
+    return g_stream_calls_fail ? stream_refused(stream) : nullptr;
+}
+
+char* reactor_input_stream_end(ReactorInputStream* stream) {
+    g_stream_ends++;
+    return g_stream_calls_fail ? stream_refused(stream) : nullptr;
+}
+
+void reactor_input_stream_free(ReactorInputStream* stream) {
+    if (stream == nullptr) return;
+    g_streams.fetch_sub(1);
+    delete stream;
+}
+
 // ── Controls, for the harness only ───────────────────────────────────────────
 // Named fake_* rather than reactor_*: a reactor_* symbol here would be a new name in the ABI as
 // far as check-abi-parity.py is concerned.
+
+void fake_set_open_stream_fails(int fails) { g_open_stream_fails = fails; }
+void fake_set_stream_calls_fail(int fails) { g_stream_calls_fail = fails; }
+long fake_streams_outstanding(void) { return g_streams.load(); }
+const char* fake_last_stream_track(void) { return g_last_stream_track.c_str(); }
+uint32_t fake_stream_audio_writes(void) { return g_stream_audio_writes; }
+uint32_t fake_stream_video_writes(void) { return g_stream_video_writes; }
+uint32_t fake_stream_ends(void) { return g_stream_ends; }
+uint32_t fake_last_stream_samples(void) { return g_last_stream_samples; }
+uint32_t fake_last_stream_rate(void) { return g_last_stream_rate; }
+uint32_t fake_last_stream_channels(void) { return g_last_stream_channels; }
+size_t fake_last_stream_len(void) { return g_last_stream_len; }
+uint32_t fake_last_stream_width(void) { return g_last_stream_width; }
+uint32_t fake_last_stream_height(void) { return g_last_stream_height; }
+int fake_last_stream_has_capture_time(void) { return g_last_stream_has_capture_time; }
+int64_t fake_last_stream_capture_time(void) { return g_last_stream_capture_time; }
 
 void fake_set_destroy_result(int result) { g_destroy_result = result; }
 

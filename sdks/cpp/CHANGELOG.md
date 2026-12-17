@@ -10,6 +10,14 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Streams, experimental. `Track::open_stream()` opens a move-only
+  `reactor::InputStream` on an input track: `write()` sends a piece at once, in
+  the shape `push_frame` takes for the track's kind (`Samples` of int16 PCM from
+  8 to 192 kHz with 1 to 8 channels, or BGRA `Bytes` with a width and height),
+  and `end()` ends it; destroying it releases it, ending it first, best effort.
+  The model reads each frame tagged with the stream's id, then an end frame.
+  Needs reactor-runtime 3.13.0 or later and no `publish()`; declared in
+  `<reactor/input_stream.hpp>`; example `10_stream.cpp`.
 - `StreamRefusedError`, the class for the runtime's `stream_refused` code: the
   runtime (3.13.0 or later) refused a stream on an input track. Experimental.
 

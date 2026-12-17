@@ -184,6 +184,8 @@ void Track::push_encoded_frame(const EncodedFrame& frame) {
   client("push an encoded frame")->push_encoded_video(name_, frame);
 }
 
+InputStream Track::open_stream() { return client("open a stream")->open_stream(name_); }
+
 // ── TrackList ────────────────────────────────────────────────────────────────
 
 TrackList TrackList::with_kind(TrackKind kind) const {
@@ -1033,6 +1035,31 @@ std::function<void()> ClientImpl::prepare_audio(const std::string& name, Samples
     ffi().push_audio_frame(handle, name.c_str(), pcm.data,
                            static_cast<std::uint32_t>(pcm.size / channels), sample_rate, channels);
   };
+}
+
+InputStream ClientImpl::open_stream(const std::string& name) {
+  const auto tracks = declared_tracks();
+  const Declared* found = find_declared(tracks, name);
+  const Declared declared_track =
+      require_sendable(name, found == nullptr ? std::nullopt : std::optional<Declared>{*found},
+                       names_of(tracks), "open a stream on");
+  // No require_published(): a stream's first frames give the track to this
+  // client, without a sender behind the slot.
+  ReactorHandle* handle = require_ready_handle("open a stream on", name);
+
+  char* raw_error = nullptr;
+  ReactorInputStream* stream = ffi().open_stream(handle, name.c_str(), &raw_error);
+  const OwnedString error{raw_error};
+  if (stream == nullptr) {
+    throw_error_payload(error.view(), "open_stream");
+  }
+  // Owned from here, so a copy below that throws still frees it.
+  std::unique_ptr<ReactorInputStream, decltype(ffi().input_stream_free)> owned{
+      stream, ffi().input_stream_free};
+  const char* raw_id = ffi().input_stream_id(stream);
+  std::string id = raw_id == nullptr ? std::string{} : std::string{raw_id};
+  std::string track_name = name;
+  return InputStream{owned.release(), std::move(id), std::move(track_name), declared_track.kind};
 }
 
 }  // namespace detail

@@ -49,6 +49,7 @@ if TYPE_CHECKING:  # pragma: no cover - types only
     from numpy.typing import NDArray
 
     from .client import Reactor
+    from .stream import InputStream
 
 _log = logging.getLogger(__name__)
 
@@ -456,6 +457,31 @@ class Track:
             started=started,
             generation=generation,
         )
+
+    def open_stream(self) -> InputStream:
+        """Open a stream on this input track: a run of frames with a start and an
+        end, sent on the data channel as fast as you have them. Sends nothing until
+        the first :meth:`InputStream.write`. Experimental: may change in a minor
+        release.
+
+        ::
+
+            with reactor.track("agent_audio").open_stream() as reply:
+                for chunk in tts.synthesize(text):
+                    reply.write(chunk, sample_rate=24000)
+
+        The model reads each frame tagged with the stream's id, then an end frame,
+        and up to four streams can be open on a track at once. A stream needs no
+        :meth:`publish`: its first frames give the track to this client. It works
+        in streamed and stepped sessions, and in a stepped session its frames keep
+        their place among the steps sent around them.
+
+        Raises `ValueError` for a recvonly track, and `InvalidStateError` when the
+        session is not ready or the runtime takes no streams on the track, which
+        needs reactor-runtime 3.13.0 or later.
+        """
+        self._require_direction(TrackDirection.SENDONLY, "open_stream()")
+        return self._reactor()._open_stream(self)
 
     def push_encoded_frame(
         self,

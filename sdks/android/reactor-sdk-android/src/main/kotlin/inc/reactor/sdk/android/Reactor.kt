@@ -406,6 +406,11 @@ public class Reactor(
             ) {
                 requireHandle("pushFrame").pushAudioFrame(track, pcm, samplesPerChannel, sampleRate, channels)
             }
+
+            override fun openStream(
+                track: String,
+                errorOut: Array<String?>,
+            ): StreamHandle? = requireHandle("openStream").openStream(track, errorOut)
         }
 
     /**

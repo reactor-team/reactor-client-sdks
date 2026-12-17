@@ -8,12 +8,17 @@ import inc.reactor.sdk.android.Reactor
 import inc.reactor.sdk.android.TrackDirection
 import inc.reactor.sdk.android.TrackKind
 import inc.reactor.sdk.android.VideoFrame
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.PI
+import kotlin.math.sin
 
 /**
  * The scenarios, numbered as `sdks/python/examples/`.
@@ -42,6 +47,9 @@ public object Scenarios {
      */
     private val steppedModel: String? = BuildConfig.REACTOR_STEPPED_MODEL.takeIf { it.isNotBlank() }
 
+    /** The model 10 streams into, passed at install time: it needs an input audio track. */
+    private val streamModel: String? = BuildConfig.REACTOR_STREAM_MODEL.takeIf { it.isNotBlank() }
+
     public data class Scenario(
         val number: String,
         val title: String,
@@ -59,6 +67,7 @@ public object Scenarios {
             Scenario("06", "Record and download a clip", HELIOS, ::recordClip),
             Scenario("07", "Read the frame trailer", HELIOS, ::frameMetadata),
             Scenario("09", "Step a stepped session", steppedModel ?: "set -PreactorSteppedModel", ::steppedGeneration),
+            Scenario("10", "Stream audio", streamModel ?: "set -PreactorStreamModel", ::streamAudio),
         )
 
     /**
@@ -399,6 +408,82 @@ public object Scenarios {
                 }
             }
         }
+    }
+
+    /**
+     * 10 · Streams — a run of audio with a start and an end. Experimental.
+     *
+     * A stream sends one input track a run of frames on the data channel, as fast as you have
+     * them, with an explicit end: one reply of speech, say, that a talking-avatar model starts
+     * rendering before the whole reply has arrived. The model reads every frame tagged with the
+     * stream's id, then an end frame, so it never has to guess where a reply stops from silence.
+     *
+     * A stream needs no `publish()`. It needs reactor-runtime 3.13.0 or later, which takes streams
+     * on every input track; on an older runtime `openStream()` throws. This sends two replies of a
+     * tone, each written in 100 ms pieces as fast as the SDK takes them, into the track named by
+     * `-PreactorStreamInputTrack` (`agent_audio` by default).
+     */
+    private suspend fun streamAudio(
+        apiKey: String,
+        log: Log,
+        @Suppress("UNUSED_PARAMETER") sink: FrameSink?,
+    ) {
+        val model =
+            streamModel ?: run {
+                log("install with -PreactorStreamModel=owner/name: a model with an input audio track")
+                return
+            }
+        val inputTrack = BuildConfig.REACTOR_STREAM_INPUT_TRACK.ifBlank { "agent_audio" }
+        withReactor(model, apiKey, log) { reactor ->
+            coroutineScope {
+                // A refused stream arrives here as a StreamRefusedException naming it.
+                val errors = launch { reactor.errors.collect { log("error: $it") } }
+                reactor.status.first { it == ConnectionStatus.READY }
+
+                val track = reactor.track(inputTrack)
+                for (hz in listOf(440.0, 660.0)) {
+                    track.openStream().use { reply ->
+                        val pcm = tone(hz, seconds = 2.0)
+                        val piece = STREAM_RATE / 10 * 2 // 100 ms of samples, in bytes
+                        var start = 0
+                        while (start < pcm.capacity()) {
+                            val end = minOf(start + piece, pcm.capacity())
+                            pcm.limit(end)
+                            pcm.position(start)
+                            reply.write(
+                                pcm,
+                                samplesPerChannel = (end - start) / 2,
+                                sampleRate = STREAM_RATE,
+                                channels = 1,
+                            )
+                            start = end
+                        }
+                        // Ended here, where a failure throws: close() at the end of use { } ends a
+                        // stream too, but only best effort.
+                        reply.end()
+                        log("sent ${reply.id}: 2 s at ${hz.toInt()} Hz")
+                    }
+                }
+
+                delay(5_000)
+                errors.cancel()
+            }
+        }
+    }
+
+    private const val STREAM_RATE = 24_000
+
+    /** Mono int16 PCM of a sine at [hz], little-endian in a direct buffer as a stream reads it. */
+    private fun tone(
+        hz: Double,
+        seconds: Double,
+    ): ByteBuffer {
+        val count = (STREAM_RATE * seconds).toInt()
+        val pcm = ByteBuffer.allocateDirect(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until count) {
+            pcm.putShort((8000 * sin(2 * PI * hz * i / STREAM_RATE)).toInt().toShort())
+        }
+        return pcm.flip() as ByteBuffer
     }
 
     private const val STEP_WIDTH = 320

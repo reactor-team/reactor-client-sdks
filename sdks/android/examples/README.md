@@ -15,6 +15,7 @@ grid.
 | 06 | Request a clip and download it | `reactor/helios` |
 | 07 | The per-frame trailer: id, sender timestamp, `user_data` | `reactor/helios` |
 | 09 | A stepped session: `Generation.STEPPED`, frames pushed into a step, `step()` and its per-track arrays, kept files and model error | any model with stepped generation (`-PreactorSteppedModel`) |
+| 10 | Streams (experimental): `openStream()`, two replies of a tone written in 100 ms pieces, each ended | any model with an input audio track, on reactor-runtime 3.13.0 or later (`-PreactorStreamModel`) |
 
 Every example shares one spine — connect, wait for ready, give the model the
 minimum it needs, receive frames — and adds one call on top. The diff against 01
@@ -31,6 +32,10 @@ Then pick a scenario on the device.
 09 has no default model: it needs one with stepped generation. Pass it at install time with `-PreactorSteppedModel=owner/name`, and
 `-PreactorSteppedInputTrack=<track>` to push a frame into each step through a
 sendonly video track it declares.
+
+10 has no default model either: pass one with an input audio track with
+`-PreactorStreamModel=owner/name`, and `-PreactorStreamInputTrack=<track>` when
+that track is not named `agent_audio`.
 
 **The key is passed at install time and never compiled into a committed file.** A
 shipped app would mint a short-lived token on its own backend and pass it as

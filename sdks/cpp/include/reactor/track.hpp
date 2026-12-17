@@ -94,6 +94,7 @@ enum class VideoCodec : std::uint8_t {
 std::string_view to_string(VideoCodec codec) noexcept;
 
 struct EncodedFrame;
+class InputStream;
 
 /// A decoded video frame.
 ///
@@ -341,6 +342,31 @@ class Track {
 
   /// The same, for a frame described as an `EncodedFrame`.
   void push_encoded_frame(const EncodedFrame& frame);
+
+  /// Open a stream on this input track: a run of frames with a start and an
+  /// end, sent on the data channel as fast as you have them. Sends nothing
+  /// until the first `InputStream::write`. Experimental: may change in a minor
+  /// release.
+  ///
+  /// ```cpp
+  /// auto reply = client.track("agent_audio").open_stream();
+  /// for (const auto& chunk : tts.synthesize(text)) {
+  ///   reply.write(reactor::Samples{chunk.data(), chunk.size()}, 24'000);
+  /// }
+  /// reply.end();
+  /// ```
+  ///
+  /// The model reads each frame tagged with the stream's id, then an end frame,
+  /// and up to four streams can be open on a track at once. A stream needs no
+  /// `publish()`: its first frames give the track to this client. It works in
+  /// streamed and stepped sessions, and in a stepped session its frames keep
+  /// their place among the steps sent around them. Declared in
+  /// `<reactor/input_stream.hpp>`, which `<reactor/reactor.hpp>` includes.
+  ///
+  /// Throws `InvalidStateError` on a recvonly track, when the session is not
+  /// `Ready`, or when the runtime takes no streams on the track, which needs
+  /// reactor-runtime 3.13.0 or later.
+  InputStream open_stream();
 
  private:
   friend class Reactor;

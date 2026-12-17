@@ -254,7 +254,7 @@ public final class Track {
         requireSendable("pushFrame");
         requireKind(TrackKind.VIDEO, "a BGRA or RGB byte[]", "a short[] of PCM");
         requirePublished("pushFrame");
-        requireExactFrameSize(pixels, format, width, height);
+        requireExactFrameSize("pushFrame", pixels, format, width, height);
         // The native library takes BGRA only, so RGB is converted here, checked first, before the
         // push is handed back.
         byte[] bgra = format == PixelFormat.RGB ? rgbToBgra(pixels) : pixels;
@@ -262,7 +262,7 @@ public final class Track {
     }
 
     /** RGB to BGRA, the alpha the wire format needs added opaque, as the Python SDK does. */
-    private static byte[] rgbToBgra(byte[] rgb) {
+    static byte[] rgbToBgra(byte[] rgb) {
         int pixels = rgb.length / 3;
         byte[] bgra = new byte[pixels * 4];
         for (int i = 0; i < pixels; i++) {
@@ -383,6 +383,38 @@ public final class Track {
     }
 
     /**
+     * Opens a stream on this input track: a run of frames with a start and an end, sent on the data
+     * channel as fast as the caller has them. Sends nothing until the first {@link
+     * TrackStream#write(short[], int, int) write}.
+     *
+     * <pre>{@code
+     * try (TrackStream reply = reactor.track("agent_audio").openStream()) {
+     *     for (short[] chunk : speech) {           // int16 PCM, as it is generated
+     *         reply.write(chunk, 24_000, 1);
+     *     }
+     *     reply.end();
+     * }
+     * }</pre>
+     *
+     * <p>The model reads each frame tagged with the stream's id, then an end frame. Up to four
+     * streams can be open on a track at once. A stream needs no {@link #publish()}: its first frames
+     * give the track to this client. It works in streamed and stepped sessions; in a stepped session
+     * its frames keep their place among the steps sent around them. It needs reactor-runtime 3.13.0
+     * or later, on a track the session marks as taking streams.
+     *
+     * <p>Experimental: may change in a minor release.
+     *
+     * @return the stream, which the caller must {@link TrackStream#close() close}
+     * @throws InvalidStateException when this track is recvonly, the session is not ready, the
+     *     runtime takes no streams on the track, the client is closed, or the native library
+     *     predates streams
+     */
+    public TrackStream openStream() {
+        requireSendable("openStream");
+        return new TrackStream(peer.openStream(name), name, kind);
+    }
+
+    /**
      * Checks one frame of a step's media as the method that takes its kind would, and returns its
      * push. The step checks every frame before it pushes any: the native buffer can only be
      * cleared whole, so a frame refused halfway through would leave the ones before it to ride the
@@ -440,22 +472,22 @@ public final class Track {
                                 + " the session leaving ready.");
     }
 
-    private void requireExactFrameSize(byte[] pixels, PixelFormat format, int width, int height) {
+    static void requireExactFrameSize(String operation, byte[] pixels, PixelFormat format, int width, int height) {
         if (width <= 0 || height <= 0) {
-            throw refusal("pushFrame", "width and height must both be positive; got " + width + "x" + height + ".");
+            throw refusal(operation, "width and height must both be positive; got " + width + "x" + height + ".");
         }
         // Computed in long, because width * height * 4 overflows int at about 23000x23000 and an
         // overflowed comparison would accept a buffer far too small and read past its end.
         long required = (long) width * height * format.bytesPerPixel();
         if (pixels.length != required) {
             throw refusal(
-                    "pushFrame",
+                    operation,
                     "a " + width + "x" + height + " " + format + " frame needs exactly " + required + " bytes; got "
                             + pixels.length + ".");
         }
     }
 
-    private static ReactorException refusal(String operation, String message) {
+    static ReactorException refusal(String operation, String message) {
         return ReactorException.of(ErrorCode.INVALID_STATE.code(), message, null, operation, null);
     }
 

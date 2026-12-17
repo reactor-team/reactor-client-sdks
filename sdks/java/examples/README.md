@@ -1,6 +1,6 @@
 # Examples
 
-Nine scenarios, numbered as in every other Reactor SDK. Each one teaches exactly
+Eleven scenarios, numbered as in every other Reactor SDK. Each one teaches exactly
 one thing, and each is a parity requirement rather than documentation: an example
 missing from a binding is a code path that binding has never run.
 
@@ -44,12 +44,15 @@ examples share a file for.
 | 07 | Read the per-frame trailer: frame id, sender timestamp, tag | `reactor/helios` |
 | 08 | Read what `sendCommand` actually hands back | `reactor/helios` |
 | 09 | A stepped session: `generation(Generation.STEPPED)`, frames pushed into a step, `step()` and its per-track arrays, kept files and model error | any model with stepped generation (`REACTOR_MODEL`) |
+| 10 | A stream (experimental): `openStream()`, audio written faster than real time, and its end | any model with an input audio track, on reactor-runtime 3.13.0 or later (`REACTOR_MODEL`) |
 
 04 uses a different model because it needs one that declares a **sendonly**
 track to push into; Helios only produces. 09 has no default model at all: it needs
 one with stepped generation, named in `REACTOR_MODEL`, and reads
 `REACTOR_INPUT_TRACK`, `REACTOR_STEP_COMMAND`, `REACTOR_PROMPT` and
-`REACTOR_STEPS` to shape each step — see its own header.
+`REACTOR_STEPS` to shape each step — see its own header. 10 has none either: it
+streams to the input audio track named in `REACTOR_INPUT_TRACK` (default
+`agent_audio`) of the model in `REACTOR_MODEL`.
 
 ## Things these cost to learn
 

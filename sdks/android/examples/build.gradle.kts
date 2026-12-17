@@ -50,7 +50,7 @@ android {
             "REACTOR_API_KEY",
             "\"${project.findProperty("reactorApiKey") ?: ""}\"",
         )
-        // The one exception: 09 needs a model with stepped generation, and names none.
+        // The exceptions: 09 needs a model with stepped generation, and names none.
         // -PreactorSteppedModel=owner/name, and optionally
         // -PreactorSteppedInputTrack=<a sendonly video track it declares> to push into.
         buildConfigField(
@@ -62,6 +62,18 @@ android {
             "String",
             "REACTOR_STEPPED_INPUT_TRACK",
             "\"${project.findProperty("reactorSteppedInputTrack") ?: ""}\"",
+        )
+        // And 10, which streams into a model's input audio track: -PreactorStreamModel=owner/name,
+        // and -PreactorStreamInputTrack=<track> when it is not named agent_audio.
+        buildConfigField(
+            "String",
+            "REACTOR_STREAM_MODEL",
+            "\"${project.findProperty("reactorStreamModel") ?: ""}\"",
+        )
+        buildConfigField(
+            "String",
+            "REACTOR_STREAM_INPUT_TRACK",
+            "\"${project.findProperty("reactorStreamInputTrack") ?: ""}\"",
         )
     }
 

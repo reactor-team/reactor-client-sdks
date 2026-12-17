@@ -197,6 +197,7 @@ add_library(
   src/detail/log.cpp
   src/auth.cpp
   src/errors.cpp
+  src/input_stream.cpp
   src/reactor.cpp
   src/recording.cpp
   src/stats.cpp
