@@ -11,9 +11,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.35.0, and its
+- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.36.0, and its
   libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p18`,
   which is built with H.265's RTP packetizer and SDP negotiation.
+- A received audio track now gives every 10 ms block while its remote sends,
+  silence included, so a pause arrives at its true length. Before, all-zero
+  blocks did not arrive: 2 s of silence between two sounds arrived as a few
+  milliseconds. Code that treats each received audio frame as speech must look
+  at the samples. When the remote stops sending, frames stop after about 1 s,
+  as before.
 - On macOS, `timeMicros()` counts from the first time the process reads it,
   starting at about one hour, instead of from the machine's boot. Only the
   difference between two readings taken in one process means anything. A
