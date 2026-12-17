@@ -20,6 +20,7 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 use reactor_core::backoff::PollConfig;
 use reactor_core::error::{CoreError, ErrorDetails, ReactorError};
 use reactor_core::events::ReactorEvent;
+use reactor_core::input_stream::InputStream;
 use reactor_core::peer::{PeerEvent, PeerTransport};
 use reactor_core::protocol::session::{
     GenerationMode, TrackCapability, TrackDirection as SessionTrackDirection,
@@ -274,7 +275,9 @@ fn call(callback: &Option<Function>, arguments: &[JsValue]) {
 /// ```
 #[wasm_bindgen]
 pub struct ReactorClient {
-    reactor: Rc<Reactor>,
+    // `Arc` rather than `Rc` because the core's `Reactor::open_stream` hands
+    // a stream a weak reference to its client, which is a `sync::Weak`.
+    reactor: Arc<Reactor>,
     // `Arc` rather than `Rc` because the core's dependency aliases are `Arc<dyn
     // …>` on every target; the client keeps the concrete type alongside so it
     // can reach the browser objects the traits have no vocabulary for.
@@ -328,7 +331,7 @@ impl ReactorClient {
         // Under wasm the core's `Shared*` aliases drop their `Send + Sync`
         // bound, which is what lets a transport built out of browser handles be
         // one of them at all.
-        let reactor = Rc::new(Reactor::new(
+        let reactor = Arc::new(Reactor::new(
             ReactorDeps {
                 http: Arc::new(WasmHttpClient),
                 auth: auth.clone() as reactor_core::SharedAuth,
@@ -654,7 +657,7 @@ impl ReactorClient {
             .reactor
             .begin_step(state, commands)
             .map_err(|e| error_value(&e.details(Some("step"))))?;
-        let reactor = Rc::clone(&self.reactor);
+        let reactor = Arc::clone(&self.reactor);
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             let output = reactor
                 .send_step(request)
@@ -913,6 +916,23 @@ impl ReactorClient {
     #[wasm_bindgen(js_name = clearStepInputs)]
     pub fn clear_step_inputs(&self) {
         self.reactor.clear_step_inputs();
+    }
+
+    // ── Streams ───────────────────────────────────────────────────────────────
+
+    /// Open a stream on the input track `name`: a run of frames with a start
+    /// and an end, sent on the data channel as fast as the caller has them.
+    /// Sends nothing until the first write, and needs no `publishTrack`.
+    /// Throws `INVALID_STATE` when the session is not ready, `name` is not
+    /// one of its input tracks, or the runtime takes no streams on it
+    /// (reactor-runtime 3.13.0 or later takes them). Experimental: may change
+    /// in a minor release.
+    #[wasm_bindgen(js_name = openStream)]
+    pub fn open_stream(&self, name: String) -> Result<StreamHandle, JsValue> {
+        self.reactor
+            .open_stream(&name)
+            .map(|stream| StreamHandle { stream })
+            .map_err(|e| error_value(&e.details(Some("openStream"))))
     }
 
     // ── Recording ─────────────────────────────────────────────────────────────
@@ -1526,6 +1546,86 @@ fn error_value(details: &ErrorDetails) -> JsValue {
         }
     }
     error.into()
+}
+
+/// A stream on one input track, from `ReactorClient.openStream`: see the
+/// core's `InputStream`. Every call is synchronous: a write hands its frames
+/// to the data channel and returns, or throws and sends nothing. `free()`
+/// releases it, ending a stream that sent frames and has not ended.
+/// Experimental: may change in a minor release.
+#[wasm_bindgen]
+pub struct StreamHandle {
+    stream: InputStream,
+}
+
+#[wasm_bindgen]
+impl StreamHandle {
+    /// The stream's id, as the model reads it in each frame's metadata and as
+    /// a `stream_refused` error names it.
+    pub fn id(&self) -> String {
+        self.stream.id().to_string()
+    }
+
+    /// The input track the stream feeds.
+    #[wasm_bindgen(js_name = trackName)]
+    pub fn track_name(&self) -> String {
+        self.stream.track_name().to_string()
+    }
+
+    /// Send interleaved signed 16-bit PCM, `channels` samples per frame, at
+    /// `sampleRate`: 8000 to 192000 Hz with 1 to 8 channels, and the same as
+    /// the stream's first write. Audio larger than one data-channel message
+    /// goes out as several.
+    #[wasm_bindgen(js_name = writeAudio)]
+    pub fn write_audio(
+        &self,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u32,
+    ) -> Result<(), JsValue> {
+        self.stream
+            .write_audio(samples, sample_rate, channels)
+            .map_err(|e| error_value(&e.details(Some("writeStream"))))
+    }
+
+    /// Send one picture of `width * height` pixels in `format` (`"rgba"`, the
+    /// default, `"rgb"` or `"bgra"`), stamped with `captureTimeUs` when
+    /// given. It travels as RGB in one data-channel message, and throws
+    /// `MESSAGE_TOO_LARGE` when it does not fit.
+    #[wasm_bindgen(js_name = writeVideo)]
+    pub fn write_video(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        format: Option<PixelFormatInput>,
+        capture_time_us: Option<f64>,
+    ) -> Result<(), JsValue> {
+        const OPERATION: &str = "writeStream";
+        let track = self.stream.track_name();
+        let format =
+            PixelFormat::parse(format.and_then(|f| JsValue::from(f).as_string()).as_deref())
+                .map_err(|e| invalid(&format!("{OPERATION}('{track}'): {e}")))?;
+        check_size(data.len(), width, height, format)
+            .map_err(|e| invalid(&format!("{OPERATION}('{track}'): {e}")))?;
+        let layout = match format {
+            PixelFormat::Rgba => PixelLayout::Rgba,
+            PixelFormat::Rgb => PixelLayout::Rgb,
+            PixelFormat::Bgra => PixelLayout::Bgra,
+        };
+        let capture_time_us = capture_time(capture_time_us, OPERATION, track)?;
+        self.stream
+            .write_video(data, width, height, layout, capture_time_us)
+            .map_err(|e| error_value(&e.details(Some(OPERATION))))
+    }
+
+    /// End the stream: the model reads its end frame after its last one. A
+    /// stream that sent nothing, or has ended, returns and sends nothing.
+    pub fn end(&self) -> Result<(), JsValue> {
+        self.stream
+            .end()
+            .map_err(|e| error_value(&e.details(Some("endStream"))))
+    }
 }
 
 /// A pushed frame's `captureTimeUs`, in whole microseconds.

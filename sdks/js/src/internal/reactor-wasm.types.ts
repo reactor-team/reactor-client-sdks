@@ -297,6 +297,24 @@ export type ErrorListener = (error: ReactorError) => void;
 export type CapabilitiesListener = (capabilities: Capabilities) => void;
 
 /** The `#[wasm_bindgen]` class itself, as JavaScript sees it. */
+/** A stream from `ReactorClient.openStream()`. Every call is synchronous and
+ *  throws, sending nothing, on failure. `free()` releases it, ending a stream
+ *  that sent frames and has not ended. Experimental. */
+export declare class StreamHandle {
+  free(): void;
+  id(): string;
+  trackName(): string;
+  writeAudio(samples: Int16Array, sampleRate: number, channels: number): void;
+  writeVideo(
+    data: Uint8Array,
+    width: number,
+    height: number,
+    format?: PixelFormat | null,
+    captureTimeUs?: number | null,
+  ): void;
+  end(): void;
+}
+
 export declare class ReactorClient {
   constructor(options: ClientOptions, jwt?: JwtSource | null);
 
@@ -410,6 +428,10 @@ export declare class ReactorClient {
   /** Throws what `pushAudioFrame` would refuse of `samples`, and buffers
    *  nothing. */
   checkAudioFrame(name: string, samples: Int16Array, channels: number): void;
+  /** A stream on input track `name`. Sends nothing; throws INVALID_STATE
+   *  when the session is not ready, `name` is not an input track, or the
+   *  runtime takes no streams on it. Experimental. */
+  openStream(name: string): StreamHandle;
 
   requestClip(durationSeconds: number): Promise<Clip>;
   requestRecording(): Promise<Clip>;
