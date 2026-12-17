@@ -334,6 +334,34 @@ await reactor.step();
   with a `StepRefusedError` naming the frame in `entry`; a runtime that predates encoded frames
   refuses them the same way.
 
+## Streams
+
+> **Experimental.** Streams may change in a minor release.
+
+A stream sends an input track a run of frames with a start and an end, on the data channel, as
+fast as you have them: one reply of speech, say, that a talking-avatar model starts rendering
+before the whole reply has arrived. The model reads every frame tagged with the stream's `id`,
+then an end frame.
+
+```ts
+const reply = reactor.openStream('agent_audio');
+for await (const samples of tts.synthesize(text)) { // Int16Array PCM, as it is generated
+  await reply.write({ samples, sampleRate: 24000 });
+}
+await reply.end();
+reply.close();
+```
+
+`write()` takes what `pushFrame()` takes for the track's kind: interleaved `Int16Array` PCM from
+8 to 192 kHz with 1 to 8 channels, or a picture (a `VideoFrame`, an `ImageData` or raw pixels,
+with `captureTimeUs` in its options). The first write fixes an audio stream's rate and channels.
+A stream needs no `publishTrack()`, works in streamed and stepped sessions (a `step()` waits for
+every write called before it), and up to four can be open on a track at once. It needs
+reactor-runtime 3.13.0 or later; on an older runtime `openStream()` throws an
+`InvalidStateError`. When the runtime refuses a stream, the `error` event reports a
+`StreamRefusedError` and every later `write()` and `end()` rejects with it. A stream ends with
+its connection: after a reconnect, open a new one. `close()` releases it.
+
 ## Recording and clips
 
 ```ts

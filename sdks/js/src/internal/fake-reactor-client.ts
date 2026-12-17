@@ -262,6 +262,9 @@ export class FakeReactorClient {
     this.capabilitiesReceivedListener?.(capabilities);
   }
 
+  /** Steps and stream calls, in the order they reached the binding, as
+   *  `step` and `<method>:<stream id>`. */
+  callLog: string[] = [];
   stepCalls: Array<{
     state: Record<string, unknown> | null | undefined;
     commands: StepCommand[] | null | undefined;
@@ -274,6 +277,7 @@ export class FakeReactorClient {
     commands?: StepCommand[] | null,
   ): Promise<StepResult> {
     this.stepCalls.push({ state, commands });
+    this.callLog.push('step');
     if (this.stepImpl) {
       return this.stepImpl();
     }
@@ -373,6 +377,23 @@ export class FakeReactorClient {
   }> = [];
   pushAudioFrame(name: string, samples: Int16Array, sampleRate: number, channels: number): void {
     this.pushAudioFrameCalls.push({ name, samples, sampleRate, channels });
+  }
+
+  /** Every stream opened, in order. */
+  streams: FakeStreamHandle[] = [];
+  /** Thrown by the next `openStream()`, once, when set. */
+  openStreamError: Error | undefined;
+  openStream(name: string): FakeStreamHandle {
+    const error = this.openStreamError;
+
+    if (error) {
+      this.openStreamError = undefined;
+      throw error;
+    }
+    const stream = new FakeStreamHandle(`stream-${this.streams.length + 1}`, name, this.callLog);
+
+    this.streams.push(stream);
+    return stream;
   }
 
   clearStepInputsCalls = 0;
@@ -480,5 +501,66 @@ export class FakeReactorClient {
   uploadFile(file: Blob, name: string | undefined): Promise<FileRef> {
     this.uploadFileCalls.push({ file, name });
     return Promise.resolve(this.uploadFileResult);
+  }
+}
+
+/** A fake `StreamHandle`, recording each call into its client's `callLog`
+ *  and its own lists. */
+export class FakeStreamHandle {
+  writeAudioCalls: Array<{ samples: Int16Array; sampleRate: number; channels: number }> = [];
+  writeVideoCalls: Array<{
+    data: Uint8Array;
+    width: number;
+    height: number;
+    format: PixelFormat | null | undefined;
+    captureTimeUs: number | null | undefined;
+  }> = [];
+  endCalls = 0;
+  freeCalls = 0;
+  /** Thrown by every write and end, when set. */
+  error: Error | undefined;
+
+  constructor(
+    private readonly streamId: string,
+    private readonly track: string,
+    private readonly log: string[],
+  ) {}
+
+  id(): string {
+    return this.streamId;
+  }
+  trackName(): string {
+    return this.track;
+  }
+  writeAudio(samples: Int16Array, sampleRate: number, channels: number): void {
+    this.log.push(`writeAudio:${this.streamId}`);
+    this.throwIfFailing();
+    this.writeAudioCalls.push({ samples, sampleRate, channels });
+  }
+  writeVideo(
+    data: Uint8Array,
+    width: number,
+    height: number,
+    format?: PixelFormat | null,
+    captureTimeUs?: number | null,
+  ): void {
+    this.log.push(`writeVideo:${this.streamId}`);
+    this.throwIfFailing();
+    this.writeVideoCalls.push({ data, width, height, format, captureTimeUs });
+  }
+  end(): void {
+    this.log.push(`end:${this.streamId}`);
+    this.throwIfFailing();
+    this.endCalls += 1;
+  }
+  free(): void {
+    this.log.push(`free:${this.streamId}`);
+    this.freeCalls += 1;
+  }
+
+  private throwIfFailing(): void {
+    if (this.error) {
+      throw this.error;
+    }
   }
 }

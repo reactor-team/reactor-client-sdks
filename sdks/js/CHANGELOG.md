@@ -11,6 +11,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Streams, experimental. `reactor.openStream(track)` returns an `InputStream`
+  on an input track: `write()` sends a piece at once, in what `pushFrame()`
+  takes for the track's kind (`Int16Array` PCM from 8 to 192 kHz with 1 to 8
+  channels, or a picture), `end()` ends it and `close()` releases it. Writes
+  keep their place among pushes and steps. The model reads each frame tagged
+  with the stream's id, then an end frame. Needs reactor-runtime 3.13.0 or
+  later and no `publishTrack()`.
 - `StreamRefusedError`, the class for the runtime's `stream_refused` code: the
   runtime (3.13.0 or later) refused a stream on an input track. Experimental.
   `TrackCapability` gains `streams`, true on each input track of a runtime

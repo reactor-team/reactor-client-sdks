@@ -1,4 +1,6 @@
 export { Reactor } from './reactor';
+export { InputStream } from './input-stream';
+export type { StreamWriteOptions } from './input-stream';
 export {
   ReactorError,
   NetworkError,

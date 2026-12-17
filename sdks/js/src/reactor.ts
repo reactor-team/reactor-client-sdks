@@ -5,6 +5,7 @@ import { InvalidStateError, toReactorError, type ReactorError } from './errors';
 import { Emitter } from './internal/emitter';
 import { toEncodedBytes } from './internal/encoded-frames';
 import { extractFileRefs, rewriteNestedFileRefs, toPublicFileRef } from './internal/file-ref';
+import { InputStream } from './input-stream';
 import { holdFrame, isAudioFrame, toPixels, type Pixels } from './internal/push-frames';
 import { toPublicClip } from './internal/recording';
 import {
@@ -811,6 +812,55 @@ export class Reactor implements Disposable {
    */
   async pushFrame(trackName: string, frame: PushFrame, options: PushFrameOptions = {}): Promise<void> {
     return this.pushTo(trackName, undefined, frame, options);
+  }
+
+  /**
+   * Opens a stream on the input track `trackName`: a run of frames with a
+   * start and an end, sent on the data channel as fast as you have them —
+   * one reply of speech, say, which a talking-avatar model renders as it
+   * arrives. Sends nothing until the first `write()`. See `InputStream`.
+   * Experimental: may change in a minor release.
+   *
+   * ```ts
+   * const reply = reactor.openStream('agent_audio');
+   * await reply.write({ samples, sampleRate: 24000 });
+   * await reply.end();
+   * reply.close();
+   * ```
+   *
+   * Needs no `publishTrack()`: a stream's first frames give the track to
+   * this client. Works in streamed and stepped sessions, and up to four
+   * streams can be open on a track at once. Throws an `InvalidStateError`
+   * when the session is not connected, `trackName` is not one of its input
+   * tracks, or the runtime takes no streams on it (reactor-runtime 3.13.0
+   * or later takes them).
+   */
+  openStream(trackName: string): InputStream {
+    this.assertNotDisposed();
+    try {
+      const client = this.client;
+
+      if (!client) {
+        throw new InvalidStateError(`openStream('${trackName}') needs a connected session`, {
+          operation: 'openStream',
+        });
+      }
+      return new InputStream(client.openStream(trackName), {
+        enqueue: (task) => this.enqueuePush(task),
+        captureError: (cause) => this.captureError(cause),
+      });
+    } catch (cause) {
+      throw this.captureError(cause);
+    }
+  }
+
+  /** Runs `task` in the push line: after every push, write and step called
+   *  before it, and before any called after. */
+  private enqueuePush(task: () => Promise<void> | void): Promise<void> {
+    const queued = this.pendingPushes.then(task);
+
+    this.pendingPushes = queued.catch(() => undefined);
+    return queued;
   }
 
   /** `pushFrame()`, for the track's current publication or, from a
