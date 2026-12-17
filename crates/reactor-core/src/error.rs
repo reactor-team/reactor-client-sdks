@@ -354,6 +354,11 @@ pub enum CoreError {
     #[error("step result track '{track}' has a frame in unsupported encoding {encoding}")]
     UnsupportedFrameEncoding { track: String, encoding: i32 },
 
+    /// The runtime refused the stream (`stream_refused`) and drops the rest
+    /// of it, so its handle refuses every later write and its end.
+    #[error("the runtime refused stream '{stream_id}' on track '{track}'")]
+    StreamRefused { track: String, stream_id: String },
+
     /// `ReactorOptions::preset_tracks` disagreed with the coordinator's real
     /// `capabilities.tracks` once `poll_session_ready()` resolved. The SDP
     /// offer built from the preset (concurrently, as the optimization this
@@ -397,6 +402,7 @@ impl CoreError {
             CoreError::StepCommandFailed { .. } => codes::STEP_COMMAND_FAILED,
             CoreError::StepSessionEnded { .. } => codes::STEP_SESSION_ENDED,
             CoreError::UnsupportedFrameEncoding { .. } => codes::UNSUPPORTED_FRAME_ENCODING,
+            CoreError::StreamRefused { .. } => codes::STREAM_REFUSED,
             CoreError::Http(_) => codes::NETWORK_ERROR,
             CoreError::Status { status, .. } => match status {
                 401 | 403 => codes::UNAUTHORIZED,
@@ -481,8 +487,14 @@ impl CoreError {
                 CoreError::StepCommandFailed { command_code, .. } => command_code.clone(),
                 _ => None,
             },
-            track: None,
-            stream_id: None,
+            track: match self {
+                CoreError::StreamRefused { track, .. } => Some(track.clone()),
+                _ => None,
+            },
+            stream_id: match self {
+                CoreError::StreamRefused { stream_id, .. } => Some(stream_id.clone()),
+                _ => None,
+            },
         }
     }
 }

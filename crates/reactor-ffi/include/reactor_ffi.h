@@ -1279,6 +1279,119 @@ void reactor_push_audio_frame(
     uint32_t        num_channels
 );
 
+/* ── Streams ──────────────────────────────────────────────────────────────── */
+
+/*
+ * Experimental: the reactor_open_stream and reactor_input_stream_* functions
+ * may change in a minor release.
+ *
+ * A stream is a run of frames to one input track of the model, with a start
+ * and an end, sent on the data channel as fast as the client has them: one
+ * reply of speech, say, which a talking-avatar model renders as it arrives.
+ * The model reads each frame tagged with the stream's id, then an end frame.
+ * Streams work in streamed and stepped sessions; in a stepped session a
+ * stream's frames keep their place among the steps sent around them.
+ *
+ * The runtime takes streams on an input track whose reactor_tracks() entry
+ * has "streams": true (reactor-runtime 3.13.0 or later).  A stream needs no
+ * reactor_publish_track(): its first frames give the track to this client.
+ * Up to four streams can be open on a track at once.
+ *
+ * Every call is synchronous.  A write hands its frames to the data channel
+ * and returns null, or returns a heap JSON error object, the shape every
+ * completion reports, which the caller frees with reactor_free_string(); a
+ * write that fails sends nothing.  The first write sets an audio stream's
+ * rate and channels, and every later write must match.  A stream ends with
+ * reactor_input_stream_end(), or with its connection: after a reconnect its
+ * writes fail with INVALID_STATE.  When the runtime refuses a stream, on_error
+ * reports stream_refused with the stream's "stream_id", and every later write
+ * and end on its handle returns stream_refused.
+ *
+ * Calls on one stream from several threads are taken one at a time.
+ */
+
+/* A stream on one input track. */
+typedef struct ReactorInputStream ReactorInputStream;
+
+/*
+ * Open a stream on the input track track_name.  Sends nothing.
+ *
+ * Returns the stream, to release with reactor_input_stream_free(), or NULL
+ * with a JSON error object in error_out when error_out is not NULL (free it
+ * with reactor_free_string()): INVALID_STATE when the session is not ready,
+ * the track is not one of its input tracks, or the runtime takes no streams
+ * on it.
+ */
+ReactorInputStream *reactor_open_stream(
+    ReactorHandle  *handle,
+    const char     *track_name,
+    char          **error_out
+);
+
+/*
+ * The stream's id: what the model reads in each frame's metadata, and what
+ * a stream_refused error names.  Borrowed: valid until
+ * reactor_input_stream_free(), never freed by the caller.  NULL only if
+ * stream is NULL.
+ */
+const char *reactor_input_stream_id(const ReactorInputStream *stream);
+
+/*
+ * Send interleaved int16 PCM: samples_per_channel frames of num_channels
+ * channels (1 to 8) at sample_rate (8000 to 192000 Hz).  The runtime mixes it
+ * to mono and resamples it to the track's rate.  Audio larger than one
+ * data-channel message is sent as several.
+ *
+ * NULL on success; on failure a JSON error object, and nothing sent:
+ * INVALID_STATE for a video track, a format out of range or different from
+ * the first write's, no samples, a stream that has ended or whose connection
+ * closed; stream_refused for a refused stream; DISCONNECTED while the session
+ * is not ready.  data must hold samples_per_channel * num_channels values.
+ */
+char *reactor_input_stream_write_audio(
+    ReactorInputStream *stream,
+    const int16_t      *data,
+    uint32_t            samples_per_channel,
+    uint32_t            sample_rate,
+    uint32_t            num_channels
+);
+
+/*
+ * Send one picture: len bytes of BGRA (B, G, R, A), width * height * 4,
+ * stamped with capture_time_us when has_capture_time is not zero.  The model
+ * reads it as RGB with the stream's metadata.
+ *
+ * NULL on success; on failure a JSON error object, and nothing sent, as
+ * reactor_input_stream_write_audio(), plus INVALID_STATE for an audio track
+ * or a len that is not width * height * 4, and MESSAGE_TOO_LARGE for a
+ * picture larger than one data-channel message, which cannot be split.
+ */
+char *reactor_input_stream_write_video(
+    ReactorInputStream *stream,
+    const uint8_t      *data,
+    size_t              len,
+    uint32_t            width,
+    uint32_t            height,
+    int                 has_capture_time,
+    int64_t             capture_time_us
+);
+
+/*
+ * End the stream: the model reads its end frame after its last one.  A
+ * stream that sent nothing, or has ended, returns NULL and sends nothing.
+ * NULL on success; on failure a JSON error object and the stream stays open
+ * (stream_refused for a refused stream, DISCONNECTED while the session is not
+ * ready).
+ */
+char *reactor_input_stream_end(ReactorInputStream *stream);
+
+/*
+ * Release the stream.  One that sent frames and has not ended is ended
+ * first, best effort.  stream must not be in use by another call, and must
+ * not be used again.
+ */
+void reactor_input_stream_free(ReactorInputStream *stream);
+
 /* ── Robot ────────────────────────────────────────────────────────────────── */
 
 /*

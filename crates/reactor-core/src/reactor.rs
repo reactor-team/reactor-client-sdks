@@ -21,6 +21,7 @@ use crate::coordinator::{CoordinatorClient, CoordinatorConfig};
 use crate::data::{DataCorrelator, PendingData};
 use crate::error::{codes, CoreError, ErrorDetails, ReactorError};
 use crate::events::{Dispatcher, ReactorEvent};
+use crate::input_stream::{InputStream, StreamRegistry, StreamSend};
 use crate::message_stages::{
     self, sort_message_stages, CommandEntry, MessageStageReporter, MessageTimes,
 };
@@ -372,6 +373,9 @@ pub struct Reactor {
     /// and to write while a new connection begins: a push of the connection
     /// before is through, or refused, before the next one starts.
     push_gate: RwLock<()>,
+    /// The streams opened on this client, so a refusal from the runtime
+    /// reaches the handle of the stream it names.
+    streams: Arc<StreamRegistry>,
     dispatcher: Dispatcher,
     control: ControlCorrelator,
     data: DataCorrelator,
@@ -499,6 +503,7 @@ impl Reactor {
             generation: Mutex::new(options.generation),
             adopted_generation: std::sync::atomic::AtomicBool::new(false),
             push_gate: RwLock::new(()),
+            streams: Arc::default(),
             state: Mutex::new(State {
                 auto_resume_tracks: options.auto_resume_tracks,
                 sdp_max_attempts: options.sdp_poll.max_attempts,
@@ -1241,6 +1246,11 @@ impl Reactor {
                 // A refused stream stays refused: sending it again is refused
                 // the same way.
                 let recoverable = error.code != codes::STREAM_REFUSED;
+                if error.code == codes::STREAM_REFUSED {
+                    if let Some(stream_id) = &error.stream_id {
+                        self.streams.refuse(stream_id);
+                    }
+                }
                 let mut details = ErrorDetails::new(error.code, error.message, recoverable);
                 details.track = error.track;
                 details.stream_id = error.stream_id;
@@ -2277,6 +2287,97 @@ impl Reactor {
             self.step_inputs.request_keyframes(&encoded);
             self.emit_error(error.details(Some("push_frames")));
         }
+    }
+
+    /// Open a stream on the input track `track`: a run of frames to it, with
+    /// a start and an end, sent on the data channel as fast as the caller has
+    /// them. See [`InputStream`]. Experimental: may change in a minor release.
+    ///
+    /// Sends nothing: the stream starts with its first write. Needs no
+    /// [`Self::publish_track`], since the runtime gives a stream's client
+    /// the track. Fails at once with `INVALID_STATE` when the session is not
+    /// ready, `track` is not one of its input tracks, or the runtime does not
+    /// take streams on it: its session descriptor does not mark the track
+    /// `"streams": true`, which needs reactor-runtime 3.13.0 or later.
+    pub fn open_stream(self: &Arc<Self>, track: &str) -> Result<InputStream, CoreError> {
+        if self.status() != ReactorStatus::Ready {
+            return Err(CoreError::InvalidState(format!(
+                "open_stream('{track}') needs a connected session"
+            )));
+        }
+        let kind = {
+            let state = self.state.lock().unwrap();
+            let tracks = state
+                .capabilities
+                .as_ref()
+                .map(|c| c.tracks.as_slice())
+                .unwrap_or_default();
+            let inputs = || {
+                tracks
+                    .iter()
+                    .filter(|t| t.direction == TrackDirection::Sendonly)
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            match tracks.iter().find(|t| t.name == track) {
+                None => {
+                    return Err(CoreError::InvalidState(format!(
+                        "the session has no track '{track}'; its input tracks are: [{}]",
+                        inputs()
+                    )))
+                }
+                Some(t) if t.direction != TrackDirection::Sendonly => {
+                    return Err(CoreError::InvalidState(format!(
+                        "'{track}' is an output track; a stream feeds an input track: [{}]",
+                        inputs()
+                    )))
+                }
+                Some(t) if !t.streams => {
+                    return Err(CoreError::InvalidState(format!(
+                        "the runtime takes no streams on '{track}'; streams need \
+                         reactor-runtime 3.13.0 or later"
+                    )))
+                }
+                Some(t) => t.kind,
+            }
+        };
+        Ok(InputStream::open(
+            self,
+            &self.streams,
+            track,
+            kind,
+            self.push_begin(),
+        ))
+    }
+
+    /// Send a stream's `PushFrames` `payloads`, in order, on `connection`:
+    /// behind the steps, commands and pushes sent before them, and before
+    /// any sent after, as [`Self::push_step_input`] keeps a push. Held for
+    /// the whole send, the push gate keeps a new connection from beginning
+    /// in between.
+    pub(crate) fn send_stream(&self, connection: u64, payloads: &[Vec<u8>]) -> StreamSend {
+        let Some(_gate) = self.pushing_on(connection) else {
+            return StreamSend::ConnectionGone;
+        };
+        if self.status() != ReactorStatus::Ready {
+            return StreamSend::Failed {
+                sent: 0,
+                error: CoreError::Disconnected("the session is not connected".into()),
+            };
+        }
+        let _serialized = self.push_lock.lock().unwrap();
+        for (sent, payload) in payloads.iter().enumerate() {
+            if let Err(error) = self.peer.send_data(payload, true) {
+                return StreamSend::Failed { sent, error };
+            }
+        }
+        StreamSend::Sent
+    }
+
+    /// The largest data-channel message the connection carries.
+    pub(crate) fn max_message_bytes(&self) -> usize {
+        self.peer.max_message_bytes()
     }
 
     /// Whether `track_name` is an input track of a stepped session, whose
@@ -5758,4 +5859,5 @@ mod tests {
     }
 
     mod stepped;
+    mod streams;
 }

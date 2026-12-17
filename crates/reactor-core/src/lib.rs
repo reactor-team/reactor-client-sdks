@@ -27,6 +27,7 @@ mod device;
 pub mod error;
 pub mod events;
 pub mod http;
+pub mod input_stream;
 pub mod message_stages;
 pub mod messaging;
 pub mod peer;
