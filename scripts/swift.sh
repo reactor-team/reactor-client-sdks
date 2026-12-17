@@ -99,6 +99,37 @@ resolve_device_sdk() {
     exit 0
 }
 
+# The xcodebuild flag for SIMULATOR_DESTINATION_TIMEOUT: how many seconds
+# xcodebuild searches for a Simulator destination before it gives up. Empty when
+# the variable is unset, which leaves xcodebuild's own wait of about a minute, so
+# a mistyped destination or a missing runtime on a contributor's Mac still fails
+# quickly. CI sets the variable where a hosted runner has taken longer than that
+# to list its simulators (ci.yml's swift-tvos-simulator job).
+destination_timeout_flags=()
+if [ -n "${SIMULATOR_DESTINATION_TIMEOUT:-}" ]; then
+    destination_timeout_flags=(-destination-timeout "$SIMULATOR_DESTINATION_TIMEOUT")
+fi
+
+# What CoreSimulator lists, to stderr, for a run where xcodebuild found no
+# destination. Whether the runtimes and devices were there at all tells a
+# simulator service that is slow or stuck from a destination that names nothing.
+#
+# simctl asks the service xcodebuild just gave up on, so each call is ended
+# after a minute: the alarm perl sets outlives its exec. A job that fails is
+# better than one that waits out the runner's own limit for a listing.
+print_simulator_state() {
+    local simctl_bin what
+    if ! simctl_bin="$(xcrun --find simctl 2>/dev/null)"; then
+        echo "swift.sh: no simctl to list the simulators with." >&2
+        return 0
+    fi
+    for what in runtimes devices; do
+        echo "swift.sh: simctl list $what:" >&2
+        perl -e 'alarm shift; exec @ARGV' 60 "$simctl_bin" list "$what" >&2 \
+            || echo "swift.sh: simctl list $what failed, or gave no answer in 60 seconds (status $?)." >&2
+    done
+}
+
 # The device triple to build for on one platform (`iOS` or `tvOS`, as the
 # manifest spells it), with the floor Package.swift declares rather than a
 # number repeated here — a manifest that raises its floor must not leave this
@@ -384,6 +415,7 @@ case "${1:-}" in
             REACTOR_XCFRAMEWORK="$REACTOR_XCFRAMEWORK" "$xcodebuild_bin" build-for-testing \
                 -scheme reactor-sdk-Package \
                 -destination "$SIMULATOR_DESTINATION" \
+                ${destination_timeout_flags[@]+"${destination_timeout_flags[@]}"} \
                 -derivedDataPath "$derived_data" \
                 -only-testing:IntegrationTests \
                 -skipMacroValidation
@@ -431,6 +463,7 @@ case "${1:-}" in
         "$REPO_ROOT/scripts/retry.sh" "$xcodebuild_bin" test-without-building \
             -xctestrun "$xctestrun" \
             -destination "$SIMULATOR_DESTINATION" \
+            ${destination_timeout_flags[@]+"${destination_timeout_flags[@]}"} \
             -only-testing:IntegrationTests ${serial_flags[@]+"${serial_flags[@]}"}
         ;;
     test-tvos-simulator)
@@ -466,19 +499,32 @@ case "${1:-}" in
         derived_data="$(mktemp -d)"
         trap 'rm -rf "$derived_data"' EXIT
 
+        status=0
         (
-            cd "$REPO_ROOT"
+            # Spelled out: `set -e` does not apply inside a subshell whose
+            # status is tested, as the `||` below tests this one's.
+            cd "$REPO_ROOT" || exit 1
             # $(inherited) is for Xcode to expand, not the shell.
             # shellcheck disable=SC2016
             REACTOR_XCFRAMEWORK="$REACTOR_XCFRAMEWORK" "$xcodebuild_bin" test \
                 -scheme reactor-sdk-Package \
                 -destination "$SIMULATOR_DESTINATION" \
+                ${destination_timeout_flags[@]+"${destination_timeout_flags[@]}"} \
                 -derivedDataPath "$derived_data" \
                 -skip-testing:IntegrationTests \
                 -skip-testing:EnduranceTests \
                 -skipMacroValidation \
                 'OTHER_LDFLAGS=$(inherited) -Xlinker -ObjC'
-        )
+        ) || status=$?
+        # 70 is xcodebuild finding no destination (seen on Xcode 26.6 to 27.3).
+        # The one time CI hit it, xcodebuild listed no simulator for any
+        # platform, which does not say why. Only for 70: any other failure, a
+        # failing test among them, keeps its own output last.
+        if [ "$status" -eq 70 ]; then
+            echo "swift.sh: xcodebuild found no destination (exit 70). What CoreSimulator lists:" >&2
+            print_simulator_state
+        fi
+        [ "$status" -eq 0 ] || exit "$status"
         ;;
     run)
         # `swift run 01_connect_and_receive` on its own fails with a wall of
