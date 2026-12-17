@@ -11,6 +11,8 @@ request as the bump.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-17
+
 ### Changed
 
 - The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.36.0, and its

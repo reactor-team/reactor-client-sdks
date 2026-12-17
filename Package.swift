@@ -51,7 +51,7 @@ import PackageDescription
 // changing its value — so the directive below has to stay even after
 // release-swift.yml fills this in, not just while it reads `nil`.
 // swift-format-ignore
-let releasedFFI: (url: String, checksum: String)? = (url: "https://github.com/reactor-team/reactor-client-sdks/releases/download/v1.8.0/ReactorFFI.xcframework.zip", checksum: "a8f8e61154f75e040be1b8147f8c756d2c4eaaf358b50562741c404206d0b07d")
+let releasedFFI: (url: String, checksum: String)? = (url: "https://github.com/reactor-team/reactor-client-sdks/releases/download/v1.9.0/ReactorFFI.xcframework.zip", checksum: "70145c8acd96ae3a78b5017cedebd0220b96c4e3f81c0913b99ba5dd584f1127")
 
 let ffiTarget: Target = {
     if let archive = Context.environment["REACTOR_XCFRAMEWORK"] {
@@ -89,7 +89,7 @@ let package = Package(
     // unavailable on tvOS.)
     //
     // The XCFramework has a tvOS device slice and a tvOS simulator slice from
-    // the release after 1.8.0, whose archive has neither.
+    // 1.9.0; 1.8.0's archive has neither.
     platforms: [
         .macOS(.v13),
         .iOS(.v16),
