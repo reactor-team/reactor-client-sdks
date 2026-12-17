@@ -107,6 +107,12 @@ pub mod codes {
     pub const STEP_SESSION_ENDED: &str = "step_session_ended";
     /// A step result carried a frame in an encoding this client cannot decode.
     pub const UNSUPPORTED_FRAME_ENCODING: &str = "UNSUPPORTED_FRAME_ENCODING";
+    /// The runtime refused a stream on an input track and drops the rest of
+    /// it: the track does not take it, a fifth stream opened on the track,
+    /// another client holds the track, or the stream's first frames do not
+    /// fit the track. The error names the track and the stream. Lowercase, as
+    /// the runtime sends it. Experimental: may change in a minor release.
+    pub const STREAM_REFUSED: &str = "stream_refused";
     /// A failure that fits none of the above.
     pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
 }
@@ -165,6 +171,11 @@ pub struct ErrorDetails {
     /// keyframe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>,
+    /// The stream the failure is about, when the runtime named one: for
+    /// `stream_refused`, the id of the refused stream. Experimental: may
+    /// change in a minor release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
 }
 
 impl ErrorDetails {
@@ -181,6 +192,7 @@ impl ErrorDetails {
             entry: None,
             command_code: None,
             track: None,
+            stream_id: None,
         }
     }
 }
@@ -470,6 +482,7 @@ impl CoreError {
                 _ => None,
             },
             track: None,
+            stream_id: None,
         }
     }
 }

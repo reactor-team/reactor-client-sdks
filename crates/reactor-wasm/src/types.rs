@@ -116,6 +116,11 @@ export interface TrackCapability {
   name: string;
   kind: TrackKind;
   direction: TrackDirection;
+  /** Whether the track takes streams: runs of frames with a start and an
+   *  end, sent on the data channel. A runtime that supports them marks every
+   *  input track; an older runtime leaves it out. Experimental: may change in
+   *  a minor release. */
+  streams?: boolean;
 }
 
 export interface TrackMappingEntry extends TrackCapability {

@@ -392,6 +392,22 @@ public class StepSessionEndedException internal constructor(
 ) : ReactorException(code, message, status, operation, retryAfterMs, cause, wireRecoverable)
 
 /**
+ * The runtime refused a stream on an input track and drops the rest of it: the track does not take
+ * it, a fifth stream opened on the track, another client holds the track, or the stream's first
+ * frames do not fit the track. Code `stream_refused`, lowercase as the runtime sends it.
+ * Experimental: may change in a minor release.
+ */
+public class StreamRefusedException internal constructor(
+    code: String,
+    message: String,
+    status: Int? = null,
+    operation: String? = null,
+    retryAfterMs: Long? = null,
+    cause: Throwable? = null,
+    wireRecoverable: Boolean? = null,
+) : ReactorException(code, message, status, operation, retryAfterMs, cause, wireRecoverable)
+
+/**
  * A code this SDK does not know.
  *
  * The platform can reject a control request, command or recording with a code of its own, so the

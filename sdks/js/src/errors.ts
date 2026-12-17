@@ -255,6 +255,15 @@ export class UnsupportedFrameEncodingError extends ReactorError {
   static override readonly code = 'UNSUPPORTED_FRAME_ENCODING';
 }
 
+/** The runtime refused a stream on an input track and drops the rest of it:
+ *  the track does not take it, a fifth stream opened on the track, another
+ *  client holds the track, or the stream's first frames do not fit the track.
+ *  Lowercase, as the runtime sends it. Experimental: may change in a minor
+ *  release. */
+export class StreamRefusedError extends ReactorError {
+  static override readonly code = 'stream_refused';
+}
+
 /** Every code this package has a class for. Anything else — a platform code
  *  for a rejected request — falls back to `ReactorError` with `code` set to
  *  it. */
@@ -284,6 +293,7 @@ const ERROR_CLASSES = [
   StepCommandFailedError,
   StepSessionEndedError,
   UnsupportedFrameEncodingError,
+  StreamRefusedError,
 ] as const;
 
 interface ReactorErrorClass {

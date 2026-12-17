@@ -464,6 +464,7 @@ mod tests {
             kind: WireTrackKind::Video as i32,
             frames: vec![raw("uint8", vec![1, 1, 3], vec![1, 2, 3])],
             rate: 0.0,
+            ..Default::default()
         }];
         let request = build_request_step(
             json!({"prompt": "a cat"}),

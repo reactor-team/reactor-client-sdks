@@ -26,6 +26,7 @@ export {
   StepCommandFailedError,
   StepSessionEndedError,
   UnsupportedFrameEncodingError,
+  StreamRefusedError,
 } from './errors';
 export {
   DEFAULT_PLAYLIST_POLL_SLACK_MS,

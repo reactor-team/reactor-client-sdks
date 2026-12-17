@@ -79,6 +79,8 @@ inline constexpr std::string_view STEP_NOT_READY = "step_not_ready";
 inline constexpr std::string_view STEP_RESULT_TOO_LARGE = "step_result_too_large";
 inline constexpr std::string_view STEP_COMMAND_FAILED = "step_command_failed";
 inline constexpr std::string_view STEP_SESSION_ENDED = "step_session_ended";
+// Lowercase, as the runtime sends it. Experimental: may change in a minor release.
+inline constexpr std::string_view STREAM_REFUSED = "stream_refused";
 inline constexpr std::string_view INTERNAL_ERROR = "INTERNAL_ERROR";
 
 }  // namespace codes
@@ -151,8 +153,8 @@ class ReactorError : public std::runtime_error {
 
 /// Declare a subclass.
 ///
-/// Twenty-four of these differ only in name and code, so they are generated from one
-/// list: a hand-written set is twenty-four chances to paste the wrong code in, or to
+/// Twenty-five of these differ only in name and code, so they are generated from one
+/// list: a hand-written set is twenty-five chances to paste the wrong code in, or to
 /// forget the `rethrow` override that keeps the type from being sliced away.
 #define REACTOR_ERROR_CLASSES(X)                                                                   \
   X(NetworkError, NETWORK_ERROR)              /* the request never got a reply */                  \
@@ -179,7 +181,8 @@ class ReactorError : public std::runtime_error {
   X(StepNotReadyError, STEP_NOT_READY)              /* session cannot step yet */                  \
   X(StepResultTooLargeError, STEP_RESULT_TOO_LARGE) /* step result over one message */             \
   X(StepCommandFailedError, STEP_COMMAND_FAILED)    /* a step's call failed */                     \
-  X(StepSessionEndedError, STEP_SESSION_ENDED)      /* session ended before result */
+  X(StepSessionEndedError, STEP_SESSION_ENDED)      /* session ended before result */              \
+  X(StreamRefusedError, STREAM_REFUSED)             /* runtime refused a stream */
 
 namespace detail {
 

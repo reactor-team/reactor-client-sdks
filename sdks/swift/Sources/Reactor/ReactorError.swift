@@ -234,6 +234,13 @@ extension ReactorError {
         /// the outcome.
         public static let stepSessionEnded = Code(rawValue: "step_session_ended")
 
+        /// The runtime refused a stream on an input track and drops the rest
+        /// of it: the track does not take it, a fifth stream opened on the
+        /// track, another client holds the track, or the stream's first frames
+        /// do not fit the track. Lowercase, as the runtime sends it.
+        /// Experimental: may change in a minor release.
+        public static let streamRefused = Code(rawValue: "stream_refused")
+
         /// A failure with no better classification.
         public static let internalError = Code(rawValue: "INTERNAL_ERROR")
     }
@@ -321,6 +328,9 @@ extension ReactorError {
 
     /// Matches an error whose code is ``Code/stepSessionEnded``.
     public static var stepSessionEnded: Code { .stepSessionEnded }
+
+    /// Matches an error whose code is ``Code/streamRefused``.
+    public static var streamRefused: Code { .streamRefused }
 
     /// Matches an error whose code is ``Code/internalError``.
     public static var internalError: Code { .internalError }

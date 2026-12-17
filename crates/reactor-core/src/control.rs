@@ -174,6 +174,7 @@ mod tests {
                 code: "PUBLISHER_SLOT_TAKEN".into(),
                 message: "taken".into(),
                 track: None,
+                stream_id: None,
             }),
         );
         c.handle_message(&bytes);
@@ -259,6 +260,7 @@ mod tests {
                 code: "X".into(),
                 message: "y".into(),
                 track: None,
+                stream_id: None,
             }),
         );
         // Unknown request_id: still decodes and returns the payload, just

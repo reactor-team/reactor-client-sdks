@@ -652,6 +652,7 @@ mod tests {
             name: name.into(),
             kind,
             direction,
+            streams: false,
         }
     }
 

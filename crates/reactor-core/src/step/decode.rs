@@ -576,12 +576,14 @@ mod tests {
                         ..raw("uint8", vec![1, 2, 3], vec![0; 6])
                     }],
                     rate: 24.0,
+                    ..Default::default()
                 },
                 TrackFrames {
                     track: "main_audio".into(),
                     kind: WireTrackKind::Audio as i32,
                     frames: vec![raw("int16", vec![1, 2], vec![0; 4])],
                     rate: 48_000.0,
+                    ..Default::default()
                 },
             ],
             elapsed_seconds: 0.25,
@@ -854,6 +856,7 @@ mod tests {
                     ..raw("uint8", vec![1], vec![0])
                 }],
                 rate: 0.0,
+                ..Default::default()
             }],
             elapsed_seconds: 0.0,
             files: vec![],
@@ -963,6 +966,7 @@ mod tests {
             kind: WireTrackKind::Video as i32,
             frames,
             rate: 0.0,
+            ..Default::default()
         }
     }
 

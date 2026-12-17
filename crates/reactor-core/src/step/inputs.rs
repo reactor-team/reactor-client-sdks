@@ -40,6 +40,7 @@ pub fn pushed_frame(track: &str, kind: WireTrackKind, frame: Frame) -> TrackFram
         frames: vec![frame],
         // A pushed frame carries no rate of its own to declare.
         rate: 0.0,
+        ..Default::default()
     }
 }
 
@@ -69,6 +70,7 @@ impl Buffered {
                     frames: Vec::new(),
                     // A pushed frame carries no rate of its own to declare.
                     rate: 0.0,
+                    ..Default::default()
                 };
                 self.bytes += track_bytes(&frames);
                 self.tracks.push(frames);
@@ -534,6 +536,7 @@ mod tests {
             kind: WireTrackKind::Video as i32,
             frames: vec![],
             rate: 0.0,
+            ..Default::default()
         };
         let max = REQUEST_STEP_ENVELOPE_BYTES
             + track_bytes(&track("a"))
@@ -604,6 +607,7 @@ mod tests {
             kind: WireTrackKind::Video as i32,
             frames: vec![],
             rate: 0.0,
+            ..Default::default()
         };
         // Room for the track and 2 of its frames: the keyframe goes.
         let max = REQUEST_STEP_ENVELOPE_BYTES + track_bytes(&track) + 2 * frame_bytes(&encoded(0));
@@ -648,6 +652,7 @@ mod tests {
             kind: WireTrackKind::Video as i32,
             frames: vec![],
             rate: 0.0,
+            ..Default::default()
         };
         // Room for both tracks and 2 frames.
         let max = REQUEST_STEP_ENVELOPE_BYTES
@@ -775,6 +780,7 @@ mod tests {
             kind: WireTrackKind::Video as i32,
             frames: vec![],
             rate: 0.0,
+            ..Default::default()
         };
         let max = REQUEST_STEP_ENVELOPE_BYTES + track_bytes(&track) + 2 * frame_bytes(&h264(0));
         for byte in 1..=3 {

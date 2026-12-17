@@ -9,6 +9,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `StreamRefusedError`, the class for the runtime's `stream_refused` code: the
+  runtime (3.13.0 or later) refused a stream on an input track. Experimental.
+  `TrackCapability` gains `streams`, true on each input track of a runtime
+  that takes streams.
+
 ## [3.5.0]
 
 ### Added
