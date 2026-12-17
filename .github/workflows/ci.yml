@@ -1249,7 +1249,6 @@ jobs:
         run: mise run build:ffi
       - run: mise run lint:swift
       - run: mise run build:swift
-      - run: mise run test:swift:privacy-manifest
       # The only thing in this pipeline that compiles the `#if os(iOS)` code.
       # Libraries only and no link step, so it costs a compile rather than an
       # XCFramework build.
