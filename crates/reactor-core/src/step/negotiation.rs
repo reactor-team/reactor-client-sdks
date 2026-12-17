@@ -902,6 +902,7 @@ m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:3\r\n"
                 name: entry.name,
                 kind: entry.kind,
                 direction: entry.direction,
+                streams: false,
             })
             .collect();
         let preferences = CodecPreferences::default();

@@ -61,6 +61,7 @@ internal enum class ErrorCode(
     STEP_RESULT_TOO_LARGE("step_result_too_large", false, ::StepResultTooLargeException),
     STEP_COMMAND_FAILED("step_command_failed", false, ::StepCommandFailedException),
     STEP_SESSION_ENDED("step_session_ended", false, ::StepSessionEndedException),
+    STREAM_REFUSED("stream_refused", false, ::StreamRefusedException),
     ;
 
     internal companion object {

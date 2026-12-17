@@ -382,6 +382,7 @@ mod tests {
                 code: "BAD_COMMAND".into(),
                 message: "unknown command".into(),
                 track: None,
+                stream_id: None,
             }),
         );
         let handled = c.handle_message(&bytes).unwrap();
@@ -427,6 +428,7 @@ mod tests {
                 code: "X".into(),
                 message: "y".into(),
                 track: None,
+                stream_id: None,
             }),
         );
         let handled = c.handle_message(&bytes).unwrap();

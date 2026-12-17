@@ -336,6 +336,18 @@ class StepSessionEndedError(ReactorError):
     code = "step_session_ended"
 
 
+class StreamRefusedError(ReactorError):
+    """The runtime refused a stream on an input track and drops the rest of it.
+
+    The track does not take it, a fifth stream opened on the track, another
+    client holds the track, or the stream's first frames do not fit the track.
+    Lowercase, as the runtime sends it. Experimental: may change in a minor
+    release.
+    """
+
+    code = "stream_refused"
+
+
 #: Every code this package has a class for. Anything else — a platform code for a
 #: rejected request — falls back to `ReactorError` with `code` set to it.
 ERROR_CLASSES: tuple[type[ReactorError], ...] = (
@@ -364,6 +376,7 @@ ERROR_CLASSES: tuple[type[ReactorError], ...] = (
     StepResultTooLargeError,
     StepCommandFailedError,
     StepSessionEndedError,
+    StreamRefusedError,
 )
 
 _BY_CODE: dict[str, type[ReactorError]] = {cls.code: cls for cls in ERROR_CLASSES}

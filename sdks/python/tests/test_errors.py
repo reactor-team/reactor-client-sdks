@@ -33,6 +33,7 @@ from reactor_sdk import (
     StepRefusedError,
     StepResultTooLargeError,
     StepSessionEndedError,
+    StreamRefusedError,
     UnauthorizedError,
     UnsupportedFrameEncodingError,
 )
@@ -69,6 +70,7 @@ class TestCodeToClass:
             ("step_result_too_large", StepResultTooLargeError),
             ("step_command_failed", StepCommandFailedError),
             ("step_session_ended", StepSessionEndedError),
+            ("stream_refused", StreamRefusedError),
         ],
     )
     def test_a_known_code_raises_its_own_class(self, code: str, expected: type) -> None:

@@ -937,6 +937,7 @@ async fn a_step_sends_one_request_with_state_commands_and_buffered_inputs() {
                 kind: WireTrackKind::Video as i32,
                 frames: vec![raw_frame(9)],
                 rate: 0.0,
+                ..Default::default()
             }],
             elapsed_seconds: 1.5,
             files: vec![],
@@ -1150,6 +1151,7 @@ async fn an_error_reply_to_a_step_passes_its_code_through() {
             code: "model_crashed".into(),
             message: "no".into(),
             track: None,
+            stream_id: None,
         }),
     )
     .await;
@@ -1179,6 +1181,7 @@ async fn a_step_result_in_an_unknown_encoding_fails_typed() {
                     ..raw_frame(0)
                 }],
                 rate: 0.0,
+                ..Default::default()
             }],
             elapsed_seconds: 0.0,
             files: vec![],
@@ -1263,6 +1266,7 @@ async fn a_paused_stepped_input_takes_no_frames_until_resumed() {
                 name: "cam".into(),
                 kind: SessionTrackKind::Video,
                 direction: TrackDirection::Sendonly,
+                streams: false,
             },
         ],
         commands: None,
@@ -1309,6 +1313,7 @@ fn stepped_pushes_to_tracks_the_session_does_not_take_are_dropped() {
                 name: "cam".into(),
                 kind: SessionTrackKind::Video,
                 direction: TrackDirection::Sendonly,
+                streams: false,
             },
         ],
         commands: None,
@@ -1415,6 +1420,7 @@ fn h264_result(step: u64, byte: u8, keyframe: bool) -> data_server_message::Payl
                 ..raw_frame(0)
             }],
             rate: 0.0,
+            ..Default::default()
         }],
         ..Default::default()
     })
@@ -1696,6 +1702,7 @@ async fn a_reconnect_resets_every_tracks_decoder() {
                     ..raw_frame(2)
                 }],
                 rate: 0.0,
+                ..Default::default()
             }],
             ..Default::default()
         }),
@@ -2022,6 +2029,7 @@ async fn a_stepped_preset_connect_with_encoding_off_negotiates_no_input_track() 
             name: "input".into(),
             kind: crate::protocol::session::TrackKind::Video,
             direction: TrackDirection::Sendonly,
+            streams: false,
         },
     ]);
     let reactor = Arc::new(Reactor::new(
@@ -2526,6 +2534,7 @@ async fn input_decode_failed_is_raised_with_its_track() {
             code: crate::step::INPUT_DECODE_FAILED.into(),
             message: "cannot decode".into(),
             track: track.map(Into::into),
+            stream_id: None,
         })
     };
 
@@ -2776,6 +2785,7 @@ mod webrtc_codecs {
                 code: crate::step::INPUT_DECODE_FAILED.into(),
                 message: "cannot decode".into(),
                 track: Some("cam".into()),
+                stream_id: None,
             }),
         )
         .await;
@@ -2977,6 +2987,7 @@ mod webrtc_codecs {
                         keyframe: encoded.key_frame,
                     }],
                     rate: 30.0,
+                    ..Default::default()
                 }],
                 ..Default::default()
             })

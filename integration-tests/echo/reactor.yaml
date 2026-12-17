@@ -29,5 +29,5 @@ runtime:
       bitrate_kbps: 128
 
 build:
-  runtime_version: "3.12.1"
+  runtime_version: "3.14.1"
   python_requirements: requirements.txt

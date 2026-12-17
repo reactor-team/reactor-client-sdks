@@ -80,6 +80,7 @@ export interface TrackCapability {
   name: string;
   kind: TrackKind;
   direction: TrackDirection;
+  streams?: boolean;
 }
 
 export interface TrackMappingEntry extends TrackCapability {

@@ -11,6 +11,12 @@ request as the bump.
 
 ## [Unreleased]
 
+### Added
+
+- `StreamRefusedException`, the class for the runtime's `stream_refused` code:
+  the runtime (3.13.0 or later) refused a stream on an input track.
+  Experimental.
+
 ### Changed
 
 - The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.34.0, and its

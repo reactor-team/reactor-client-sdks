@@ -23,6 +23,7 @@ import {
   StepRefusedError,
   StepResultTooLargeError,
   StepSessionEndedError,
+  StreamRefusedError,
   toReactorError,
   TransportError,
   UnauthorizedError,
@@ -149,6 +150,7 @@ describe('typed subclasses', () => {
     [StepCommandFailedError, 'step_command_failed'],
     [StepSessionEndedError, 'step_session_ended'],
     [UnsupportedFrameEncodingError, 'UNSUPPORTED_FRAME_ENCODING'],
+    [StreamRefusedError, 'stream_refused'],
   ];
 
   it.each(cases)('%s defaults its code and extends ReactorError', (ErrorClass, code) => {
@@ -183,6 +185,10 @@ describe('errorForCode', () => {
     expect(errorForCode('step_result_too_large')).toBe(StepResultTooLargeError);
     expect(errorForCode('step_command_failed')).toBe(StepCommandFailedError);
     expect(errorForCode('step_session_ended')).toBe(StepSessionEndedError);
+  });
+
+  it("matches the runtime's lowercase stream_refused as reactor-core passes it through", () => {
+    expect(errorForCode('stream_refused')).toBe(StreamRefusedError);
   });
 
   it('carries a step failure\'s entry and command_code from the payload', () => {

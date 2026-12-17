@@ -193,6 +193,9 @@ typedef struct ReactorCallbacks {
  *     "track":       the track a runtime error event names, present only when
  *                    it names one: for input_decode_failed, the input track
  *                    whose next pushed frame must be a keyframe
+ *     "stream_id":   the stream a runtime error event names, present only when
+ *                    it names one: for stream_refused, the refused stream.
+ *                    Experimental: may change in a minor release.
  *   }
  *
  * "code" is one of INVALID_STATE, DISCONNECTED, NETWORK_ERROR, REQUEST_TIMEOUT,
@@ -201,10 +204,11 @@ typedef struct ReactorCallbacks {
  * MESSAGE_TOO_LARGE, ABORTED, GENERATION_MODE_MISMATCH,
  * DATA_CHANNEL_CHUNKING_REQUIRED, UNSUPPORTED_FRAME_ENCODING, INTERNAL_ERROR,
  * step_refused, step_not_ready, step_result_too_large, step_command_failed,
- * step_session_ended — *or* a code the platform sent for a
+ * step_session_ended, stream_refused — *or* a code the platform sent for a
  * rejected control request, command, recording or step, which is open-ended.
- * (The five lowercase ones name the outcomes the runtime reports for a step;
- * see reactor_step.)  Treat
+ * (The first five lowercase ones name the outcomes the runtime reports for a
+ * step, see reactor_step; stream_refused is the runtime refusing a stream.)
+ * Treat
  * an unrecognised code as an error you cannot classify, never as a parse failure.
  *
  * on_error reports the same codes, in the same shape plus "timestamp_ms".  The
@@ -1070,7 +1074,9 @@ char *reactor_session_id(ReactorHandle *handle);
 /*
  * The tracks the runtime declared, as a JSON array of
  * [{"name":…,"kind":"video"|"audio","direction":"sendonly"|"recvonly"}] —
- * the same entries on_capabilities carries, readable at any time.
+ * the same entries on_capabilities carries, readable at any time.  An entry
+ * also has "streams": true when the track takes streams (experimental), which
+ * a runtime that supports them sets on every input track.
  *
  * "[]" before the session is accepted and after it is torn down, so a caller can
  * tell "no tracks yet" from a name it does not recognise.  Heap-allocated; free

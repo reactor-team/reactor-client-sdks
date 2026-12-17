@@ -9,6 +9,10 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ReactorError.Code.streamRefused`, for the runtime's `stream_refused` code:
+  the runtime (3.13.0 or later) refused a stream on an input track.
+  Experimental.
+
 - tvOS 17, experimental and receive-only. The package declares tvOS and the
   sources compile for it: `Reactor`, `ReactorVideoView` and `Speaker` are
   available, `Camera` and `Microphone` are marked unavailable on tvOS. The

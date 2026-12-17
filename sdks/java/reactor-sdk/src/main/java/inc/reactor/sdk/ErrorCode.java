@@ -75,7 +75,9 @@ public enum ErrorCode {
     /** @see StepCommandFailedException */
     STEP_COMMAND_FAILED("step_command_failed", false, StepCommandFailedException::new),
     /** @see StepSessionEndedException */
-    STEP_SESSION_ENDED("step_session_ended", false, StepSessionEndedException::new);
+    STEP_SESSION_ENDED("step_session_ended", false, StepSessionEndedException::new),
+    /** @see StreamRefusedException */
+    STREAM_REFUSED("stream_refused", false, StreamRefusedException::new);
 
     /** Builds the exception for one code. */
     @FunctionalInterface

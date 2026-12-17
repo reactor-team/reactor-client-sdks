@@ -306,10 +306,11 @@ tracks and nothing else, so a slot published before one is not published after i
 
 ## Errors
 
-One base `reactor::ReactorError` and twenty-four subclasses over the codes the
+One base `reactor::ReactorError` and twenty-five subclasses over the codes the
 core defines — seven of them only for stepped sessions:
 `GenerationModeMismatchError`, `StepRefusedError`, `StepNotReadyError`, `StepResultTooLargeError`,
-`StepCommandFailedError`, `StepSessionEndedError` and `UnsupportedFrameEncodingError`. The same type is what a failed call throws *and* what `on_error`
+`StepCommandFailedError`, `StepSessionEndedError` and `UnsupportedFrameEncodingError`, and one,
+`StreamRefusedError`, only for streams. The same type is what a failed call throws *and* what `on_error`
 delivers — they used to disagree in the Python SDK, and anything listening to the
 event reconnected in a loop against a token that would never work.
 

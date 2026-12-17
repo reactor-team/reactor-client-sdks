@@ -90,6 +90,12 @@ pub struct TrackCapability {
     pub name: String,
     pub kind: TrackKind,
     pub direction: TrackDirection,
+    /// Whether the track takes streams: runs of frames with a start and an
+    /// end, sent on the data channel. A runtime that supports them marks
+    /// every input track; an older runtime leaves the key out, which reads
+    /// as `false`. Experimental: may change in a minor release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streams: bool,
 }
 
 /// A command the model accepts, advertised in [`Capabilities`].
@@ -283,6 +289,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resp.capabilities.unwrap().tracks, []);
+    }
+
+    /// A runtime that supports streams marks its input tracks; an older one
+    /// leaves the key out, and the track reads as taking none.
+    #[test]
+    fn a_track_says_whether_it_takes_streams() {
+        let caps: Capabilities = serde_json::from_str(
+            r#"{
+                "protocol_version": "1.0",
+                "tracks": [
+                    {"name": "mic", "kind": "audio", "direction": "sendonly", "streams": true},
+                    {"name": "main_video", "kind": "video", "direction": "recvonly"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(caps.tracks[0].streams);
+        assert!(!caps.tracks[1].streams);
+
+        let back = serde_json::to_value(&caps.tracks).unwrap();
+        assert_eq!(back[0]["streams"], true);
+        assert!(back[1].get("streams").is_none());
     }
 
     #[test]

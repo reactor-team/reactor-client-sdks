@@ -272,9 +272,18 @@ fn tracks_match(a: &[TrackCapability], b: &[TrackCapability]) -> bool {
     // `b`" — that weaker check would let a preset with a duplicate name (e.g.
     // `[A, A]`) match real tracks `[A, B]`, since both `A`s independently find
     // a match in `b` while `B` goes unrepresented.
+    //
+    // `streams` is left out: it says what the runtime supports, not which
+    // tracks the model declares, so a preset written without it still matches.
+    let same = |x: &TrackCapability, y: &TrackCapability| {
+        x.name == y.name && x.kind == y.kind && x.direction == y.direction
+    };
     let mut remaining: Vec<&TrackCapability> = b.iter().collect();
     for track in a {
-        match remaining.iter().position(|candidate| *candidate == track) {
+        match remaining
+            .iter()
+            .position(|candidate| same(candidate, track))
+        {
             Some(index) => {
                 remaining.swap_remove(index);
             }
@@ -1229,8 +1238,12 @@ impl Reactor {
                         self.step_inputs.request_keyframe(track);
                     }
                 }
-                let mut details = ErrorDetails::new(error.code, error.message, true);
+                // A refused stream stays refused: sending it again is refused
+                // the same way.
+                let recoverable = error.code != codes::STREAM_REFUSED;
+                let mut details = ErrorDetails::new(error.code, error.message, recoverable);
                 details.track = error.track;
+                details.stream_id = error.stream_id;
                 self.emit_error(details);
             }
             Some(data_server_message::Payload::StepResult(result)) if !handled.correlated => {
@@ -3495,6 +3508,7 @@ mod tests {
                 code: "BAD_COMMAND".into(),
                 message: "rejected".into(),
                 track: None,
+                stream_id: None,
             }),
         ));
         let result = tokio::time::timeout(Duration::from_millis(300), call)
@@ -5179,6 +5193,7 @@ mod tests {
                 code: "BAD_COMMAND".into(),
                 message: "unknown command".into(),
                 track: None,
+                stream_id: None,
             }),
         );
         reactor.on_data_message(&bytes);
@@ -5220,6 +5235,7 @@ mod tests {
                 code: "BAD_COMMAND".into(),
                 message: "unknown command".into(),
                 track: None,
+                stream_id: None,
             }),
         );
         reactor.on_data_message(&bytes);
@@ -5228,6 +5244,29 @@ mod tests {
             .last_error()
             .expect("uncorrelated error should surface globally");
         assert_eq!(error.details.code, "BAD_COMMAND");
+    }
+
+    /// A refused stream reaches the event with the track and the stream it
+    /// names, and is not worth retrying: the same stream is refused again.
+    #[test]
+    fn a_refused_stream_surfaces_with_its_track_and_stream() {
+        let reactor = make_reactor();
+
+        reactor.on_data_message(&encode_data_response(
+            "",
+            data_server_message::Payload::Error(crate::protocol::wire::v1::common::Error {
+                code: codes::STREAM_REFUSED.into(),
+                message: "a fifth stream on the track".into(),
+                track: Some("mic".into()),
+                stream_id: Some("stream-5".into()),
+            }),
+        ));
+
+        let error = reactor.last_error().expect("the refusal surfaces");
+        assert_eq!(error.details.code, codes::STREAM_REFUSED);
+        assert_eq!(error.details.track.as_deref(), Some("mic"));
+        assert_eq!(error.details.stream_id.as_deref(), Some("stream-5"));
+        assert!(!error.details.recoverable);
     }
 
     /// A timeout cancels the pending correlation so a late reply is not
@@ -5480,6 +5519,7 @@ mod tests {
             name: name.into(),
             kind: crate::protocol::session::TrackKind::Video,
             direction: TrackDirection::Recvonly,
+            streams: false,
         }
     }
 
@@ -5493,6 +5533,20 @@ mod tests {
         let real = vec![output_track("a"), output_track("b")];
         assert!(!tracks_match(&preset, &real));
         assert!(!tracks_match(&real, &preset));
+    }
+
+    /// A preset names the model's tracks; whether the runtime takes streams on
+    /// them is not part of that, so a preset written without it still matches.
+    #[test]
+    fn tracks_match_ignores_whether_a_track_takes_streams() {
+        let input = |streams| TrackCapability {
+            name: "mic".into(),
+            kind: crate::protocol::session::TrackKind::Audio,
+            direction: TrackDirection::Sendonly,
+            streams,
+        };
+        assert!(tracks_match(&[input(false)], &[input(true)]));
+        assert!(tracks_match(&[input(true)], &[input(false)]));
     }
 
     #[test]
@@ -5562,6 +5616,7 @@ mod tests {
                 name: "b".into(),
                 kind: crate::protocol::session::TrackKind::Audio,
                 direction: TrackDirection::Sendonly,
+                streams: false,
             },
         ]);
         let reactor = Arc::new(Reactor::new(
