@@ -46,6 +46,7 @@ pub mod operator;
 mod peer;
 pub mod robot;
 mod step;
+mod stream;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -104,6 +105,11 @@ pub use self::step::{
     reactor_step_result_frame_shape, reactor_step_result_free, reactor_step_result_step,
     reactor_step_result_track_count, reactor_step_result_track_kind,
     reactor_step_result_track_name, reactor_step_result_track_rate, ReactorStepResult,
+};
+pub use self::stream::{
+    reactor_input_stream_end, reactor_input_stream_free, reactor_input_stream_id,
+    reactor_input_stream_write_audio, reactor_input_stream_write_video, reactor_open_stream,
+    ReactorInputStream,
 };
 
 // ── Android JNI bootstrap ────────────────────────────────────────────────────
@@ -3524,6 +3530,89 @@ mod tests {
             )
         };
         assert!(handle.is_null());
+    }
+
+    /// The error object a stream call returned, read and freed.
+    unsafe fn take_error(ptr: *mut c_char) -> serde_json::Value {
+        assert!(!ptr.is_null(), "expected an error object");
+        let json = serde_json::from_str(CStr::from_ptr(ptr).to_str().unwrap()).unwrap();
+        reactor_free_string(ptr);
+        json
+    }
+
+    /// Every stream entry point answers a null argument with an error object,
+    /// or a null, rather than reading through it.
+    #[test]
+    fn stream_entry_points_accept_null() {
+        let track = CString::new("mic").unwrap();
+        unsafe {
+            let mut error = std::ptr::null_mut();
+            assert!(
+                reactor_open_stream(std::ptr::null_mut(), track.as_ptr(), &mut error).is_null()
+            );
+            let json = take_error(error);
+            assert_eq!(json["code"], reactor_core::error::codes::INVALID_STATE);
+            assert_eq!(json["operation"], "open_stream");
+            assert!(reactor_open_stream(
+                std::ptr::null_mut(),
+                track.as_ptr(),
+                std::ptr::null_mut()
+            )
+            .is_null());
+
+            assert!(reactor_input_stream_id(std::ptr::null()).is_null());
+            let samples = [0i16; 2];
+            for error in [
+                reactor_input_stream_write_audio(
+                    std::ptr::null_mut(),
+                    samples.as_ptr(),
+                    2,
+                    24_000,
+                    1,
+                ),
+                reactor_input_stream_write_video(
+                    std::ptr::null_mut(),
+                    [0u8; 4].as_ptr(),
+                    4,
+                    1,
+                    1,
+                    0,
+                    0,
+                ),
+                reactor_input_stream_end(std::ptr::null_mut()),
+            ] {
+                assert_eq!(
+                    take_error(error)["code"],
+                    reactor_core::error::codes::INVALID_STATE
+                );
+            }
+            reactor_input_stream_free(std::ptr::null_mut());
+        }
+    }
+
+    /// A stream needs a connected session: opening one before is refused,
+    /// typed, with nothing to release.
+    #[test]
+    fn a_stream_before_connecting_is_refused() {
+        let handle = create("{}").unwrap();
+        let track = CString::new("mic").unwrap();
+        unsafe {
+            let mut error = std::ptr::null_mut();
+            assert!(reactor_open_stream(handle, track.as_ptr(), &mut error).is_null());
+            let json = take_error(error);
+            assert_eq!(json["code"], reactor_core::error::codes::INVALID_STATE);
+            assert!(json["message"]
+                .as_str()
+                .unwrap()
+                .contains("needs a connected session"));
+            let mut error = std::ptr::null_mut();
+            assert!(reactor_open_stream(handle, std::ptr::null(), &mut error).is_null());
+            assert_eq!(
+                take_error(error)["code"],
+                reactor_core::error::codes::INVALID_STATE
+            );
+            assert_eq!(reactor_destroy(handle), 0);
+        }
     }
 
     /// A step on a client that is not a connected stepped session answers

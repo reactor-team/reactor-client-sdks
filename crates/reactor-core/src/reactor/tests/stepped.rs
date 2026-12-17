@@ -702,7 +702,7 @@ use crate::protocol::wire::v1::step::{
 };
 
 /// Records every data-channel send and advertises `max` as its limit.
-struct DataPeer {
+pub(super) struct DataPeer {
     sent_data: Mutex<Vec<Vec<u8>>>,
     sent_control: Mutex<Vec<Vec<u8>>>,
     /// The message limit, which a test may change mid-session.
@@ -715,7 +715,7 @@ struct DataPeer {
 }
 
 impl DataPeer {
-    fn new(max: usize) -> Self {
+    pub(super) fn new(max: usize) -> Self {
         Self {
             sent_data: Mutex::new(vec![]),
             sent_control: Mutex::new(vec![]),
@@ -747,13 +747,18 @@ impl DataPeer {
             .collect()
     }
 
-    fn sent(&self) -> Vec<DataClientMessage> {
+    pub(super) fn sent(&self) -> Vec<DataClientMessage> {
         self.sent_data
             .lock()
             .unwrap()
             .iter()
             .map(|raw| DataClientMessage::decode(raw.as_slice()).unwrap())
             .collect()
+    }
+
+    /// Each message sent on the data channel, as its bytes.
+    pub(super) fn sent_bytes(&self) -> Vec<Vec<u8>> {
+        self.sent_data.lock().unwrap().clone()
     }
 }
 
@@ -806,7 +811,7 @@ impl PeerTransport for DataPeer {
 }
 
 /// A ready reactor in `generation` mode on a [`DataPeer`].
-fn make_ready_reactor(peer: Arc<DataPeer>, generation: GenerationMode) -> Arc<Reactor> {
+pub(super) fn make_ready_reactor(peer: Arc<DataPeer>, generation: GenerationMode) -> Arc<Reactor> {
     let mut opts = ReactorOptions::new("http://localhost", "test-model");
     opts.generation = generation;
     let reactor = Arc::new(Reactor::new(
@@ -2335,7 +2340,7 @@ async fn check_step_refuses_as_begin_step_does_and_takes_nothing() {
 
 /// Report the runtime's version as a ready session's `server_info` does, on
 /// a connection whose answer repeated `a=x-reactor-encoded-step-frames`.
-fn report_runtime(reactor: &Reactor, version: &str) {
+pub(super) fn report_runtime(reactor: &Reactor, version: &str) {
     reactor.state.lock().unwrap().encoded_step_frames = true;
     reactor.state.lock().unwrap().session_info = Some(
         serde_json::from_value(json!({
