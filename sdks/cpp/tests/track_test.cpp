@@ -4,6 +4,8 @@
 // native layer accepts and then does nothing about, which from the outside is
 // indistinguishable from a model that sends nothing at all.
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -68,6 +70,12 @@ class FakeSession {
     filled.time_micros = &time_micros;
     filled.push_step_encoded_video_frame = &push_step_encoded_video_frame;
     filled.step = &step;
+    filled.open_stream = &open_stream;
+    filled.input_stream_id = &input_stream_id;
+    filled.input_stream_write_audio = &input_stream_write_audio;
+    filled.input_stream_write_video = &input_stream_write_video;
+    filled.input_stream_end = &input_stream_end;
+    filled.input_stream_free = &input_stream_free;
     return filled;
   }
 
@@ -115,6 +123,47 @@ class FakeSession {
 
   /// Run inside the first raw video push, once, on the pushing thread.
   std::function<void()> during_first_push;
+
+  // ── Streams ───────────────────────────────────────────────────────────────
+
+  /// The track of every `reactor_open_stream`, opened or refused.
+  std::vector<std::string> stream_opens;
+  /// The streams handed out, in order; stream `i` has the id "stream-<i+1>".
+  std::vector<ReactorInputStream*> streams_opened;
+  /// Every stream `reactor_input_stream_free` was given, in order.
+  std::vector<ReactorInputStream*> streams_freed;
+
+  struct StreamAudioWrite {
+    ReactorInputStream* stream = nullptr;
+    std::vector<std::int16_t> samples;
+    std::uint32_t samples_per_channel = 0;
+    std::uint32_t sample_rate = 0;
+    std::uint32_t channels = 0;
+  };
+  std::vector<StreamAudioWrite> stream_audio_writes;
+
+  struct StreamVideoWrite {
+    ReactorInputStream* stream = nullptr;
+    std::vector<std::uint8_t> bgra;
+    std::size_t len = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::optional<std::int64_t> capture_time_us;
+  };
+  std::vector<StreamVideoWrite> stream_video_writes;
+
+  std::vector<ReactorInputStream*> stream_ends;
+
+  /// The error objects `reactor_open_stream`, a write and an end answer with.
+  /// Empty means success.
+  std::string open_stream_error;
+  std::string stream_write_error;
+  std::string stream_end_error;
+
+  /// Error objects a stream call handed over and nobody has freed yet.
+  std::vector<char*> stream_errors_outstanding;
+  /// How many of those came back through `reactor_free_string`.
+  int stream_errors_freed = 0;
 
   std::vector<std::string> published;
   std::vector<std::string> unpublished;
@@ -370,7 +419,103 @@ class FakeSession {
     return heap_copy(handle == nullptr ? "[]" : current().paused_json.c_str());
   }
 
-  static void free_string(char* s) { std::free(s); }
+  static void free_string(char* s) {
+    auto& outstanding = current().stream_errors_outstanding;
+    const auto found = std::find(outstanding.begin(), outstanding.end(), s);
+    if (found != outstanding.end()) {
+      outstanding.erase(found);
+      ++current().stream_errors_freed;
+    }
+    std::free(s);
+  }
+
+  /// A heap copy of `error` for a stream call to return, tracked so a test can
+  /// prove the SDK freed it; null when `error` is empty.
+  static char* stream_error(const std::string& error) {
+    if (error.empty()) {
+      return nullptr;
+    }
+    char* copy = heap_copy(error.c_str());
+    current().stream_errors_outstanding.push_back(copy);
+    return copy;
+  }
+
+  /// Which of the streams handed out `stream` is, failing the test for one it
+  /// never handed out or has freed. CHECK rather than REQUIRE: the free runs in a
+  /// noexcept destructor, which a thrown assertion would terminate.
+  static std::optional<std::size_t> stream_index(const ReactorInputStream* stream) {
+    const auto& self = current();
+    const auto found = std::find(self.streams_opened.begin(), self.streams_opened.end(), stream);
+    CHECK(found != self.streams_opened.end());
+    CHECK(std::find(self.streams_freed.begin(), self.streams_freed.end(), stream) ==
+          self.streams_freed.end());
+    if (found == self.streams_opened.end()) {
+      return std::nullopt;
+    }
+    return static_cast<std::size_t>(found - self.streams_opened.begin());
+  }
+
+  static ReactorInputStream* open_stream(ReactorHandle* /*handle*/, const char* track_name,
+                                         char** error_out) {
+    auto& self = current();
+    self.stream_opens.emplace_back(track_name == nullptr ? "" : track_name);
+    if (!self.open_stream_error.empty()) {
+      if (error_out != nullptr) {
+        *error_out = stream_error(self.open_stream_error);
+      }
+      return nullptr;
+    }
+    REQUIRE(self.streams_opened.size() < self.stream_markers_.size());
+    auto* stream =
+        reinterpret_cast<ReactorInputStream*>(&self.stream_markers_.at(self.streams_opened.size()));
+    self.streams_opened.push_back(stream);
+    self.stream_ids_.push_back("stream-" + std::to_string(self.streams_opened.size()));
+    return stream;
+  }
+
+  static const char* input_stream_id(const ReactorInputStream* stream) {
+    const auto index = stream_index(stream);
+    return index ? current().stream_ids_.at(*index).c_str() : nullptr;
+  }
+
+  static char* input_stream_write_audio(ReactorInputStream* stream, const std::int16_t* data,
+                                        std::uint32_t samples_per_channel,
+                                        std::uint32_t sample_rate, std::uint32_t num_channels) {
+    auto& self = current();
+    stream_index(stream);
+    const std::size_t count = static_cast<std::size_t>(samples_per_channel) * num_channels;
+    self.stream_audio_writes.push_back(
+        StreamAudioWrite{stream,
+                         data == nullptr ? std::vector<std::int16_t>{}
+                                         : std::vector<std::int16_t>(data, data + count),
+                         samples_per_channel, sample_rate, num_channels});
+    return stream_error(self.stream_write_error);
+  }
+
+  static char* input_stream_write_video(ReactorInputStream* stream, const std::uint8_t* data,
+                                        std::size_t len, std::uint32_t width, std::uint32_t height,
+                                        int has_capture_time, std::int64_t capture_time_us) {
+    auto& self = current();
+    stream_index(stream);
+    self.stream_video_writes.push_back(StreamVideoWrite{
+        stream,
+        data == nullptr ? std::vector<std::uint8_t>{} : std::vector<std::uint8_t>(data, data + len),
+        len, width, height,
+        has_capture_time != 0 ? std::optional<std::int64_t>{capture_time_us} : std::nullopt});
+    return stream_error(self.stream_write_error);
+  }
+
+  static char* input_stream_end(ReactorInputStream* stream) {
+    auto& self = current();
+    stream_index(stream);
+    self.stream_ends.push_back(stream);
+    return stream_error(self.stream_end_error);
+  }
+
+  static void input_stream_free(ReactorInputStream* stream) {
+    stream_index(stream);
+    current().streams_freed.push_back(stream);
+  }
 
   static void publish_track(ReactorHandle* /*handle*/, const char* name,
                             reactor_completion_fn completion, void* userdata) {
@@ -488,6 +633,9 @@ class FakeSession {
   static FakeSession* current_instance;
 
   int handle_marker_ = 0;
+  /// Distinct addresses to hand out as streams, never dereferenced.
+  std::array<int, 8> stream_markers_{};
+  std::vector<std::string> stream_ids_;
   std::int64_t clock_ = 1'700'000'000'000'000;
   ReactorCallbacks callbacks_{};
   std::mutex mutex_;
@@ -1859,4 +2007,259 @@ TEST_CASE("steps from two threads do not interleave their media") {
 
   CHECK(fixture.session.calls ==
         std::vector<std::string>{"raw:input_video", "step", "raw:input_video", "step"});
+}
+
+// ── Streams ──────────────────────────────────────────────────────────────────
+
+namespace {
+
+/// A session whose input tracks take streams, and one output track.
+constexpr const char* STREAM_TRACKS =
+    R"([{"name":"input_audio","kind":"audio","direction":"sendonly","streams":true},)"
+    R"({"name":"input_video","kind":"video","direction":"sendonly","streams":true},)"
+    R"({"name":"main_video","kind":"video","direction":"recvonly"}])";
+
+}  // namespace
+
+// A stream claims its track with its first frames, so publish() is not asked
+// for, and nothing is sent until a write.
+TEST_CASE("a stream opens on a sendonly track without publish, and reads its id") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+
+  auto stream = fixture.client.track("input_audio").open_stream();
+
+  CHECK(stream.id() == "stream-1");
+  CHECK(stream.track_name() == "input_audio");
+  CHECK(fixture.session.stream_opens == std::vector<std::string>{"input_audio"});
+  CHECK(fixture.session.published.empty());
+  CHECK(fixture.session.stream_audio_writes.empty());
+  CHECK(fixture.session.stream_ends.empty());
+}
+
+TEST_CASE("a stream on a recvonly track is refused before reaching the library") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+
+  try {
+    fixture.client.track("main_video").open_stream();
+    FAIL("a stream on a recvonly track must be refused");
+  } catch (const reactor::InvalidStateError& error) {
+    CHECK(std::string{error.what()}.find("recvonly") != std::string::npos);
+  }
+  CHECK(fixture.session.stream_opens.empty());
+}
+
+TEST_CASE("a stream the core will not open throws its typed error, and the error is freed") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  fixture.session.open_stream_error =
+      R"({"code":"INVALID_STATE","message":"the runtime takes no streams on track input_audio",)"
+      R"("recoverable":false,"operation":"open_stream"})";
+
+  try {
+    fixture.client.track("input_audio").open_stream();
+    FAIL("a stream the core refused must throw");
+  } catch (const reactor::InvalidStateError& error) {
+    CHECK(std::string{error.what()}.find("takes no streams") != std::string::npos);
+    CHECK(error.operation() == std::optional<std::string>{"open_stream"});
+  }
+  CHECK(fixture.session.stream_opens == std::vector<std::string>{"input_audio"});
+  CHECK(fixture.session.stream_errors_freed == 1);
+  CHECK(fixture.session.stream_errors_outstanding.empty());
+  CHECK(fixture.session.streams_opened.empty());
+}
+
+TEST_CASE("a stream's audio reaches the library with its samples, rate and channels") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_audio").open_stream();
+
+  std::vector<std::int16_t> pcm(960);
+  for (std::size_t i = 0; i < pcm.size(); ++i) {
+    pcm[i] = static_cast<std::int16_t>(i);
+  }
+  stream.write(reactor::Samples{pcm.data(), pcm.size()}, 24'000, 2);
+
+  REQUIRE(fixture.session.stream_audio_writes.size() == 1);
+  const auto& write = fixture.session.stream_audio_writes.front();
+  CHECK(write.stream == fixture.session.streams_opened.front());
+  CHECK(write.samples == pcm);
+  CHECK(write.samples_per_channel == 480);
+  CHECK(write.sample_rate == 24'000);
+  CHECK(write.channels == 2);
+}
+
+// The core takes 8 to 192 kHz with 1 to 8 channels and refuses the rest itself;
+// push_frame's narrower capture formats are not a stream's.
+TEST_CASE("a stream leaves its rate and channel range to the core") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_audio").open_stream();
+
+  const std::vector<std::int16_t> pcm(std::size_t{96} * 6U, 0);
+  stream.write(reactor::Samples{pcm.data(), pcm.size()}, 96'000, 6);
+
+  REQUIRE(fixture.session.stream_audio_writes.size() == 1);
+  CHECK(fixture.session.stream_audio_writes.front().sample_rate == 96'000);
+  CHECK(fixture.session.stream_audio_writes.front().channels == 6);
+  CHECK(fixture.session.stream_audio_writes.front().samples_per_channel == 96);
+}
+
+TEST_CASE("a stream's audio that does not divide by its channel count is refused") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_audio").open_stream();
+
+  const std::vector<std::int16_t> odd(481, 0);
+  CHECK_THROWS_AS(stream.write(reactor::Samples{odd.data(), odd.size()}, 48'000, 2),
+                  reactor::BadRequestError);
+  CHECK(fixture.session.stream_audio_writes.empty());
+}
+
+TEST_CASE("a stream's picture reaches the library with its length, size and capture time") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_video").open_stream();
+  const auto frame = bgra_frame(4, 2);
+
+  stream.write(as_bytes(frame), 4, 2);
+  reactor::InputStream::FrameOptions stamped;
+  stamped.capture_time_us = 1'234'567;
+  stream.write(as_bytes(frame), 4, 2, stamped);
+
+  REQUIRE(fixture.session.stream_video_writes.size() == 2);
+  const auto& plain = fixture.session.stream_video_writes[0];
+  CHECK(plain.len == 32);
+  CHECK(plain.bgra == frame);
+  CHECK(plain.width == 4);
+  CHECK(plain.height == 2);
+  CHECK_FALSE(plain.capture_time_us.has_value());
+  CHECK(fixture.session.stream_video_writes[1].capture_time_us ==
+        std::optional<std::int64_t>{1'234'567});
+}
+
+// The library reads `len` bytes, so a buffer shorter than its dimensions say is
+// a read past the end of the caller's own memory.
+TEST_CASE("a stream's picture whose length does not match its dimensions is refused") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_video").open_stream();
+
+  const auto too_small = bgra_frame(2, 2);
+  try {
+    stream.write(as_bytes(too_small), 4, 4);
+    FAIL("a buffer that does not match must be refused");
+  } catch (const reactor::BadRequestError& error) {
+    const std::string message = error.what();
+    CHECK(message.find("4x4") != std::string::npos);
+    CHECK(message.find("64") != std::string::npos);  // expected
+    CHECK(message.find("16") != std::string::npos);  // actual
+  }
+  CHECK_THROWS_AS(stream.write(reactor::Bytes{}, 2, 2), reactor::BadRequestError);
+  CHECK(fixture.session.stream_video_writes.empty());
+}
+
+TEST_CASE("a stream refuses the other kind's write, naming the one it takes") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto audio = fixture.client.track("input_audio").open_stream();
+  auto video = fixture.client.track("input_video").open_stream();
+  const std::vector<std::int16_t> pcm(480, 0);
+  const auto frame = bgra_frame(2, 2);
+
+  try {
+    audio.write(as_bytes(frame), 2, 2);
+    FAIL("a picture into an audio stream must be refused");
+  } catch (const reactor::InvalidStateError& error) {
+    CHECK(std::string{error.what()}.find("Samples") != std::string::npos);
+  }
+  try {
+    video.write(reactor::Samples{pcm.data(), pcm.size()});
+    FAIL("audio into a video stream must be refused");
+  } catch (const reactor::InvalidStateError& error) {
+    CHECK(std::string{error.what()}.find("Bytes") != std::string::npos);
+  }
+  CHECK(fixture.session.stream_audio_writes.empty());
+  CHECK(fixture.session.stream_video_writes.empty());
+}
+
+TEST_CASE("a refused stream's write throws StreamRefusedError, and the error is freed") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_audio").open_stream();
+  fixture.session.stream_write_error =
+      R"({"code":"stream_refused","message":"the runtime refused stream stream-1",)"
+      R"("recoverable":false,"operation":"write_audio"})";
+
+  const std::vector<std::int16_t> pcm(480, 0);
+  try {
+    stream.write(reactor::Samples{pcm.data(), pcm.size()}, 24'000);
+    FAIL("a write the library refused must throw");
+  } catch (const reactor::StreamRefusedError& error) {
+    CHECK(error.code() == "stream_refused");
+    CHECK(std::string{error.what()}.find("stream-1") != std::string::npos);
+  }
+  CHECK(fixture.session.stream_errors_freed == 1);
+  CHECK(fixture.session.stream_errors_outstanding.empty());
+}
+
+TEST_CASE("ending a stream reaches the library, and a refused end throws") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_audio").open_stream();
+
+  stream.end();
+  CHECK(fixture.session.stream_ends ==
+        std::vector<ReactorInputStream*>{fixture.session.streams_opened.front()});
+
+  fixture.session.stream_end_error =
+      R"({"code":"stream_refused","message":"refused","operation":"end_stream"})";
+  CHECK_THROWS_AS(stream.end(), reactor::StreamRefusedError);
+  CHECK(fixture.session.stream_errors_freed == 1);
+  CHECK(fixture.session.streams_freed.empty());
+}
+
+TEST_CASE("a stream is freed exactly once, by whoever holds it last") {
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  {
+    auto first = fixture.client.track("input_audio").open_stream();
+    auto moved = std::move(first);
+    CHECK(fixture.session.streams_freed.empty());
+  }
+  CHECK(fixture.session.streams_freed == fixture.session.streams_opened);
+
+  // Assigning over a stream releases the one it held, at once.
+  auto kept = fixture.client.track("input_audio").open_stream();
+  auto replacement = fixture.client.track("input_audio").open_stream();
+  kept = std::move(replacement);
+  REQUIRE(fixture.session.streams_opened.size() == 3);
+  CHECK(fixture.session.streams_freed ==
+        std::vector<ReactorInputStream*>{fixture.session.streams_opened[0],
+                                         fixture.session.streams_opened[1]});
+  CHECK(kept.id() == "stream-3");
+}
+
+TEST_CASE("a moved-from stream refuses instead of reaching the library") {
+  static_assert(!std::is_copy_constructible_v<reactor::InputStream>);
+  static_assert(std::is_nothrow_move_constructible_v<reactor::InputStream>);
+  static_assert(std::is_nothrow_move_assignable_v<reactor::InputStream>);
+
+  Connected fixture;
+  fixture.session.redeclare(STREAM_TRACKS);
+  auto stream = fixture.client.track("input_audio").open_stream();
+  auto taken = std::move(stream);
+  const std::vector<std::int16_t> pcm(480, 0);
+
+  // NOLINTBEGIN(bugprone-use-after-move): the use after the move is the test.
+  CHECK_THROWS_AS(stream.write(reactor::Samples{pcm.data(), pcm.size()}),
+                  reactor::InvalidStateError);
+  CHECK_THROWS_AS(stream.end(), reactor::InvalidStateError);
+  // NOLINTEND(bugprone-use-after-move)
+  CHECK(fixture.session.stream_audio_writes.empty());
+  CHECK(fixture.session.stream_ends.empty());
+
+  taken.write(reactor::Samples{pcm.data(), pcm.size()});
+  CHECK(fixture.session.stream_audio_writes.size() == 1);
 }

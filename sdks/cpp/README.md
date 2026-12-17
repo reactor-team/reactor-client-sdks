@@ -249,6 +249,33 @@ mic.push_frame(reactor::Samples{pcm.data(), pcm.size()});  // defaults: 48000 Hz
 mic.unpublish();
 ```
 
+### Streams
+
+> **Experimental.** Streams may change in a minor release.
+
+A stream sends an input track a run of frames with a start and an end, on the
+data channel, as fast as you have them: one reply of speech, say, that a
+talking-avatar model starts rendering before the whole reply has arrived. The
+model reads every frame tagged with the stream's id, then an end frame.
+
+```cpp
+auto reply = client.track("agent_audio").open_stream();
+for (const auto& chunk : tts.synthesize(text)) {   // int16 PCM, as it is generated
+  reply.write(reactor::Samples{chunk.data(), chunk.size()}, 24'000);
+}
+reply.end();   // destroying the stream also ends it, best effort
+```
+
+`write` takes what the track's kind takes, as `push_frame` does: interleaved
+int16 PCM from 8 to 192 kHz with 1 to 8 channels, or a BGRA picture with its
+width and height. The first write fixes an audio stream's rate and channels.
+A stream needs no `publish()`, works in streamed and stepped sessions, and up to
+four can be open on a track at once. It needs reactor-runtime 3.13.0 or later;
+on an older runtime `open_stream()` throws `InvalidStateError`. When the runtime
+refuses a stream, `on_error` reports `StreamRefusedError` and every later `write`
+and `end` throws it. A stream ends with its connection: after a reconnect, open a
+new one.
+
 ### Audio devices
 
 Real devices are an opt-in extra in a target of their own, because the core is
@@ -558,7 +585,7 @@ it is.
 | `src/detail/` | the FFI boundary: the symbol table, RAII strings, the dispatcher |
 | `src/audio/` | the optional device helpers |
 | `tests/` | Catch2 unit tests, run against a fake library |
-| `examples/` | the nine |
+| `examples/` | the eleven |
 
 ### Dependencies
 

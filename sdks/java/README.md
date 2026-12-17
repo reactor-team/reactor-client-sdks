@@ -286,6 +286,43 @@ smaller of `maxMessageSize(...)` (default 256 MiB) and the runtime's, which is 6
 unless the model raises it in its `reactor.yaml` (`runtime.webrtc.max_message_size`). See
 [`Example09SteppedGeneration`](examples/src/main/java/inc/reactor/examples/Example09SteppedGeneration.java).
 
+## Streams
+
+> **Experimental.** Streams may change in a minor release.
+
+A stream sends an input track a run of frames with a start and an end, on the
+data channel, as fast as you have them: one reply of speech, say, that a
+talking-avatar model starts rendering before the whole reply has arrived. The
+model reads every frame tagged with the stream's id, then an end frame.
+
+```java
+try (TrackStream reply = reactor.track("agent_audio").openStream()) {
+    for (short[] chunk : speech) {              // int16 PCM, as it is generated
+        reply.write(chunk, 24_000, 1);
+    }
+    reply.end();
+}                                               // close() releases it
+```
+
+```kotlin
+client.track("agent_audio").openStream().use { reply ->
+    speech.forEach { chunk -> reply.write(chunk, 24_000, 1) }
+    reply.end()
+}
+```
+
+`write` takes what the track's kind takes, as `pushFrame` does: interleaved
+int16 PCM from 8 to 192 kHz with 1 to 8 channels, or a BGRA or RGB picture. The
+first write fixes an audio stream's rate and channels. A stream needs no
+`publish()`, works in streamed and stepped sessions, and up to four can be open
+on a track at once. It needs reactor-runtime 3.13.0 or later; on an older
+runtime `openStream()` throws `InvalidStateException`. When the runtime refuses
+a stream, `onError` reports `StreamRefusedException` and every later `write` and
+`end` throws it. A stream ends with its connection: after a reconnect, open a
+new one. `close()` ends a stream that sent frames, best effort, and never
+throws; call `end()` first to learn whether the end went out. See
+[`Example10Stream`](examples/src/main/java/inc/reactor/examples/Example10Stream.java).
+
 ## From Kotlin
 
 `reactor-sdk-kotlin` is a facade over the same binding, not a second one. It holds

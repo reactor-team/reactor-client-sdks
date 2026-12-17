@@ -1,5 +1,7 @@
 package inc.reactor.sdk.android
 
+import inc.reactor.sdk.android.internal.ErrorPayloads
+
 /**
  * A named media slot the **model** declares.
  *
@@ -247,6 +249,35 @@ public class Track internal constructor(
         owner.pushAudioFrame(name, pcm.slice(), samplesPerChannel, sampleRate, channels)
     }
 
+    /**
+     * Open a stream on this input track: a run of frames with a start and an end, sent on the data
+     * channel as fast as you have them. Sends nothing until the first [TrackStream.write].
+     *
+     * Experimental: may change in a minor release.
+     *
+     * ```kotlin
+     * reactor.track("agent_audio").openStream().use { reply ->
+     *     reply.write(pcm, samplesPerChannel, sampleRate = 24_000, channels = 1)
+     *     reply.end()
+     * }
+     * ```
+     *
+     * The model reads each frame tagged with the stream's id, then an end frame, and up to four
+     * streams can be open on a track at once. A stream needs no [publish]: its first frames give
+     * the track to this client. It works in streamed and stepped sessions, and in a stepped session
+     * its frames keep their place among the steps sent around them.
+     *
+     * @throws InvalidStateException on a recvonly track, which nothing can be sent into; before
+     *   [Reactor.connect]; and from the native layer when the session is not ready or the runtime
+     *   takes no streams on the track, which needs reactor-runtime 3.13.0 or later.
+     */
+    public fun openStream(): TrackStream {
+        requireSendable("openStream")
+        val errorOut = arrayOfNulls<String>(1)
+        val native = owner.openStream(name, errorOut) ?: throw ErrorPayloads.toException(errorOut[0], "openStream")
+        return TrackStream(native, name, kind)
+    }
+
     private fun requireSendable(operation: String) {
         if (direction != TrackDirection.SENDONLY) {
             throw ErrorCode.toException(
@@ -362,6 +393,12 @@ internal interface TrackOwner {
         sampleRate: Int,
         channels: Int,
     )
+
+    /** The native stream, or null with the error payload in `errorOut[0]`. */
+    fun openStream(
+        track: String,
+        errorOut: Array<String?>,
+    ): StreamHandle?
 }
 
 /** The capture rates the native audio path accepts; anything else is logged and dropped there. */

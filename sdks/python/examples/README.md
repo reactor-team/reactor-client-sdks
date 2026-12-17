@@ -1,6 +1,6 @@
 # Reactor Python SDK examples
 
-Nine minimal examples, one per capability. Each teaches exactly one thing, and
+Eleven minimal examples, one per capability. Each teaches exactly one thing, and
 the first seven exist in every Reactor SDK — so that part of the set doubles as
 a conformance grid: an example missing from an SDK is a code path that SDK has
 never run. `08` matches the JS SDK's `07` (numbered differently only because JS
@@ -20,6 +20,7 @@ has no native frame-metadata example).
 | 07 | [`07_frame_metadata.py`](07_frame_metadata.py) | The trailer on each incoming frame: id, sender timestamp, `user_data` (reads zero against Helios — see its own header) | Helios |
 | 08 | [`08_snapshot_and_rewind.py`](08_snapshot_and_rewind.py) | `send_command`'s resolved reply, read and used — not fire-and-forgotten | Helios |
 | 09 | [`09_stepped_generation.py`](09_stepped_generation.py) | A stepped session: `generation="stepped"`, frames pushed into a step, `step()` and its per-track arrays | any model with stepped generation (`REACTOR_MODEL`) |
+| 10 | [`10_stream.py`](10_stream.py) | A stream (experimental): `open_stream()`, audio written faster than real time, and its end | any model with an input audio track, on reactor-runtime 3.13.0 or later (`REACTOR_MODEL`) |
 
 Every example shares one spine — connect, wait for ready, give the model the
 minimum it needs, receive frames — and adds one new call on top. The diff

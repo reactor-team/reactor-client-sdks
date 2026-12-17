@@ -81,6 +81,13 @@ namespace reactor::detail {
   X(push_video_frame_timed, reactor_push_video_frame_timed)                           \
   X(frame_delivered, reactor_frame_delivered)                                         \
   X(push_audio_frame, reactor_push_audio_frame)                                       \
+  /* Streams. The id borrows from the stream; see input_stream.cpp */                 \
+  X(open_stream, reactor_open_stream)                                                 \
+  X(input_stream_id, reactor_input_stream_id)                                         \
+  X(input_stream_write_audio, reactor_input_stream_write_audio)                       \
+  X(input_stream_write_video, reactor_input_stream_write_video)                       \
+  X(input_stream_end, reactor_input_stream_end)                                       \
+  X(input_stream_free, reactor_input_stream_free)                                     \
   /* Stepped generation. The result accessors borrow from the result; see step.cpp */ \
   X(step, reactor_step)                                                               \
   X(set_codec_preference, reactor_set_codec_preference)                               \

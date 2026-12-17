@@ -27,6 +27,35 @@ does. `reactor.tracks` and its `.withKind`/`.withDirection` filters are for
 *discovering* what a session declares, not for everyday use. See
 [Examples/](Examples/) for the seven scenarios every Reactor SDK ships.
 
+### Streams
+
+> **Experimental.** Streams may change in a minor release.
+
+A stream sends an input track a run of frames with a start and an end, on the
+data channel, as fast as you have them: one reply of speech, say, that a
+talking-avatar model starts rendering before the whole reply has arrived. The
+model reads every frame tagged with the stream's id, then an end frame.
+
+```swift
+let reply = try reactor.track("agent_audio").openStream()
+for chunk in speech {                       // [Int16] PCM, as it is generated
+    try reply.write(chunk, sampleRate: 24000)
+}
+try reply.end()     // or release `reply`, which ends it best effort
+```
+
+`write` takes what the track's kind takes, as `pushFrame` does: interleaved
+int16 PCM from 8 to 192 kHz with 1 to 8 channels, or a picture (BGRA, or RGB
+with `format: .rgb`). The first write fixes an audio stream's rate and channels.
+A stream needs no `publish()`, works in streamed and stepped sessions, and up to
+four can be open on a track at once. It needs reactor-runtime 3.13.0 or later;
+on an older runtime `openStream()` throws `invalidState`. When the runtime
+refuses a stream, `onError` reports `streamRefused` and every later `write` and
+`end` throws it. A stream ends with its connection: after a reconnect, open a
+new one. The type is `Reactor.InputStream`, since Foundation declares an
+`InputStream` of its own. See
+[`Examples/10_stream`](Examples/10_stream/main.swift).
+
 ## Stepped generation
 
 A model that supports it can generate one step at a time instead of streaming.

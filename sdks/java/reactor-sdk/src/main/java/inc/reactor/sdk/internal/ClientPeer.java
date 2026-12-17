@@ -1436,6 +1436,53 @@ public final class ClientPeer implements Runnable {
         }
     }
 
+    /**
+     * Opens a stream on an input track. Sends nothing.
+     *
+     * @param name the declared track
+     * @return the stream, which the caller frees
+     * @throws ReactorException the library's refusal, typed by its code, or when the library
+     *     predates streams or this client is closed
+     */
+    public NativeStream openStream(String name) {
+        for (Ffi.Symbol symbol : List.of(
+                Ffi.Symbol.OPEN_STREAM,
+                Ffi.Symbol.INPUT_STREAM_ID,
+                Ffi.Symbol.INPUT_STREAM_WRITE_AUDIO,
+                Ffi.Symbol.INPUT_STREAM_WRITE_VIDEO,
+                Ffi.Symbol.INPUT_STREAM_END,
+                Ffi.Symbol.INPUT_STREAM_FREE)) {
+            if (!ffi.has(symbol)) {
+                throw ReactorException.of(
+                        ErrorCode.INVALID_STATE.code(),
+                        "the loaded libreactor_ffi predates streams (it exports no " + symbol.cName()
+                                + "). Rebuild it with: cargo build -p reactor-ffi --release",
+                        null,
+                        "openStream",
+                        null);
+            }
+        }
+        acquireHandle("openStream");
+        MemorySegment opened;
+        String refusal;
+        try (Arena call = Arena.ofConfined()) {
+            MemorySegment errorOut = call.allocate(java.lang.foreign.ValueLayout.ADDRESS);
+            errorOut.set(java.lang.foreign.ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+            opened = (MemorySegment)
+                    ffi.handle(Ffi.Symbol.OPEN_STREAM).invokeExact(handle, call.allocateFrom(name), errorOut);
+            refusal = NativeStrings.takeOwned(
+                    errorOut.get(java.lang.foreign.ValueLayout.ADDRESS, 0), ffi.handle(Ffi.Symbol.FREE_STRING));
+        } catch (Throwable t) {
+            throw new IllegalStateException("reactor_open_stream could not be called", t);
+        } finally {
+            releaseHandle();
+        }
+        if (opened.equals(MemorySegment.NULL)) {
+            throw ErrorPayloads.parse(refusal, "open_stream");
+        }
+        return new NativeStream(ffi, opened, name);
+    }
+
     private long pushBegin() {
         acquireHandle(Ffi.Symbol.PUSH_BEGIN.cName());
         try {

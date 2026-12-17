@@ -389,6 +389,54 @@ struct FFI: Sendable {
 
     /// `reactor_step_result_free` — release a result and everything read from it.
     var stepResultFree: @Sendable (OpaquePointer?) -> Void
+
+    // MARK: Streams
+
+    /// `reactor_open_stream` — a stream on one input track. Sends nothing.
+    ///
+    /// Null when the stream cannot be opened, with a heap JSON error object
+    /// stored through `errorOut` for the caller to free. The stream holds no
+    /// strong reference to the client: it may be written, ended and freed after
+    /// `reactor_destroy`, and its writes then fail.
+    var openStream:
+        @Sendable (
+            _ handle: OpaquePointer?, _ track: UnsafePointer<CChar>?,
+            _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+        ) -> OpaquePointer?
+
+    /// `reactor_input_stream_id` — borrowed from the stream until
+    /// ``inputStreamFree``; never freed by the caller.
+    var inputStreamID: @Sendable (_ stream: OpaquePointer?) -> UnsafePointer<CChar>?
+
+    /// `reactor_input_stream_write_audio` — interleaved i16 PCM, sent at once.
+    ///
+    /// Synchronous. Null on success; on failure, a heap JSON error object the
+    /// caller frees, and nothing sent.
+    var inputStreamWriteAudio:
+        @Sendable (
+            _ stream: OpaquePointer?, _ samples: UnsafePointer<Int16>?,
+            _ samplesPerChannel: UInt32, _ sampleRate: UInt32, _ channels: UInt32
+        ) -> UnsafeMutablePointer<CChar>?
+
+    /// `reactor_input_stream_write_video` — `length` bytes of BGRA, sent at once.
+    ///
+    /// A `nil` capture time reaches the library as none, as for
+    /// ``pushVideoFrame``. Null on success; on failure, a heap JSON error object
+    /// the caller frees, and nothing sent.
+    var inputStreamWriteVideo:
+        @Sendable (
+            _ stream: OpaquePointer?, _ pixels: UnsafePointer<UInt8>?, _ length: Int,
+            _ width: UInt32, _ height: UInt32, _ captureTimeUs: Int64?
+        ) -> UnsafeMutablePointer<CChar>?
+
+    /// `reactor_input_stream_end` — end the stream. Null on success; on failure,
+    /// a heap JSON error object the caller frees, and the stream stays open.
+    var inputStreamEnd: @Sendable (_ stream: OpaquePointer?) -> UnsafeMutablePointer<CChar>?
+
+    /// `reactor_input_stream_free` — release the stream, ending it first, best
+    /// effort, when it sent frames and has not ended. The stream must not be in
+    /// use by another call, and must not be used again.
+    var inputStreamFree: @Sendable (_ stream: OpaquePointer?) -> Void
 }
 
 extension FFI {
@@ -529,6 +577,18 @@ extension FFI {
         stepResultFrameCaptureTimeUs: { result, track, frame, captureTimeUs in
             reactor_step_result_frame_capture_time_us(result, track, frame, captureTimeUs)
         },
-        stepResultFree: { result in reactor_step_result_free(result) }
+        stepResultFree: { result in reactor_step_result_free(result) },
+        openStream: { handle, track, errorOut in reactor_open_stream(handle, track, errorOut) },
+        inputStreamID: { stream in reactor_input_stream_id(stream) },
+        inputStreamWriteAudio: { stream, samples, samplesPerChannel, sampleRate, channels in
+            reactor_input_stream_write_audio(
+                stream, samples, samplesPerChannel, sampleRate, channels)
+        },
+        inputStreamWriteVideo: { stream, pixels, length, width, height, captureAt in
+            reactor_input_stream_write_video(
+                stream, pixels, length, width, height, captureAt == nil ? 0 : 1, captureAt ?? 0)
+        },
+        inputStreamEnd: { stream in reactor_input_stream_end(stream) },
+        inputStreamFree: { stream in reactor_input_stream_free(stream) }
     )
 }

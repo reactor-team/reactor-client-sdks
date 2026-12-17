@@ -7,6 +7,7 @@ import inc.reactor.sdk.android.FileRef
 import inc.reactor.sdk.android.Generation
 import inc.reactor.sdk.android.Stats
 import inc.reactor.sdk.android.StepResult
+import inc.reactor.sdk.android.StreamHandle
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -128,6 +129,41 @@ internal object NativeClient {
         sampleRate: Int,
         channels: Int,
     )
+
+    /**
+     * Open a stream through `reactor_open_stream`: the `ReactorInputStream` pointer, or 0 with the
+     * error payload in `errorOut[0]`.
+     */
+    private external fun nativeOpenStream(
+        context: Long,
+        name: String,
+        errorOut: Array<String?>,
+    ): Long
+
+    private external fun nativeInputStreamId(stream: Long): String?
+
+    /** Synchronous, as every stream call: the error payload on failure, null on success. */
+    private external fun nativeInputStreamWriteAudio(
+        stream: Long,
+        pcm: java.nio.ByteBuffer,
+        samplesPerChannel: Int,
+        sampleRate: Int,
+        channels: Int,
+    ): String?
+
+    private external fun nativeInputStreamWriteVideo(
+        stream: Long,
+        pixels: java.nio.ByteBuffer,
+        length: Int,
+        width: Int,
+        height: Int,
+        hasCaptureTime: Boolean,
+        captureTimeUs: Long,
+    ): String?
+
+    private external fun nativeInputStreamEnd(stream: Long): String?
+
+    private external fun nativeInputStreamFree(stream: Long)
 
     private external fun nativeSendCommand(
         context: Long,
@@ -367,6 +403,21 @@ internal object NativeClient {
         }
 
         /**
+         * Open a stream on an input track, or answer null with the error payload in `errorOut[0]`.
+         *
+         * Opened under the lifecycle lock like every other call that takes the Context; the
+         * stream it returns does not need the handle afterwards, and fails its calls with
+         * DISCONNECTED once the handle is gone.
+         */
+        fun openStream(
+            name: String,
+            errorOut: Array<String?>,
+        ): Stream? {
+            val stream = withOpenHandle { nativeOpenStream(context, name, errorOut) }
+            return if (stream == 0L) null else Stream(stream)
+        }
+
+        /**
          * Send a command and await its correlated reply.
          *
          * `decode` runs before the promise is claimed, so a reply that will not parse fails with
@@ -519,6 +570,44 @@ internal object NativeClient {
                 clientClosed()
             }
         }
+    }
+
+    /**
+     * One `ReactorInputStream`. Its rules — one call at a time, nothing after [free] — are kept by
+     * the [inc.reactor.sdk.android.TrackStream] that owns it.
+     */
+    class Stream internal constructor(
+        private val stream: Long,
+    ) : StreamHandle {
+        // Borrowed by the ABI until the free; the bridge copies it.
+        override val id: String = nativeInputStreamId(stream) ?: ""
+
+        override fun writeAudio(
+            pcm: java.nio.ByteBuffer,
+            samplesPerChannel: Int,
+            sampleRate: Int,
+            channels: Int,
+        ): String? = nativeInputStreamWriteAudio(stream, pcm, samplesPerChannel, sampleRate, channels)
+
+        override fun writeVideo(
+            pixels: java.nio.ByteBuffer,
+            width: Int,
+            height: Int,
+            captureTimeUs: Long?,
+        ): String? =
+            nativeInputStreamWriteVideo(
+                stream,
+                pixels,
+                pixels.remaining(),
+                width,
+                height,
+                captureTimeUs != null,
+                captureTimeUs ?: 0L,
+            )
+
+        override fun end(): String? = nativeInputStreamEnd(stream)
+
+        override fun free() = nativeInputStreamFree(stream)
     }
 
     /**

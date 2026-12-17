@@ -207,6 +207,16 @@ jstring owned_to_jstring(JNIEnv* env, char* raw) {
   return to_jstring(env, owned.get());
 }
 
+/// Copy an owned error object an `error_out` parameter received into `error_out[0]`, and free it.
+void store_refusal(JNIEnv* env, char* refusal, jobjectArray error_out) {
+  if (refusal == nullptr) return;
+  jstring error = owned_to_jstring(env, refusal);
+  if (error_out != nullptr && env->GetArrayLength(error_out) > 0) {
+    env->SetObjectArrayElement(error_out, 0, error);
+  }
+  if (error != nullptr) env->DeleteLocalRef(error);
+}
+
 /// Where a step settles: Completions.settleStepFromNative, resolved once at load.
 jmethodID g_settle_step = nullptr;
 
@@ -364,13 +374,7 @@ Java_inc_reactor_sdk_android_internal_NativeClient_nativeCreateWithOptions(
   char* refusal = nullptr;
   ReactorHandle* handle = reactor_create_with_options(url.get(), model.get(), token.get(),
                                                       &callbacks, options.get(), &refusal);
-  if (refusal != nullptr) {
-    jstring error = owned_to_jstring(env, refusal);
-    if (error_out != nullptr && env->GetArrayLength(error_out) > 0) {
-      env->SetObjectArrayElement(error_out, 0, error);
-    }
-    if (error != nullptr) env->DeleteLocalRef(error);
-  }
+  store_refusal(env, refusal, error_out);
   return adopt(env, std::move(context), handle);
 }
 
@@ -589,6 +593,107 @@ Java_inc_reactor_sdk_android_internal_NativeClient_nativePushAudioFrame(
   reactor_push_audio_frame(context->handle, track.get(), data,
                            static_cast<uint32_t>(samplesPerChannel),
                            static_cast<uint32_t>(sampleRate), static_cast<uint32_t>(channels));
+}
+
+// ── Streams ──────────────────────────────────────────────────────────────────
+//
+// A stream is its own pointer, not part of the Context: the library's stream holds no strong
+// reference to the handle, so it may be written, ended and freed after reactor_destroy (its calls
+// then fail with DISCONNECTED). Every call is synchronous and answers with an owned error object
+// or NULL, copied and freed here as unpublish's is.
+
+namespace {
+
+ReactorInputStream* as_stream(jlong stream_ptr) {
+  return reinterpret_cast<ReactorInputStream*>(stream_ptr);
+}
+
+/**
+ * The address of a direct buffer holding at least `needed` bytes, or null with an
+ * IllegalArgumentException pending.
+ *
+ * Kotlin checks the exact length before calling; the capacity is checked again here because a
+ * stream write reads exactly what its counts describe, and a short buffer is a read past its end.
+ */
+const void* stream_buffer(JNIEnv* env, jobject buffer, uint64_t needed) {
+  void* address = buffer == nullptr ? nullptr : env->GetDirectBufferAddress(buffer);
+  if (address == nullptr) {
+    reactor_jni::fail(env, "java/lang/IllegalArgumentException",
+                      "TrackStream.write needs a direct ByteBuffer — allocateDirect(), not "
+                      "allocate()");
+    return nullptr;
+  }
+  const jlong capacity = env->GetDirectBufferCapacity(buffer);
+  if (capacity < 0 || static_cast<uint64_t>(capacity) < needed) {
+    reactor_jni::fail(env, "java/lang/IllegalArgumentException",
+                      "TrackStream.write was given a buffer shorter than the frame it describes");
+    return nullptr;
+  }
+  return address;
+}
+
+}  // namespace
+
+/// Open a stream: the stream as a jlong, or 0 with the library's error object in `error_out[0]`.
+extern "C" JNIEXPORT jlong JNICALL
+Java_inc_reactor_sdk_android_internal_NativeClient_nativeOpenStream(JNIEnv* env, jobject,
+                                                                    jlong context_ptr, jstring name,
+                                                                    jobjectArray error_out) {
+  auto* context = reinterpret_cast<Context*>(context_ptr);
+  if (context == nullptr) return 0;
+  JavaString track(env, name);
+  char* refusal = nullptr;
+  ReactorInputStream* stream = reactor_open_stream(context->handle, track.get(), &refusal);
+  store_refusal(env, refusal, error_out);
+  return reinterpret_cast<jlong>(stream);
+}
+
+/// Borrowed until reactor_input_stream_free: copied, never freed.
+extern "C" JNIEXPORT jstring JNICALL
+Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamId(JNIEnv* env, jobject,
+                                                                       jlong stream_ptr) {
+  return to_jstring(env, reactor_input_stream_id(as_stream(stream_ptr)));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteAudio(
+    JNIEnv* env, jobject, jlong stream_ptr, jobject pcm, jint samples_per_channel, jint sample_rate,
+    jint channels) {
+  const uint64_t needed = static_cast<uint64_t>(static_cast<uint32_t>(samples_per_channel)) *
+                          static_cast<uint32_t>(channels) * sizeof(int16_t);
+  const auto* data = static_cast<const int16_t*>(stream_buffer(env, pcm, needed));
+  if (data == nullptr) return nullptr;
+  return owned_to_jstring(
+      env, reactor_input_stream_write_audio(
+               as_stream(stream_ptr), data, static_cast<uint32_t>(samples_per_channel),
+               static_cast<uint32_t>(sample_rate), static_cast<uint32_t>(channels)));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamWriteVideo(
+    JNIEnv* env, jobject, jlong stream_ptr, jobject pixels, jint length, jint width, jint height,
+    jboolean has_capture_time, jlong capture_time_us) {
+  const auto* data = static_cast<const uint8_t*>(
+      stream_buffer(env, pixels, static_cast<uint64_t>(static_cast<uint32_t>(length))));
+  if (data == nullptr) return nullptr;
+  return owned_to_jstring(
+      env, reactor_input_stream_write_video(
+               as_stream(stream_ptr), data, static_cast<size_t>(static_cast<uint32_t>(length)),
+               static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+               has_capture_time ? 1 : 0, static_cast<int64_t>(capture_time_us)));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamEnd(JNIEnv* env, jobject,
+                                                                        jlong stream_ptr) {
+  return owned_to_jstring(env, reactor_input_stream_end(as_stream(stream_ptr)));
+}
+
+/// Called once per stream, by TrackStream.close under its lock, so no other call is in progress.
+extern "C" JNIEXPORT void JNICALL
+Java_inc_reactor_sdk_android_internal_NativeClient_nativeInputStreamFree(JNIEnv*, jobject,
+                                                                         jlong stream_ptr) {
+  reactor_input_stream_free(as_stream(stream_ptr));
 }
 
 // ── Commands, schema and statistics ──────────────────────────────────────────

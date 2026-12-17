@@ -206,6 +206,138 @@ public final class FakeNativeLibrary implements AutoCloseable {
         bind("reactor_step_result_free", Ffi.Symbol.STEP_RESULT_FREE.descriptor(), "stepResultFree");
         bind("reactor_set_codec_preference", Ffi.Symbol.SET_CODEC_PREFERENCE.descriptor(), "setCodecPreference");
         bind("reactor_step_frame_encodings", Ffi.Symbol.STEP_FRAME_ENCODINGS.descriptor(), "stepFrameEncodings");
+        bind("reactor_open_stream", Ffi.Symbol.OPEN_STREAM.descriptor(), "openStream");
+        bind("reactor_input_stream_id", Ffi.Symbol.INPUT_STREAM_ID.descriptor(), "inputStreamId");
+        bind(
+                "reactor_input_stream_write_audio",
+                Ffi.Symbol.INPUT_STREAM_WRITE_AUDIO.descriptor(),
+                "inputStreamWriteAudio");
+        bind(
+                "reactor_input_stream_write_video",
+                Ffi.Symbol.INPUT_STREAM_WRITE_VIDEO.descriptor(),
+                "inputStreamWriteVideo");
+        bind("reactor_input_stream_end", Ffi.Symbol.INPUT_STREAM_END.descriptor(), "inputStreamEnd");
+        bind("reactor_input_stream_free", Ffi.Symbol.INPUT_STREAM_FREE.descriptor(), "inputStreamFree");
+    }
+
+    // ── Streams ─────────────────────────────────────────────────────────────
+
+    /** One {@code reactor_input_stream_write_audio} call, its samples copied out. */
+    public record StreamAudioWrite(long stream, short[] samples, int samplesPerChannel, int sampleRate, int channels) {}
+
+    /** One {@code reactor_input_stream_write_video} call, its pixels copied out. */
+    public record StreamVideoWrite(
+            long stream, byte[] data, long length, int width, int height, boolean hasCaptureTime, long captureTimeUs) {}
+
+    /**
+     * Every stream call, in order: {@code "open:<track>"}, a {@link StreamAudioWrite}, a {@link
+     * StreamVideoWrite}, {@code "end"}, or {@code "free"}.
+     */
+    public final List<Object> streamCalls = java.util.Collections.synchronizedList(new ArrayList<>());
+
+    /** Every address passed to {@code reactor_input_stream_free}, in order, duplicates included. */
+    public final List<Long> freedStreams = java.util.Collections.synchronizedList(new ArrayList<>());
+
+    /** The error the next {@code reactor_open_stream} stores in {@code error_out}, or null to open one. */
+    public @Nullable String openStreamError;
+
+    /** The error every stream write answers with, or null for success. */
+    public @Nullable String streamWriteError;
+
+    /** The error {@code reactor_input_stream_end} answers with, or null for success. */
+    public @Nullable String streamEndError;
+
+    /** Ids of the streams handed out, by address, as C strings that live as long as this fake. */
+    private final Map<Long, MemorySegment> streamIds = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** The address of the last stream {@code reactor_open_stream} returned, 0 before any. */
+    public volatile long lastOpenedStream;
+
+    @SuppressWarnings("restricted") // reinterpret: writing the binding's own out-parameter
+    private MemorySegment openStream(MemorySegment handle, MemorySegment trackName, MemorySegment errorOut) {
+        streamCalls.add("open:" + readString(trackName));
+        String error = openStreamError;
+        if (error != null) {
+            MemorySegment segment = arena.allocateFrom(error);
+            ownedOut.add(segment.address());
+            errorOut.reinterpret(java.lang.foreign.ValueLayout.ADDRESS.byteSize())
+                    .set(java.lang.foreign.ValueLayout.ADDRESS, 0, segment);
+            return MemorySegment.NULL;
+        }
+        MemorySegment stream = arena.allocate(8);
+        streamIds.put(stream.address(), arena.allocateFrom("stream-" + (streamIds.size() + 1)));
+        lastOpenedStream = stream.address();
+        return stream;
+    }
+
+    private MemorySegment inputStreamId(MemorySegment stream) {
+        MemorySegment id = streamIds.get(stream.address());
+        if (id == null || freedStreams.contains(stream.address())) {
+            // A real library would be reading freed memory here.
+            throw new AssertionError("a stream's id was read after it was freed, or it was never handed out");
+        }
+        return id;
+    }
+
+    @SuppressWarnings("restricted") // reinterpret: the counts are the ones the binding passed
+    private MemorySegment inputStreamWriteAudio(
+            MemorySegment stream, MemorySegment data, int samplesPerChannel, int sampleRate, int channels) {
+        requireLiveStream(stream);
+        long count = (long) samplesPerChannel * channels;
+        streamCalls.add(new StreamAudioWrite(
+                stream.address(),
+                data.reinterpret(count * Short.BYTES).toArray(java.lang.foreign.ValueLayout.JAVA_SHORT),
+                samplesPerChannel,
+                sampleRate,
+                channels));
+        return ownedError(streamWriteError);
+    }
+
+    @SuppressWarnings("restricted") // reinterpret: the length is the one the binding passed
+    private MemorySegment inputStreamWriteVideo(
+            MemorySegment stream,
+            MemorySegment data,
+            long length,
+            int width,
+            int height,
+            int hasCaptureTime,
+            long captureTimeUs) {
+        requireLiveStream(stream);
+        streamCalls.add(new StreamVideoWrite(
+                stream.address(),
+                data.reinterpret(length).toArray(JAVA_BYTE),
+                length,
+                width,
+                height,
+                hasCaptureTime != 0,
+                captureTimeUs));
+        return ownedError(streamWriteError);
+    }
+
+    private MemorySegment inputStreamEnd(MemorySegment stream) {
+        requireLiveStream(stream);
+        streamCalls.add("end");
+        return ownedError(streamEndError);
+    }
+
+    private void inputStreamFree(MemorySegment stream) {
+        streamCalls.add("free");
+        freedStreams.add(stream.address());
+    }
+
+    private void requireLiveStream(MemorySegment stream) {
+        if (!streamIds.containsKey(stream.address()) || freedStreams.contains(stream.address())) {
+            throw new AssertionError("a stream was used after it was freed, or was never handed out");
+        }
+    }
+
+    private MemorySegment ownedError(@Nullable String error) {
+        if (error == null) {
+            return MemorySegment.NULL;
+        }
+        MemorySegment segment = arena.allocateFrom(error);
+        ownedOut.add(segment.address());
+        return segment;
     }
 
     // ── Step frame codecs ───────────────────────────────────────────────────

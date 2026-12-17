@@ -115,8 +115,10 @@ let package = Package(
         .executable(name: "05_multi_connection", targets: ["Example05MultiConnection"]),
         .executable(name: "06_record_clip", targets: ["Example06RecordClip"]),
         .executable(name: "07_frame_metadata", targets: ["Example07FrameMetadata"]),
-        // Beyond the seven: stepped generation, numbered as Python's 09.
+        // Beyond the seven: stepped generation and streams, numbered as Python's
+        // 09 and 10.
         .executable(name: "09_stepped_generation", targets: ["Example09SteppedGeneration"]),
+        .executable(name: "10_stream", targets: ["Example10Stream"]),
     ],
     targets: [
         // The C ABI, imported through a module map over the header the Rust
@@ -246,6 +248,11 @@ let package = Package(
             name: "Example09SteppedGeneration",
             dependencies: ["Reactor", "ExampleSupport"],
             path: "sdks/swift/Examples/09_stepped_generation"
+        ),
+        .executableTarget(
+            name: "Example10Stream",
+            dependencies: ["Reactor", "ExampleSupport"],
+            path: "sdks/swift/Examples/10_stream"
         ),
         .testTarget(
             name: "ReactorMediaTests",

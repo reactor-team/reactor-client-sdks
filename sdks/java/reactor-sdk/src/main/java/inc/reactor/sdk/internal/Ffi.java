@@ -204,7 +204,25 @@ public final class Ffi {
 
         SET_CODEC_PREFERENCE(
                 "reactor_set_codec_preference", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS), true),
-        STEP_FRAME_ENCODINGS("reactor_step_frame_encodings", FunctionDescriptor.of(ADDRESS, ADDRESS), true);
+        STEP_FRAME_ENCODINGS("reactor_step_frame_encodings", FunctionDescriptor.of(ADDRESS, ADDRESS), true),
+
+        // ── Streams ─────────────────────────────────────────────────────────
+        //
+        // Experimental, and optional for the same reason. A library that predates them still
+        // loads; Track.openStream says so at the call, naming the rebuild.
+
+        OPEN_STREAM("reactor_open_stream", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS), true),
+        INPUT_STREAM_ID("reactor_input_stream_id", FunctionDescriptor.of(ADDRESS, ADDRESS), true),
+        INPUT_STREAM_WRITE_AUDIO(
+                "reactor_input_stream_write_audio",
+                FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT),
+                true),
+        INPUT_STREAM_WRITE_VIDEO(
+                "reactor_input_stream_write_video",
+                FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, SIZE_T, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG),
+                true),
+        INPUT_STREAM_END("reactor_input_stream_end", FunctionDescriptor.of(ADDRESS, ADDRESS), true),
+        INPUT_STREAM_FREE("reactor_input_stream_free", FunctionDescriptor.ofVoid(ADDRESS), true);
 
         private final String cName;
         private final FunctionDescriptor descriptor;

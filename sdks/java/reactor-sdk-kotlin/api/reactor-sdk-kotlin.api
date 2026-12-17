@@ -84,6 +84,7 @@ public final class inc/reactor/sdk/kotlin/ReactorTrack {
 	public final fun isPublished ()Z
 	public final fun onAudioFrame (Lkotlin/jvm/functions/Function1;)Linc/reactor/sdk/Subscription;
 	public final fun onVideoFrame (Lkotlin/jvm/functions/Function1;)Linc/reactor/sdk/Subscription;
+	public final fun openStream ()Linc/reactor/sdk/TrackStream;
 	public final fun pause (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun publish (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun pushEncodedFrame (Linc/reactor/sdk/EncodedFrame;)V

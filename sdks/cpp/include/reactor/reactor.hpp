@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "reactor/errors.hpp"
+#include "reactor/input_stream.hpp"
 #include "reactor/json.hpp"
 #include "reactor/recording.hpp"
 #include "reactor/stats.hpp"

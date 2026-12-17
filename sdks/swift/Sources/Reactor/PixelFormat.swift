@@ -21,9 +21,11 @@ extension Reactor {
     /// `pixels` as the BGRA the library takes: as they are for ``PixelFormat/bgra``,
     /// converted, the alpha added opaque, for ``PixelFormat/rgb``, as the Python
     /// SDK does with an RGB array. An RGB buffer must hold exactly the frame its
-    /// size describes; a BGRA one is checked where it is pushed.
+    /// size describes; a BGRA one is checked where it is pushed. `method` is
+    /// the call a refusal names.
     static func bgra(
-        _ pixels: Data, format: PixelFormat, width: UInt32, height: UInt32, track name: String
+        _ pixels: Data, format: PixelFormat, width: UInt32, height: UInt32, track name: String,
+        method: String = "pushFrame"
     ) throws -> Data {
         guard format == .rgb else { return pixels }
         let pixelCount = Int(width).multipliedReportingOverflow(by: Int(height))
@@ -34,10 +36,10 @@ extension Reactor {
         guard !byteCount.overflow, pixels.count == byteCount.partialValue else {
             throw ReactorError(
                 .badRequest,
-                "pushFrame on '\(name)' was given \(pixels.count) bytes for a "
+                "\(method) on '\(name)' was given \(pixels.count) bytes for a "
                     + "\(width)x\(height) RGB frame, which needs exactly "
                     + "\(byteCount.overflow ? "more than an Int can count" : "\(byteCount.partialValue)").",
-                operation: "pushFrame")
+                operation: method)
         }
         var bgra = Data(count: pixelCount.partialValue * 4)
         pixels.withUnsafeBytes { (rgb: UnsafeRawBufferPointer) in

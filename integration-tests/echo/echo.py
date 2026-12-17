@@ -6,16 +6,19 @@ served by a local ``reactor-runtime`` next to the test process, so a CI run
 does not share capacity with any other run.
 
 The client-facing surface is the contract the suites assert on: the commands
-``set_effect``, ``set_intensity``, ``set_overlay_image`` and ``get_status``;
-the ``effect_changed`` and ``status`` messages; the input tracks ``webcam``
-and ``mic``; and the output tracks ``main_video`` and ``main_audio``. Whatever
-a client attaches to a webcam frame comes back on the frame it produced.
+``set_effect``, ``set_intensity``, ``set_overlay_image``, ``get_status`` and
+``get_streams``; the ``effect_changed``, ``status`` and ``streams`` messages;
+the input tracks ``webcam`` and ``mic``; and the output tracks ``main_video``
+and ``main_audio``. Whatever a client attaches to a webcam frame comes back on
+the frame it produced, and every stream a client sends ``mic`` is counted by
+its id, so ``get_streams`` says how much of each arrived and which ended.
 Because the class leaves ``run()`` to the runtime, the same code serves a
 stepped session too.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import cv2
@@ -78,6 +81,15 @@ class Status(ModelMessage):
     intensity: float
 
 
+class Streams(ModelMessage):
+    """The reply to ``get_streams``: the samples read from each stream on
+    ``mic``, by stream id, at the track's rate, and the ids whose end frame
+    came, in the order they ended."""
+
+    samples: dict[str, int]
+    ended: list[str]
+
+
 class EchoState(InputState):
     # set_effect and set_intensity below replace the generated setters, so a
     # stepped request's `state` reaches these fields by name.
@@ -88,6 +100,8 @@ class EchoState(InputState):
     _overlay_strength: float = 0.5
     _audio: np.ndarray | None = None
     _metadata: object = None
+    _stream_samples: dict[str, int] | None = None
+    _ended_streams: list[str] | None = None
 
 
 class Echo(ReactorApp):
@@ -101,14 +115,33 @@ class Echo(ReactorApp):
     @session_ended
     async def on_session_ended(self) -> None:
         self.state._overlay = None
+        self.state._stream_samples = None
+        self.state._ended_streams = None
 
     async def process_input(self) -> np.ndarray:
         frames = self.media.webcam.try_read(1)
         if frames is None:
             raise ApplicationError("waiting for a webcam frame")
-        self.state._audio = _drain(self.media.mic)
+        chunks = _take(self.media.mic)
+        self._count_streams(chunks)
+        self.state._audio = _joined(chunks)
         self.state._metadata = frames[0].metadata
         return frames[0].data
+
+    def _count_streams(self, chunks: list[InputFrame]) -> None:
+        """Count the samples of every chunk a stream sent, by its stream id."""
+        for chunk in chunks:
+            if not chunk.metadata:
+                continue
+            tag = json.loads(chunk.metadata)
+            stream_id = tag.get("stream_id") if isinstance(tag, dict) else None
+            if stream_id is None:
+                continue
+            samples = self.state._stream_samples or {}
+            samples[stream_id] = samples.get(stream_id, 0) + chunk.data.size
+            self.state._stream_samples = samples
+            if tag.get("ended"):
+                self.state._ended_streams = [*(self.state._ended_streams or []), stream_id]
 
     def generate(self, frame: np.ndarray) -> np.ndarray:
         out = apply_effect(frame, self.state.effect, self.state.intensity)
@@ -172,6 +205,19 @@ class Echo(ReactorApp):
     async def get_status(self) -> Status:
         return Status(effect=self.state.effect, intensity=self.state.intensity)
 
+    @event(
+        name="get_streams",
+        description=(
+            "Returns `streams`: the samples read from each stream on `mic`, by "
+            "stream id, and the streams that ended."
+        ),
+    )
+    async def get_streams(self) -> Streams:
+        return Streams(
+            samples=dict(self.state._stream_samples or {}),
+            ended=list(self.state._ended_streams or []),
+        )
+
 
 def apply_effect(frame: np.ndarray, effect: str, intensity: float) -> np.ndarray:
     """Apply *effect* to an RGB frame, blended with the original by *intensity*."""
@@ -208,11 +254,17 @@ def blend(frame: np.ndarray, overlay: np.ndarray, alpha: float) -> np.ndarray:
     return cv2.addWeighted(frame, 1.0 - alpha, resized, alpha, 0).astype(np.uint8)
 
 
-def _drain(mic) -> np.ndarray:
-    """Take every queued mic chunk, in arrival order, as one ``(1, N)`` array."""
+def _take(mic) -> list[InputFrame]:
+    """Take every queued mic chunk, in arrival order."""
     chunks: list[InputFrame] = []
     while (more := mic.try_read(1, mode=ReadMode.FIFO)) is not None:
         chunks.extend(more)
+    return chunks
+
+
+def _joined(chunks: list[InputFrame]) -> np.ndarray:
+    """The chunks' samples as one ``(1, N)`` array, the oldest trimmed to fit."""
+    chunks = list(chunks)
     total = sum(c.data.size for c in chunks)
     while chunks and total > _MAX_AUDIO_SAMPLES:
         total -= chunks.pop(0).data.size

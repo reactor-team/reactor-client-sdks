@@ -100,12 +100,36 @@ final class FakeLibrary: @unchecked Sendable {
         /// Every push, raw or encoded, as `"<kind>:<track>"`, in the order the
         /// SDK made them.
         var pushLog: [String] = []
+        var streamCalls: [StreamCall] = []
+        /// The error objects the stream functions handed out and the SDK has
+        /// not yet freed.
+        var liveStreamErrors: Set<UnsafeMutableRawPointer> = []
+        var freedStreamErrors = 0
     }
 
     private let state = Locked(State())
 
     /// A pointer that is unique and dereferenceable but is not a client.
     private let handle = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
+
+    /// The one stream `reactor_open_stream` hands out, likewise not a stream.
+    private let streamHandle = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
+
+    /// What `reactor_input_stream_id` answers: borrowed from the stream, so it
+    /// lives as long as this fake.
+    private let streamID = strdup("stream-1")
+
+    /// What the SDK asked of a stream, in order.
+    enum StreamCall: Equatable {
+        case open(track: String?)
+        case writeAudio(
+            samples: [Int16], samplesPerChannel: UInt32, sampleRate: UInt32, channels: UInt32)
+        /// `captureTimeUs` is `nil` when the write carried no capture time at all.
+        case writeVideo(
+            bytes: [UInt8], length: Int, width: UInt32, height: UInt32, captureTimeUs: Int64?)
+        case end
+        case free
+    }
 
     /// What the SDK handed `reactor_push_video_frame_timed`.
     struct PushedFrame {
@@ -225,8 +249,22 @@ final class FakeLibrary: @unchecked Sendable {
     /// nil to create.
     var createOptionsFailure: String?
 
+    /// A JSON error object `reactor_open_stream` should refuse with, or nil to
+    /// open.
+    var openStreamFailure: String?
+
+    /// A JSON error object both stream writes should answer with, or nil for
+    /// success.
+    var streamWriteFailure: String?
+
+    /// A JSON error object `reactor_input_stream_end` should answer with, or
+    /// nil for success.
+    var streamEndFailure: String?
+
     deinit {
         handle.deallocate()
+        streamHandle.deallocate()
+        free(streamID)
     }
 
     // MARK: - What the tests read
@@ -313,6 +351,13 @@ final class FakeLibrary: @unchecked Sendable {
     }
     var pushedEncoded: [PushedEncodedFrame] { state.withLock { $0.pushedEncoded } }
     var pushLog: [String] { state.withLock { $0.pushLog } }
+    /// Every stream call, in the order the SDK made them.
+    var streamCalls: [StreamCall] { state.withLock { $0.streamCalls } }
+    /// Stream error objects the SDK has freed, counted apart from every other
+    /// string so a test can tell its own error's free from a track read's.
+    var freedStreamErrors: Int { state.withLock { $0.freedStreamErrors } }
+    /// Stream error objects handed out and not yet freed.
+    var liveStreamErrors: Int { state.withLock { $0.liveStreamErrors.count } }
     /// How many results `reactor_step_result_free` released.
     var freedStepResults: Int { state.withLock { $0.freedStepResults } }
     /// Whether a step is waiting on a completion the fake has not fired.
@@ -519,7 +564,14 @@ final class FakeLibrary: @unchecked Sendable {
         FFI(
             abiVersion: { [self] in abiVersion },
             freeString: { [self] pointer in
-                state.withLock { $0.freedStrings += 1 }
+                state.withLock { state in
+                    state.freedStrings += 1
+                    if let pointer,
+                        state.liveStreamErrors.remove(UnsafeMutableRawPointer(pointer)) != nil
+                    {
+                        state.freedStreamErrors += 1
+                    }
+                }
                 free(pointer)
             },
             fetchJWT: { [self] apiURL, apiKey, optionsJSON, local, completion, userdata in
@@ -860,8 +912,57 @@ final class FakeLibrary: @unchecked Sendable {
                 guard let result else { return }
                 state.withLock { $0.freedStepResults += 1 }
                 Unmanaged<FakeStepResult>.fromOpaque(UnsafeRawPointer(result)).release()
+            },
+            openStream: { [self] _, track, errorOut in
+                state.withLock { $0.streamCalls.append(.open(track: String(borrowing: track))) }
+                if let failure = openStreamFailure {
+                    errorOut?.pointee = streamError(failure)
+                    return nil
+                }
+                return OpaquePointer(streamHandle)
+            },
+            inputStreamID: { [self] stream in
+                stream == OpaquePointer(streamHandle) ? streamID.map { UnsafePointer($0) } : nil
+            },
+            inputStreamWriteAudio: {
+                [self] _, samples, perChannel, sampleRate, channels in
+                let count = Int(perChannel) * Int(channels)
+                let values = samples.map { Array(UnsafeBufferPointer(start: $0, count: count)) }
+                state.withLock {
+                    $0.streamCalls.append(
+                        .writeAudio(
+                            samples: values ?? [], samplesPerChannel: perChannel,
+                            sampleRate: sampleRate, channels: channels))
+                }
+                return streamError(streamWriteFailure)
+            },
+            inputStreamWriteVideo: {
+                [self] _, pixels, length, width, height, at in
+                let bytes = pixels.map { Array(UnsafeBufferPointer(start: $0, count: length)) }
+                state.withLock {
+                    $0.streamCalls.append(
+                        .writeVideo(
+                            bytes: bytes ?? [], length: length, width: width, height: height,
+                            captureTimeUs: at))
+                }
+                return streamError(streamWriteFailure)
+            },
+            inputStreamEnd: { [self] _ in
+                state.withLock { $0.streamCalls.append(.end) }
+                return streamError(streamEndFailure)
+            },
+            inputStreamFree: { [self] _ in
+                state.withLock { $0.streamCalls.append(.free) }
             }
         )
+    }
+
+    /// A stream's error object: heap-allocated, for the SDK to free, and
+    /// remembered so ``freedStreamErrors`` counts its free. `nil` in is success.
+    private func streamError(_ json: String?) -> UnsafeMutablePointer<CChar>? {
+        guard let json, let copy = strdup(json) else { return nil }
+        state.withLock { $0.liveStreamErrors.insert(UnsafeMutableRawPointer(copy)) }
+        return copy
     }
 
     private func recordStep(

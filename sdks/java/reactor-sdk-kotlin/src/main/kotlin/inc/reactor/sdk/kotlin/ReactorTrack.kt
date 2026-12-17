@@ -7,6 +7,7 @@ import inc.reactor.sdk.Subscription
 import inc.reactor.sdk.Track
 import inc.reactor.sdk.TrackDirection
 import inc.reactor.sdk.TrackKind
+import inc.reactor.sdk.TrackStream
 import inc.reactor.sdk.VideoCodec
 import inc.reactor.sdk.VideoFrame
 import java.util.Objects
@@ -169,6 +170,32 @@ public class ReactorTrack(
      * @param frame the frame
      */
     public fun pushEncodedFrame(frame: EncodedFrame): Unit = java.pushEncodedFrame(frame)
+
+    /**
+     * Opens a stream on this input track: a run of frames with a start and an end, sent on the data
+     * channel as fast as you have them. Sends nothing until the first write. Experimental: may
+     * change in a minor release.
+     *
+     * The stream is the Java [TrackStream], and `use {}` closes it:
+     * ```kotlin
+     * client.track("agent_audio").openStream().use { reply ->
+     *     speech.forEach { chunk -> reply.write(chunk, 24_000, 1) } // ShortArray PCM
+     *     reply.end()
+     * }
+     * ```
+     *
+     * The model reads each frame tagged with the stream's id, then an end frame, and up to four
+     * streams can be open on a track at once. A stream needs no [publish]: its first frames give
+     * the track to this client. It works in streamed and stepped sessions, and needs
+     * reactor-runtime 3.13.0 or later. Closing releases the stream, ending it first, best effort,
+     * when it sent frames and has not ended; call [TrackStream.end] first to learn whether the end
+     * went out.
+     *
+     * @return the stream, which the caller must close
+     * @throws inc.reactor.sdk.InvalidStateException when this track is recvonly, the session is not
+     *   ready, the runtime takes no streams on the track, or the native library predates streams
+     */
+    public fun openStream(): TrackStream = java.openStream()
 
     /**
      * Asks the platform for a different bitrate on this track.

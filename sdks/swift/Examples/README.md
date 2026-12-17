@@ -40,14 +40,18 @@ consumer gets the library from the XCFramework. This is the development loop.
 | 06 | request a clip and download it | `reactor/helios` |
 | 07 | read the per-frame trailer | `reactor/helios` |
 | 09 | stepped generation: `generation: .stepped`, push into the next step, `step(state:commands:)`, a result's `error` and `files` | any model with stepped generation, via `REACTOR_MODEL` |
+| 10 | a stream (experimental): `openStream()`, audio written faster than real time, and its `end()` | any model with an input audio track, on reactor-runtime 3.13.0 or later, via `REACTOR_MODEL` |
 
-09 is beyond the seven, numbered as its Python counterpart (Python's 08 has no
-Swift counterpart yet). It has no default model: set `REACTOR_MODEL`, and
+09 and 10 are beyond the seven, numbered as their Python counterparts (Python's
+08 has no Swift counterpart yet). 09 has no default model: set `REACTOR_MODEL`, and
 optionally `REACTOR_INPUT_TRACK` (a sendonly video track to push into each
 step), `REACTOR_STEP_COMMAND` (a no-argument command to run each step),
 `REACTOR_PROMPT` and `REACTOR_STEPS`. Against a runtime without stepped
 generation, `connect()` throws `generationModeMismatch` — that is the check
-working.
+working. 10 has no default model either: set `REACTOR_MODEL`, and
+`REACTOR_INPUT_TRACK` when the model's input audio track is not `agent_audio`.
+Against a runtime older than 3.13.0, `openStream()` throws `invalidState` — the
+check working again.
 
 The models are not interchangeable. `reactor/helios` emits nothing until
 `start`, and `start` refuses without a prompt. `xmax/x2` declares an input track

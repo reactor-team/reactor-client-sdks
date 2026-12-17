@@ -13,6 +13,14 @@ request as the bump.
 
 ### Added
 
+- Streams, experimental. `Track.openStream()` opens a `TrackStream` on an
+  input track: `write()` sends a piece at once, in the shape `pushFrame` takes
+  for the track's kind (int16 PCM from 8 to 192 kHz with 1 to 8 channels in a
+  direct `ByteBuffer`, or a BGRA picture with an optional `captureTimeUs`), and
+  `end()` ends it. `TrackStream` is `Closeable`: `close()` releases it, ending
+  it first, best effort, when it was not ended. The model reads each frame
+  tagged with the stream's `id`, then an end frame. Needs reactor-runtime
+  3.13.0 or later and no `publish()`; example scenario 10.
 - `StreamRefusedException`, the class for the runtime's `stream_refused` code:
   the runtime (3.13.0 or later) refused a stream on an input track.
   Experimental.

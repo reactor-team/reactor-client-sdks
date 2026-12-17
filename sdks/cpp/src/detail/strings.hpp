@@ -1,12 +1,15 @@
 // Strings that cross the FFI boundary, and who frees them.
 //
 // The header states this per function, and it is not guessable from a name.
-// Three cases:
+// Four cases:
 //
 //   * **Yours, must free.** `reactor_session_id`, `reactor_tracks`,
 //     `reactor_paused_tracks`, `reactor_step_frame_encodings`, and the error
-//     object a *failed* `reactor_unpublish_track` or
-//     `reactor_set_codec_preference` returns. These are `OwnedString`.
+//     object a *failed* `reactor_unpublish_track`,
+//     `reactor_set_codec_preference`, `reactor_open_stream` or
+//     `reactor_input_stream_*` call returns. These are `OwnedString`.
+//   * **Borrowed from an object, never free.** `reactor_input_stream_id`, valid
+//     until its stream is freed; copied into a `std::string` at once.
 //   * **Static, never free.** `reactor_status` returns a pointer to a literal.
 //     That is `StaticString`, a type with no way to free anything.
 //   * **Borrowed, never free.** Every string handed *to* a callback. The FFI

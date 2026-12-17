@@ -15,10 +15,12 @@ same suites against production before it publishes.
 
 `echo/` is the model the runtimes serve, a `ReactorApp`. It loops the
 client's webcam and microphone back and carries the surface the suites assert
-on: the commands `set_effect`, `set_intensity`, `set_overlay_image` and
-`get_status`, the `effect_changed` and `status` messages, the tracks `webcam`,
-`mic`, `main_video` and `main_audio`, recording, and stepped sessions. A suite
-that needs more of a model adds it here.
+on: the commands `set_effect`, `set_intensity`, `set_overlay_image`,
+`get_status` and `get_streams`, the `effect_changed`, `status` and `streams`
+messages, the tracks `webcam`, `mic`, `main_video` and `main_audio`, recording,
+and stepped sessions. `get_streams` answers with the samples each stream sent
+`mic`, by stream id, and the streams that ended. A suite that needs more of a
+model adds it here.
 
 ## The robot policy
 

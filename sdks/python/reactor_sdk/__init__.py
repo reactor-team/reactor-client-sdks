@@ -65,6 +65,7 @@ from .errors import (
     UnsupportedFrameEncodingError,
     VersionMismatchError,
 )
+from .stream import InputStream
 from .track import Track, TrackDirection, TrackKind, TrackList
 
 __all__ = [
@@ -74,6 +75,7 @@ __all__ = [
     "TrackKind",
     "TrackDirection",
     "TrackList",
+    "InputStream",
     "Clip",
     "FileRef",
     # What get_stats() answers with.
