@@ -11,6 +11,12 @@ request as the bump.
 
 ## [Unreleased]
 
+### Changed
+
+- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.34.0, and its
+  libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p17`,
+  which is built with H.265's RTP packetizer and SDP negotiation.
+
 ## [1.3.0] - 2026-11-19
 
 ### Added

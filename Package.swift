@@ -29,7 +29,7 @@ import PackageDescription
 //                                build:xcframework puts it — already is.
 //   REACTOR_SWIFT_DEV=1          the crate's header, with the library linked from
 //                                a cargo build by scripts/swift.sh. The inner
-//                                loop: waiting for four Rust slices before every
+//                                loop: waiting for six Rust targets before every
 //                                `swift test` is not a loop anyone would use.
 //   neither                      the XCFramework a release publishes, which is
 //                                the only shape that works for an app — there is
@@ -37,13 +37,14 @@ import PackageDescription
 //                                native library needs a Rust toolchain and a
 //                                libwebrtc download.
 //
-// That last one has no URL yet, because no release exists: the tag namespace and
-// the release workflow arrive with REA-5588, and the checksum of an archive has
-// to be committed alongside the version that produces it. Until then it falls
-// back to the development shape rather than failing, so a bare `swift build` —
-// and Xcode opening this package — keep working exactly as they do today. The day
-// a release is cut, filling in `releasedFFI` makes the consumer's answer the
-// default without anything else here moving.
+// That last one is `releasedFFI` below: the URL and checksum of the archive the
+// last release published. release-swift.yml commits them on each release's own
+// pull request, because the checksum of an archive has to be committed alongside
+// the version that produces it. So with neither variable set, a bare
+// `swift build` and Xcode opening this package download and link that release's
+// binary, not a build of this checkout; REACTOR_SWIFT_DEV=1, which
+// scripts/swift.sh sets, links a cargo build instead. Were `releasedFFI` `nil`,
+// the package would fall back to that development shape rather than fail.
 //
 // A real URL plus a real sha256 checksum cannot fit `.swift-format`'s
 // 100-column limit on one line, and neither token can be wrapped without
@@ -87,9 +88,8 @@ let package = Package(
     // `Camera` and `Microphone`, whose capture classes arrived in 17, are
     // unavailable on tvOS.)
     //
-    // The XCFramework's tvOS slice is opt-in (scripts/build-swift-xcframework.sh)
-    // until a published libwebrtc covers it, so a released archive may carry no
-    // tvOS slice; this line is what lets SwiftPM resolve the package for tvOS.
+    // The XCFramework has a tvOS device slice and a tvOS simulator slice from
+    // the release after 1.8.0, whose archive has neither.
     platforms: [
         .macOS(.v13),
         .iOS(.v16),
@@ -144,17 +144,16 @@ let package = Package(
             // and a missing one is an undefined-symbol failure in the
             // *consumer's* build, naming a symbol they have never heard of.
             //
-            // `Network` is on the iOS list and **not** in what build.rs emits:
+            // `Network` is on the iOS list because a link found it missing:
             // libwebrtc's RTCNetworkMonitor calls nw_path_monitor_create and
             // friends, and an iOS link without it fails with nine undefined
-            // `_nw_*` symbols. Found by linking, not by reading the list. The
-            // gap is upstream's; declaring it here is what makes this package
-            // usable in the meantime.
+            // `_nw_*` symbols. build.rs did not emit it either at the time; it
+            // has since reactor-webrtc 0.17.1.
             //
-            // scripts/build-swift-xcframework.sh links an iOS cdylib against
-            // exactly this list, so a framework going missing is a failed build
-            // here rather than a failed build in someone's app — and a tvOS one
-            // too when it builds the tvOS slice.
+            // scripts/build-swift-xcframework.sh links the iOS device slice
+            // and both tvOS slices against exactly this list, so a framework
+            // going missing is a failed build here rather than a failed build
+            // in someone's app.
             //
             // tvOS takes the iOS list: libwebrtc is built for it as an iOS
             // variant (gn's `target_os="ios"`, `target_platform="tvos"`), so it

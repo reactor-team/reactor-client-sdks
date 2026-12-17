@@ -2,8 +2,8 @@
 
 A Swift client for [Reactor](https://reactor.inc), for macOS and iOS, built on
 `libreactor_ffi` — the same Rust core the [Python SDK](../python) and the
-[C++ SDK](../cpp) bind. tvOS is experimental and unreleased; see
-[tvOS](#tvos-experimental-unreleased).
+[C++ SDK](../cpp) bind. tvOS is experimental; see
+[tvOS](#tvos-experimental).
 
 ## Quickstart
 
@@ -191,9 +191,8 @@ toolchain and no iOS `libreactor_ffi`; it does need the iPhoneOS SDK, so it skip
 with a reason where there is none, exactly as the other tasks do.
 
 `build:swift:tvos` is the same check against the AppleTVOS SDK, and the only
-one tvOS has: the XCFramework's tvOS slice is opt-in, so nothing else compiles
-an `os(tvOS)` branch or notices `Camera` or `Microphone` reaching a tvOS build.
-CI runs both.
+one the Swift sources have for tvOS: nothing else compiles an `os(tvOS)` branch
+or notices `Camera` or `Microphone` reaching a tvOS build. CI runs both.
 
 Formatting uses the `swift-format` that ships inside the Xcode toolchain, so the
 version a contributor runs is the one the CI runner's Xcode provides rather than
@@ -282,7 +281,7 @@ links against — there is no source distribution, because building the native
 library needs a Rust toolchain and a libwebrtc download.
 
 ```bash
-mise run build:xcframework    # four slices, then create-xcframework
+mise run build:xcframework    # five slices, then create-xcframework
 mise run test:swift:package   # consume it, move the tree, build and run again
 ```
 
@@ -297,29 +296,32 @@ cannot tell them apart:
 | `REACTOR_SWIFT_DEV=1` | the crate's header, linking a cargo build. `scripts/swift.sh` sets it, so every `mise run *:swift` is this |
 | neither | the XCFramework a release publishes — the only shape that works for an app |
 
-The third has no URL yet: no release exists, and the checksum of an archive has
-to be committed beside the version that produces it. Until then it falls back to
-the development shape rather than failing, so a bare `swift build` and Xcode
-opening this package keep working. Filling in `releasedFFI` is what makes the
-consumer's answer the default.
+The third is `releasedFFI` in `Package.swift`: the URL and checksum of the
+archive the last release published, committed on that release's own pull request
+beside the version that produces it. So with neither variable set, a bare
+`swift build` and Xcode opening this package download and link that release's
+binary, not a build of this checkout. Were `releasedFFI` `nil`, the package
+would fall back to the development shape rather than fail.
 
 | Slice | Architectures | Minimum |
 |---|---|---|
 | macOS | arm64 + x86_64 (one lipo'd slice) | 13.0 — libwebrtc's x86_64 build requires it, and one slice cannot claim two minimums |
 | iOS device | arm64 | 16.0 |
 | iOS simulator | arm64 | 16.0 |
-| tvOS device (opt-in) | arm64 | 17.0 — reactor-webrtc builds its tvOS libwebrtc for 17.0 (its audio device uses tvOS 17 APIs); the same Apple TVs run 16 and 17 |
+| tvOS device | arm64 | 17.0 — reactor-webrtc builds its tvOS libwebrtc for 17.0 (its audio device uses tvOS 17 APIs); the same Apple TVs run 16 and 17 |
+| tvOS simulator | arm64 | 17.0 |
 
-**The tvOS slice is opt-in.** No published libwebrtc covers tvOS yet, so
-`build:xcframework` leaves it out unless `REACTOR_XCFRAMEWORK_TVOS=1`, and
-`mise run build:xcframework:tvos-only` builds it alone. Either way its libwebrtc
-comes from `REACTOR_WEBRTC_TVOS_LIB_DIR`, a local `webrtc-build` output, and
-the build refuses an archive with no libwebrtc in it. There is no tvOS
-simulator slice.
+**The tvOS slices arrive with the release after 1.8.0**, whose archive has
+neither. They link the libwebrtc reactor-webrtc publishes for tvOS, added in
+its 0.34.0, and `mise run build:xcframework:tvos-only` builds the two alone. A
+libwebrtc built locally can stand in for either, as a `webrtc-build` output:
+`REACTOR_WEBRTC_TVOS_LIB_DIR` for the device slice,
+`REACTOR_WEBRTC_TVOS_SIM_LIB_DIR` for the simulator one. The build refuses any
+slice with no libwebrtc in it, and a tvOS slice with the other one's.
 
-**The Intel-Mac simulator is not supported.** `reactor-webrtc-sys` maps
+**The Intel-Mac simulators are not supported.** `reactor-webrtc-sys` maps
 `x86_64-apple-ios` to the *arm64* simulator archive, so such a build would link
-the wrong architecture.
+the wrong architecture, and it has no archive for `x86_64-apple-tvos`.
 
 **visionOS** is reached through compatibility mode, on the iOS device slice —
 there is no `xros` prebuilt libwebrtc, and a native visionOS target needs one.
@@ -331,11 +333,11 @@ A static library carries none of the flags its own build emitted, so the app
 that links this package is where they have to be declared — and a missing one
 surfaces as undefined symbols in *the consumer's* build.
 
-`Network` is on that list and is **not** among the flags
-`reactor-webrtc-sys`'s `build.rs` emits for iOS: libwebrtc's `RTCNetworkMonitor`
-calls `nw_path_monitor_create` and friends. `build:xcframework` links an iOS
-dylib against exactly the list in the manifest, so a framework going missing
-fails there rather than in someone's app.
+`Network` is on that list because a link found it missing: libwebrtc's
+`RTCNetworkMonitor` calls `nw_path_monitor_create` and friends.
+`build:xcframework` links the iOS device slice and both tvOS slices against
+exactly the list the manifest gives the `Reactor` target, so a framework going
+missing fails there rather than in someone's app.
 
 **`-ObjC` is not on that list, because it cannot be — and a consumer needs it
 anyway**, on iOS and tvOS alike. Add it to your app's own "Other Linker Flags" in Xcode, or it
@@ -349,14 +351,13 @@ package unusable as anyone's dependency. Found on the integration-tests
 suite's own iOS Simulator run, not in code review — the crash is on load,
 before anything this SDK does runs at all.
 
-## tvOS (experimental, unreleased)
+## tvOS (experimental)
 
-tvOS is a port in progress, not a supported platform. The Swift sources compile
-for it, but the released XCFramework has no tvOS slice — no reactor-webrtc
-release publishes a tvOS libwebrtc yet — so an app cannot link this package for
-an Apple TV from a release today. A slice built locally with
-`scripts/build-swift-xcframework.sh tvos-only`, against a locally built tvOS
-libwebrtc, has run on one Apple TV; [What's still
+tvOS is a port in progress, not a supported platform. The XCFramework has a
+tvOS device slice and a tvOS simulator slice from the release after 1.8.0;
+1.8.0's archive has neither, so an app cannot link that release for an Apple
+TV. A device slice has run on one Apple TV, built against a tvOS libwebrtc made
+locally before reactor-webrtc published one; [What's still
 unverified](#whats-still-unverified) says what that run covered.
 
 What tvOS is for is receiving: connect, send commands, show a video track, play
@@ -475,6 +476,17 @@ change to the Swift SDK:
 mise run build:swift:tvos
 ```
 
+To link and run on tvOS, the unit suites go through `xcodebuild` to a tvOS
+Simulator. It builds the two tvOS slices, has SwiftPM pick the simulator one
+through `Package.swift`, links the examples and the test bundles against it
+with `-ObjC`, and runs the tests there. CI runs this too. It takes a simulator
+named "Apple TV 4K (3rd generation)" unless `SIMULATOR_DESTINATION` names
+another:
+
+```bash
+mise run test:swift:tvos-simulator
+```
+
 ## What's still unverified
 
 - **The app-size delta.** Not yet measured. The unlinked static archive is
@@ -487,15 +499,17 @@ mise run build:swift:tvos
   this package on a Vision Pro yet, simulator or device. Also tracked in
   REA-5587 — this section will name the visionOS version and what was
   actually observed once it has.
-- **tvOS, past one receive-only run.** The sources compile for tvOS, and the
-  unit suite passes on a tvOS Simulator against a stub library. With a locally
-  built slice, an app on an Apple TV 4K (1st generation, tvOS 26.6.1) received
+- **tvOS, past one receive-only run.** The sources compile for tvOS, and CI
+  runs the unit suites in a tvOS Simulator against the XCFramework's simulator
+  slice. With a device slice built against a tvOS libwebrtc made locally, an
+  app on an Apple TV 4K (1st generation, tvOS 26.6.1) received
   `reactor/helios` at about 18 fps (1280x768) and `reactor/pika-h3-flex` at
-  24 fps (1344x768) with its audio track. Not covered: whether `Speaker`'s
-  sound was audible (frames arrived and played without drops, but nobody
-  listened), sending anything from the TV with `Track.pushFrame`,
-  `ReactorVideoView` on other models or resolutions, sessions longer than a few
-  minutes, and any other Apple TV model.
+  24 fps (1344x768) with its audio track. Not covered: the device slice built
+  against the libwebrtc reactor-webrtc publishes, on any Apple TV; a session
+  in the tvOS Simulator; whether `Speaker`'s sound was audible (frames arrived
+  and played without drops, but nobody listened); sending anything from the TV
+  with `Track.pushFrame`; `ReactorVideoView` on other models or resolutions;
+  sessions longer than a few minutes; and any other Apple TV model.
 
 ## Layout
 
