@@ -41,6 +41,7 @@ jobs:
       java: ${{ steps.filter.outputs.java }}
       android: ${{ steps.filter.outputs.android }}
       swift: ${{ steps.effective.outputs.swift }}
+      swift_privacy_manifest: ${{ steps.effective.outputs.swift_privacy_manifest }}
       swift_package: ${{ steps.effective.outputs.swift_package }}
     steps:
       - uses: actions/checkout@v7
@@ -158,6 +159,12 @@ jobs:
               - 'sdks/swift/**'
               - 'Package.swift'
               - 'scripts/swift.sh'
+            # The manifest checker and its tests. Only the `swift` job runs
+            # them, so a change to these two files alone starts that job and
+            # not the integration and simulator jobs that `swift` also gates.
+            swift_privacy_manifest:
+              - 'scripts/check-privacy-manifest.py'
+              - 'scripts/test_check_privacy_manifest.py'
             # Narrower than `swift` on purpose: this one builds six Rust target
             # triples, each downloading its own prebuilt libwebrtc. It is worth
             # that for a change to packaging or to the library the package
@@ -176,20 +183,22 @@ jobs:
       # bot-checksum's own commit — see that step's comment. Done once, here,
       # rather than in each of the five Swift jobs' own `if:` (swift,
       # swift-package, swift-tvos-simulator and both swift-integration-tests
-      # jobs all key off `needs.changes.outputs.swift`/`swift_package`): a
-      # job-by-job repeat of this condition is one more place each to keep in
-      # sync, and Codex review on the equivalent release-swift.yml check
-      # already flagged how easy a partial version of this guard is to get
-      # wrong.
+      # jobs all key off `needs.changes.outputs.swift`/`swift_package`, and
+      # swift off `swift_privacy_manifest` as well): a job-by-job repeat of
+      # this condition is one more place each to keep in sync, and Codex
+      # review on the equivalent release-swift.yml check already flagged how
+      # easy a partial version of this guard is to get wrong.
       - name: Effective swift filters (a bot-checksum-only push never counts)
         id: effective
         run: |
           set -euo pipefail
           if [ "${{ steps.bot-checksum.outputs.skip }}" = "true" ]; then
             echo "swift=false" >> "$GITHUB_OUTPUT"
+            echo "swift_privacy_manifest=false" >> "$GITHUB_OUTPUT"
             echo "swift_package=false" >> "$GITHUB_OUTPUT"
           else
             echo "swift=${{ steps.filter.outputs.swift }}" >> "$GITHUB_OUTPUT"
+            echo "swift_privacy_manifest=${{ steps.filter.outputs.swift_privacy_manifest }}" >> "$GITHUB_OUTPUT"
             echo "swift_package=${{ steps.filter.outputs.swift_package }}" >> "$GITHUB_OUTPUT"
           fi
 
@@ -1193,7 +1202,10 @@ jobs:
   swift:
     name: Swift SDK
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.swift == 'true'
+    if: >-
+      github.event_name == 'push' ||
+      needs.changes.outputs.swift == 'true' ||
+      needs.changes.outputs.swift_privacy_manifest == 'true'
     # The only macOS job in this workflow, and the only place it could run: the
     # SDK targets macOS and iOS, and swift-format comes from the runner's Xcode.
     runs-on: macos-latest

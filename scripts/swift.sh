@@ -28,7 +28,7 @@ export REACTOR_SWIFT_DEV=1
 FORMAT_CONFIG="$REPO_ROOT/sdks/swift/.swift-format"
 
 usage() {
-    echo "usage: ${0##*/} <format|lint|build|build-ios|build-tvos|test|test-tvos-simulator|integration-tests|integration-tests-ios-simulator|endurance-tests|run <example> [args...]>" >&2
+    echo "usage: ${0##*/} <format|lint|build|build-ios|build-tvos|privacy-manifest|test|test-tvos-simulator|integration-tests|integration-tests-ios-simulator|endurance-tests|run <example> [args...]>" >&2
     exit 2
 }
 
@@ -320,6 +320,60 @@ case "${1:-}" in
         # Package.swift declares can stop compiling without a single gate
         # noticing.
         build_libraries_for_device "$swift_bin" "$triple" "$DEVICE_SDK"
+        ;;
+    privacy-manifest)
+        # That the built package carries PrivacyInfo.xcprivacy, and that it
+        # declares what scripts/check-privacy-manifest.py expects. The file
+        # sitting in Sources/ proves nothing: what reaches an app is the copy
+        # the build puts in the Reactor target's resource bundle.
+        resolve_tool swift
+        swift_bin="$TOOL"
+        # The declaration first, as SwiftPM reads it. The bundle cannot stand in
+        # for it: the newest build system bundles a PrivacyInfo.xcprivacy that
+        # Package.swift does not declare, and SwiftPM's `native` build system
+        # leaves an undeclared one out without a warning. A bundle built here
+        # can carry a manifest that an app built another way would not.
+        "$swift_bin" package --package-path "$REPO_ROOT" dump-package \
+            | python3 -c '
+import json, sys
+
+targets = {target["name"]: target for target in json.load(sys.stdin)["targets"]}
+resources = [resource["path"] for resource in targets["Reactor"].get("resources", [])]
+if "PrivacyInfo.xcprivacy" not in resources:
+    sys.exit(
+        "swift.sh: Package.swift does not declare PrivacyInfo.xcprivacy as a"
+        " resource of the Reactor target"
+    )
+'
+        # Only the target that carries it. A library target is compiled, not
+        # linked, so this needs no native library.
+        "$swift_bin" build --package-path "$REPO_ROOT" --target Reactor
+        bin_path="$("$swift_bin" build --package-path "$REPO_ROOT" --show-bin-path)"
+        # SwiftPM names the bundle <package>_<target>.bundle. Inside it the
+        # layout differs between toolchains (flat on some, Contents/Resources/
+        # on others), so the manifest is found rather than spelled out.
+        #
+        # The search starts at the bundle, not at the bin path: once the tests
+        # are built, each test bundle beside it carries a copy of it, and a
+        # search from the bin path would count those too. No bundle at all is
+        # zero manifests.
+        bundle="reactor-sdk_Reactor.bundle"
+        manifests=()
+        if [ -d "$bin_path/$bundle" ]; then
+            while IFS= read -r manifest; do
+                [ -n "$manifest" ] && manifests+=("$manifest")
+            done < <(find "$bin_path/$bundle" -name PrivacyInfo.xcprivacy)
+        fi
+        if [ ${#manifests[@]} -ne 1 ]; then
+            echo "swift.sh: expected one PrivacyInfo.xcprivacy in $bundle under $bin_path, found ${#manifests[@]}" >&2
+            exit 1
+        fi
+        # plutil is macOS's. Where there is none, the checker's own parse is
+        # the only syntax check.
+        if command -v plutil >/dev/null 2>&1; then
+            plutil -lint "${manifests[0]}"
+        fi
+        python3 "$REPO_ROOT/scripts/check-privacy-manifest.py" "${manifests[0]}"
         ;;
     test)
         resolve_tool swift

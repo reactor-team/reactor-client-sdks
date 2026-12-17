@@ -546,7 +546,16 @@ run = "scripts/swift.sh build-tvos"
 
 [tasks."test:swift"]
 description = "[Testing] Swift SDK tests via swift-testing"
+# The manifest check first, so `mise run test` and `mise run ci` run it too.
+depends = ["test:swift:privacy-manifest"]
 run = "scripts/swift.sh test"
+
+[tasks."test:swift:privacy-manifest"]
+description = "[Testing] The Swift package carries its privacy manifest, with the declared reasons"
+run = [
+    "python3 scripts/test_check_privacy_manifest.py",
+    "scripts/swift.sh privacy-manifest",
+]
 
 [tasks."test:swift:integration-tests"]
 description = "[Testing] Swift SDK integration tests (real FFI, real model) on macOS"
