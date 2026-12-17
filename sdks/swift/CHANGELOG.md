@@ -29,9 +29,22 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - The XCFramework archive grows from 390 MB to about 690 MB with the two tvOS
   slices. SwiftPM downloads the whole archive whichever platform an app builds
   for.
-- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.34.0, and its
-  libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p17`,
+- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.36.0, and its
+  libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p18`,
   which is built with H.265's RTP packetizer and SDP negotiation.
+- A received audio track now gives every 10 ms block while its remote sends,
+  silence included, so a pause arrives at its true length. Before, all-zero
+  blocks did not arrive: 2 s of silence between two sounds arrived as a few
+  milliseconds. Code that treats each received audio frame as speech must look
+  at the samples. When the remote stops sending, frames stop after about 1 s,
+  as before.
+- `Reactor.timeMicros()` counts from the first time the process reads it,
+  starting at about one hour, instead of from the device's boot. Capture times,
+  and the fields the WebRTC engine derives from the same clock, no longer carry
+  the device's uptime. Only the difference between two readings taken in one
+  process means anything. A capture time taken from host time, such as
+  `CACurrentMediaTime()` or a sample buffer's presentation time, no longer
+  matches the engine's clock: stamp frames from `Reactor.timeMicros()`.
 
 ## [1.8.0] - 2026-11-19
 

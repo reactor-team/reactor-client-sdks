@@ -2533,6 +2533,11 @@ pub unsafe extern "C" fn reactor_push_step_encoded_video_frame(
 /// encoder at the same moment. It is a wall clock's opposite — no handle, no
 /// state, and unrelated to `time(2)`'s epoch, so a UNIX timestamp is not a
 /// substitute for it.
+///
+/// On Apple platforms it counts from the first time the process reads it,
+/// starting at about one hour, so it does not reveal the device's uptime. On
+/// every platform only the difference between two readings taken in one process
+/// means anything.
 #[no_mangle]
 pub extern "C" fn reactor_time_micros() -> i64 {
     reactor_webrtc::time_micros()

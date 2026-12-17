@@ -366,7 +366,7 @@ reason for:
   upload.
 - **System Boot Time** (`35F9.1`, `8FFB.1`). libwebrtc's clock is built on
   `mach_absolute_time`, to measure elapsed time and drive timers, and the
-  capture times the SDK takes are elapsed time, not time since boot. libwebrtc
+  values the SDK sends from it are elapsed time, not time since boot. libwebrtc
   also turns that clock, plus an offset, into wall-clock timestamps for media
   events and sends them, in RTCP sender reports for one: that is the use
   `8FFB.1` names.
@@ -421,12 +421,13 @@ to the user and not used for tracking, for App Functionality and Analytics.
 Apple does not ask your app's manifest to repeat data an SDK's manifest
 declares.
 
-**The capture times the SDK takes itself carry no uptime.** They count from the
-first time the process read the SDK's clock, `Reactor.timeMicros()`, starting at
-one hour. If your app stamps the frames it pushes, stamp them with
-`Reactor.timeMicros()`. A stamp taken from host time, such as a capture buffer's
-presentation time or `CACurrentMediaTime()`, is still delivered, and it puts the
-device's uptime in the stamp.
+**Nothing the SDK takes from its clock carries uptime.** `Reactor.timeMicros()`
+is the WebRTC engine's own clock, and it counts from the first time the process
+reads it, starting at about one hour. That covers the capture times the SDK
+takes and the fields libwebrtc fills in itself. If your app stamps the frames
+it pushes, stamp them with `Reactor.timeMicros()`. A stamp taken from host
+time, such as a capture buffer's presentation time or `CACurrentMediaTime()`,
+is still delivered, and it puts the device's uptime in the stamp.
 
 **`SystemVersion.plist` is read on macOS.** On iOS and tvOS the binary can read
 it, but only if the `kern.osproductversion` sysctl fails, which is not expected

@@ -1797,9 +1797,9 @@ dependencies = [
 
 [[package]]
 name = "reactor-webrtc"
-version = "0.34.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b44da309f497dbbce63da20a230f67e53555cc8e53151d312d0a0f21672f6f8"
+checksum = "f4e706e470137fe2a6b3a3eb9a25b679f70838ac329658821ea3acc836122f79"
 dependencies = [
  "prost",
  "reactor-webrtc-dc-chunking",
@@ -1811,15 +1811,15 @@ dependencies = [
 
 [[package]]
 name = "reactor-webrtc-dc-chunking"
-version = "0.34.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "575b8e3b229516759329d1f3ad0e3ba24febaa29ad3064d0fe616a9eb80336ad"
+checksum = "9151ccf8f7ef5235064acb2fb13688d573a9a1fb3ce97d919f763aeadce716d6"
 
 [[package]]
 name = "reactor-webrtc-sys"
-version = "0.34.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "077732a43cda84c6eb6a1c51c2f562d39aa1c1e53a48e06a8f5165e0e4430568"
+checksum = "c817c9aa488203f47bcc7e911267e56e6ee2145b9ec6675c18d26b4ff98ea195"
 dependencies = [
  "cc",
 ]

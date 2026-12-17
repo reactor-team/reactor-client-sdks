@@ -1145,6 +1145,10 @@ void reactor_push_video_frame_with_metadata(
  * value: tracks are synchronised by sharing a capture time, not by reaching the
  * encoder at the same moment.  Unrelated to time(2)'s epoch — a UNIX timestamp is
  * not a substitute.  Takes no handle.
+ *
+ * On Apple platforms it counts from the first time the process reads it, starting
+ * at about one hour, so it does not reveal the device's uptime.  On every platform
+ * only the difference between two readings taken in one process means anything.
  */
 int64_t reactor_time_micros(void);
 
