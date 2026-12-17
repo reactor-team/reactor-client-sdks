@@ -311,7 +311,7 @@ would fall back to the development shape rather than fail.
 | tvOS device | arm64 | 17.0 — reactor-webrtc builds its tvOS libwebrtc for 17.0 (its audio device uses tvOS 17 APIs); the same Apple TVs run 16 and 17 |
 | tvOS simulator | arm64 | 17.0 |
 
-**The tvOS slices arrive with the release after 1.8.0**, whose archive has
+**The tvOS slices arrive with 1.9.0**; 1.8.0's archive has
 neither. They link the libwebrtc reactor-webrtc publishes for tvOS, added in
 its 0.34.0, and `mise run build:xcframework:tvos-only` builds the two alone. A
 libwebrtc built locally can stand in for either, as a `webrtc-build` output:
@@ -353,7 +353,7 @@ before anything this SDK does runs at all.
 
 ### The privacy manifest, and what your app's own has to declare
 
-This section describes the release after 1.8.0. Releases up to 1.8.0 ship no
+This section describes 1.9.0 and later. Releases up to 1.8.0 ship no
 privacy manifest, and the capture times they send count from boot.
 
 The SDK's binary uses two of the API categories Apple asks an app to give a
@@ -443,9 +443,8 @@ manifest does not cover them: it declares what the SDK itself always collects.
 ## tvOS (experimental)
 
 tvOS is a port in progress, not a supported platform. The XCFramework has a
-tvOS device slice and a tvOS simulator slice from the release after 1.8.0;
-1.8.0's archive has neither, so an app cannot link that release for an Apple
-TV. A device slice has run on one Apple TV, built against a tvOS libwebrtc made
+tvOS device slice and a tvOS simulator slice from 1.9.0; 1.8.0's archive has
+neither, so an app cannot link that release for an Apple TV. A device slice has run on one Apple TV, built against a tvOS libwebrtc made
 locally before reactor-webrtc published one; [What's still
 unverified](#whats-still-unverified) says what that run covered.
 

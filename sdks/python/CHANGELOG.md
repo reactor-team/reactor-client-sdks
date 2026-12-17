@@ -9,6 +9,8 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-17
+
 ### Changed
 
 - The WebRTC engine moves from reactor-webrtc 0.32.0 to 0.36.0, and its

@@ -89,7 +89,7 @@ let package = Package(
     // unavailable on tvOS.)
     //
     // The XCFramework has a tvOS device slice and a tvOS simulator slice from
-    // the release after 1.8.0, whose archive has neither.
+    // 1.9.0; 1.8.0's archive has neither.
     platforms: [
         .macOS(.v13),
         .iOS(.v16),

@@ -7,6 +7,8 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-17
+
 ### Added
 
 - tvOS 17, experimental and receive-only. The package declares tvOS and the
