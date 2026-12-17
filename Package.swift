@@ -138,8 +138,8 @@ let package = Package(
             // The privacy manifest. It lives on this target because CReactorFFI
             // is a static library in an XCFramework, which cannot carry one.
             // The declaration is needed even though the newest build system
-            // bundles an undeclared `PrivacyInfo.xcprivacy`: other build
-            // systems leave an undeclared one out, without a warning.
+            // bundles an undeclared `PrivacyInfo.xcprivacy`: SwiftPM's `native`
+            // build system leaves an undeclared one out, without a warning.
             resources: [.process("PrivacyInfo.xcprivacy")],
             // The frameworks libwebrtc needs at final link.
             //

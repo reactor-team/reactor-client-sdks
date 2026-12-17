@@ -330,9 +330,9 @@ case "${1:-}" in
         swift_bin="$TOOL"
         # The declaration first, as SwiftPM reads it. The bundle cannot stand in
         # for it: the newest build system bundles a PrivacyInfo.xcprivacy that
-        # Package.swift does not declare, and the others leave an undeclared one
-        # out without a warning. A bundle built here can carry a manifest that
-        # an app built another way would not.
+        # Package.swift does not declare, and SwiftPM's `native` build system
+        # leaves an undeclared one out without a warning. A bundle built here
+        # can carry a manifest that an app built another way would not.
         "$swift_bin" package --package-path "$REPO_ROOT" dump-package \
             | python3 -c '
 import json, sys
