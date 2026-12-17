@@ -7,6 +7,8 @@ nothing looser:
 
 * the top-level keys are exactly Apple's four, because Apple rejects a
   manifest with a key or value it does not define;
+* no dictionary gives a key twice, because a reader keeps one of the two
+  values and does not say which;
 * tracking is off, and there are no tracking domains;
 * the collected data types are exactly Performance Data and Other Diagnostic
   Data, each not linked to the user, not used for tracking, and collected for
@@ -30,6 +32,7 @@ from __future__ import annotations
 import plistlib
 import sys
 from typing import Any
+from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 TRACKING = "NSPrivacyTracking"
@@ -168,6 +171,29 @@ def problems(manifest: dict) -> list[str]:
     return found
 
 
+def repeated_keys(data: bytes) -> list[str]:
+    """One line for each key an XML property list gives twice in one dictionary.
+
+    `plistlib` keeps the last value of a repeated key and reports nothing, so
+    a manifest with a second, different array beside the declared one can
+    compare equal. A binary property list has no text to scan and gives none.
+    """
+    if data.startswith(b"bplist00"):
+        return []
+    found: list[str] = []
+    for dictionary in ElementTree.fromstring(data).iter("dict"):
+        seen: set[str] = set()
+        for child in dictionary:
+            if child.tag != "key":
+                continue
+            name = child.text or ""
+            line = f"{name} is given more than once in one dictionary, and only one value is read"
+            if name in seen and line not in found:
+                found.append(line)
+            seen.add(name)
+    return found
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("usage: check-privacy-manifest.py PATH", file=sys.stderr)
@@ -175,15 +201,17 @@ def main(argv: list[str]) -> int:
     path = argv[0]
     try:
         with open(path, "rb") as file:
-            manifest = plistlib.load(file)
-    except (OSError, ValueError, ExpatError) as error:
+            data = file.read()
+        manifest = plistlib.loads(data)
+        repeated = repeated_keys(data)
+    except (OSError, ValueError, ExpatError, ElementTree.ParseError) as error:
         print(f"{path}: cannot read a property list: {error}", file=sys.stderr)
         return 1
     if not isinstance(manifest, dict):
         print(f"{path}: the top level is not a dictionary", file=sys.stderr)
         return 1
 
-    found = problems(manifest)
+    found = repeated + problems(manifest)
     for problem in found:
         print(f"{path}: {problem}", file=sys.stderr)
     if found:

@@ -166,6 +166,45 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((status, out), (1, ""))
         self.assertEqual(len(err.splitlines()), 1)
 
+    def run_bytes(self, data: bytes) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "PrivacyInfo.xcprivacy"
+            path.write_bytes(data)
+            return self.run_main(path)
+
+    def shipped_text_with(self, before: str, added: str) -> bytes:
+        """The shipped manifest's text with `added` put in front of `before`."""
+        text = SHIPPED.read_text(encoding="utf-8")
+        self.assertEqual(text.count(before), 1, f"the shipped manifest has one {before!r}")
+        return text.replace(before, added + before).encode()
+
+    def test_a_top_level_key_given_twice_exits_one(self):
+        # A property list reader keeps one value of a repeated key and says
+        # nothing. Here it is the declared array that is kept, so the content
+        # alone compares equal.
+        accessed_key = "    <key>NSPrivacyAccessedAPITypes</key>\n"
+        data = self.shipped_text_with(accessed_key, accessed_key + "    <array/>\n")
+        status, out, err = self.run_bytes(data)
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(len(err.splitlines()), 1)
+        self.assertIn("NSPrivacyAccessedAPITypes", err)
+
+    def test_a_key_given_twice_inside_an_entry_exits_one(self):
+        reasons_key = "            <key>NSPrivacyAccessedAPITypeReasons</key>\n"
+        array = "            <array>\n"
+        boot_time_reasons = reasons_key + array + "                <string>35F9.1</string>\n"
+        other_reasons = (
+            reasons_key + array + "                <string>E174.1</string>\n            </array>\n"
+        )
+        status, out, err = self.run_bytes(self.shipped_text_with(boot_time_reasons, other_reasons))
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(len(err.splitlines()), 1)
+        self.assertIn("NSPrivacyAccessedAPITypeReasons", err)
+
+    def test_a_binary_property_list_is_read_too(self):
+        status, out, err = self.run_bytes(plistlib.dumps(shipped(), fmt=plistlib.FMT_BINARY))
+        self.assertEqual((status, err), (0, ""))
+
 
 class Readme(unittest.TestCase):
     def test_the_entries_to_copy_are_the_ones_the_manifest_declares(self):
