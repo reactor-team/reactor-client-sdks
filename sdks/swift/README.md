@@ -373,13 +373,17 @@ reason for:
 
 The package ships both in its own `PrivacyInfo.xcprivacy`, in the `Reactor`
 target's resource bundle. **On iOS, iPadOS and tvOS, your app's manifest has to
-declare them too.** The SDK is a static library, so its code ends up in your
-app's executable, and your app's manifest is the one that covers what that
-executable calls. Add these two entries to the `NSPrivacyAccessedAPITypes` array
-in your app's `PrivacyInfo.xcprivacy`. If the manifest has no such array, add
-the whole block to its top-level dictionary. If your app has no privacy
-manifest, create one first: in Xcode, add a new file of the App Privacy type
-(under Resource).
+declare them too.** Apple's rule goes by executable: "For each executable or
+dynamic library in an app that uses a required reason API, the bundle that
+includes the executable or dynamic library needs to include a privacy manifest
+file that reports the API"
+([Describing use of required reason API](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api)).
+The SDK is a static library, so its code ends up in your app's executable, and
+your app's manifest is the one that covers what that executable calls. Add these
+two entries to the `NSPrivacyAccessedAPITypes` array in your app's
+`PrivacyInfo.xcprivacy`. If the manifest has no such array, add the whole block
+to its top-level dictionary. If your app has no privacy manifest, create one
+first: in Xcode, add a new file of the App Privacy type (under Resource).
 
 ```xml
 <key>NSPrivacyAccessedAPITypes</key>
