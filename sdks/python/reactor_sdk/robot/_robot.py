@@ -49,6 +49,7 @@ _UINT64_MAX = 2**64 - 1
 #: What `on_actions` accepts: a plain function, or an `async def` one when the
 #: actions are delivered on an event loop.
 ActionsCallback = Callable[["Actions"], Coroutine[Any, Any, None] | None]
+EpisodeCallback = Callable[[Any], Coroutine[Any, Any, None] | None]
 
 #: What `Robot.camera` reads a camera with, at each tick of `Robot.run`: a
 #: function of no argument that returns the camera's newest RGB8 frame, an
@@ -895,11 +896,13 @@ class Robot:
         # The callbacks of the robot's playback, holds and connection.
         self._execute: RowCallback | None = None
         self._hold_route: tuple[HoldCallback, asyncio.AbstractEventLoop | None] | None = None
+        self._episode_route: tuple[EpisodeCallback, asyncio.AbstractEventLoop | None] | None = None
         self._connection_route: (
             tuple[ConnectionCallback, asyncio.AbstractEventLoop | None] | None
         ) = None
         # Each stream runs its callbacks in order, one at a time, even async.
         self._holds = _Stream("hold")
+        self._boundaries = _Stream("episode")
         self._connections = _Stream("connection")
         # What the robot registered: read at each tick of a run, and sent to
         # the model as it connects. Touched under `_lock`.
@@ -962,6 +965,18 @@ class Robot:
             except Exception:
                 _log.exception("could not deliver a hold")
 
+        def boundary(raw: bytes, _user_data: Any) -> None:
+            # On the library's actions thread: never raise into it.
+            try:
+                robot = weak()
+                route = None if robot is None else robot._episode_route
+                if robot is not None and route is not None:
+                    from ._operator_episode import _boundary
+
+                    robot._boundaries.route(route[1], route[0], _boundary(raw))
+            except Exception:
+                _log.exception("could not deliver an episode boundary")
+
         def connection(raw: Any, _user_data: Any) -> None:
             try:
                 robot = weak()
@@ -979,6 +994,7 @@ class Robot:
 
         self._play_trampoline = _ffi.ROBOT_EXECUTE_FN(play)
         self._hold_trampoline = _ffi.ROBOT_ON_HOLD_FN(hold)
+        self._episode_trampoline = _ffi.ROBOT_ON_EPISODE_FN(boundary)
         self._connection_trampoline = _ffi.ROBOT_ON_CONNECTION_FN(connection)
         if isinstance(cameras, Mapping):
             for name, reader in cameras.items():
@@ -1128,6 +1144,12 @@ class Robot:
                 status = set_callback(ctypes.c_void_p(handle), trampoline, None)
                 if status != _ffi.ROBOT_OK:
                     _log.error("could not set the %s callback", what)
+        if status == _ffi.ROBOT_OK and _ffi.has_robot_on_episode(lib):
+            status = lib.reactor_robot_on_episode(
+                ctypes.c_void_p(handle), self._episode_trampoline, None
+            )
+            if status != _ffi.ROBOT_OK:
+                _log.error("could not set the episode callback")
         if status != _ffi.ROBOT_OK:
             lib.reactor_robot_destroy(ctypes.c_void_p(handle))
             raise RobotError(status, "could not set the robot's callbacks")
@@ -1201,7 +1223,12 @@ class Robot:
             # The library may still call them: keep them alive for good.
             _WEDGED.extend((self._trampoline, self._settle_trampoline))
             _WEDGED.extend(
-                (self._play_trampoline, self._hold_trampoline, self._connection_trampoline)
+                (
+                    self._play_trampoline,
+                    self._hold_trampoline,
+                    self._connection_trampoline,
+                    self._episode_trampoline,
+                )
             )
             _WEDGED.extend(readers)
             _log.warning("robot closed while a callback of the library was still running")
@@ -1914,6 +1941,57 @@ class Robot:
         if not callable(callback):
             raise TypeError(f"on_hold(): the callback must be callable, not {callback!r}")
         self._hold_route = (callback, loop if loop is not None else _running_loop())
+        return callback
+
+    def on_episode(
+        self,
+        callback: Any = _UNSET,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> Any:
+        """Set the callback that hears each episode boundary of the session,
+        whoever started or ended the episode, replacing the one before; None
+        stops delivery.
+
+        An episode belongs to the session: the robot starts one with
+        `start_episode`, and so may an operator or an evaluation script. The
+        callback gets an `Episode` when one starts, with its task, seed and
+        metadata, and an `EpisodeEnded` when one ends. It is where the robot
+        goes home between attempts, and where a simulator builds the scene an
+        episode's metadata names::
+
+            @robot.on_episode
+            def boundary(b):
+                if isinstance(b, Episode):
+                    sim.reset(b.metadata["scenario"], b.seed)
+
+        Each boundary is handed once, in the order the model sent boundaries
+        and actions: an episode's start before its first chunk, the start of
+        an episode the robot started itself included. Called with the
+        callback, it sets it and returns it, so it also works as a decorator;
+        called without, as ``@robot.on_episode(loop=loop)``, it returns the
+        decorator. Set with an event loop running, or with `loop`, the
+        callback runs on that loop and may be an `async def`; otherwise it
+        runs on the library's actions thread, which waits for it, so the
+        actions wait too. An exception it raises is logged.
+
+        Raises:
+            TypeError: `callback` is neither callable nor None.
+            RuntimeError: The loaded libreactor_ffi has no episode callback.
+        """
+        if callback is _UNSET:
+            return lambda fn: self.on_episode(fn, loop=loop)
+        if not _ffi.has_robot_on_episode(_ffi.get_lib()):
+            raise RuntimeError(
+                "on_episode(): the loaded libreactor_ffi has no robot episode callback; "
+                "rebuild it with `cargo build -p reactor-ffi --release`"
+            )
+        if callback is None:
+            self._episode_route = None
+            return None
+        if not callable(callback):
+            raise TypeError(f"on_episode(): the callback must be callable, not {callback!r}")
+        self._episode_route = (callback, loop if loop is not None else _running_loop())
         return callback
 
     def on_connection(

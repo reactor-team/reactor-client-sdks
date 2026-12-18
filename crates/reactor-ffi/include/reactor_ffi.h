@@ -1649,6 +1649,22 @@ typedef void (*reactor_robot_on_hold_fn)(const ReactorRobotHold *hold, void *use
  */
 int reactor_robot_on_hold(ReactorRobot *robot, reactor_robot_on_hold_fn callback, void *user_data);
 
+typedef void (*reactor_robot_on_episode_fn)(const char *boundary_json, void *user_data);
+
+/*
+ * Set the callback that receives each episode boundary of the robot's
+ * session, whoever started or ended the episode; NULL stops delivery.  The
+ * JSON, borrowed for the call, is as reactor_operator_on_episode() hands it:
+ * a start ("episode_started": episode_id, task, seed, metadata) or an end
+ * ("episode_ended": episode_id, result, reason, detail, steps, duration_ms).
+ * It runs on the thread of the actions callback, in the order the model sent
+ * boundaries and actions; each boundary is handed once, the start of an
+ * episode the robot started itself included.  The callback and user_data stay
+ * callable until reactor_robot_destroy() returns 0.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
+ */
+int reactor_robot_on_episode(ReactorRobot *robot, reactor_robot_on_episode_fn callback, void *user_data);
+
 /*
  * A step of the robot's connection.  Borrowed for the duration of the
  * callback: copy what you keep.

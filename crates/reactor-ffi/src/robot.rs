@@ -1724,6 +1724,59 @@ pub unsafe extern "C" fn reactor_robot_on_actions(
     REACTOR_ROBOT_OK
 }
 
+/// The callback episode boundaries are handed to, as a NUL-terminated JSON
+/// object borrowed for the duration of the call.
+pub type ReactorRobotOnEpisodeFn = unsafe extern "C" fn(*const c_char, *mut c_void);
+
+/// Set the callback that receives each episode boundary of the robot's
+/// session, whoever started or ended the episode, replacing the one set
+/// before; null stops delivery. Returns `REACTOR_ROBOT_INVALID_ARGUMENT` for a
+/// null `robot`.
+///
+/// The callback gets a NUL-terminated JSON object, borrowed for the call, as
+/// [`reactor_operator_on_episode`](crate::operator::reactor_operator_on_episode)
+/// hands it: for a start, `type` `"episode_started"`, `episode_id`, `task`,
+/// `seed` and `metadata`; for an end, `type` `"episode_ended"`,
+/// `episode_id`, `result`, `reason`, `detail`, `steps` and `duration_ms`.
+///
+/// It runs on the thread of the actions callback, in the order the model sent
+/// boundaries and actions: an episode's start before its first chunk. Each
+/// boundary is handed once, the start of an episode the robot started itself
+/// included. Boundaries that arrive while no callback is set are dropped.
+///
+/// Every callback set, and its `user_data`, stays callable until
+/// [`reactor_robot_destroy`] returns 0.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `user_data` must be safe to use from
+/// the SDK's thread.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_on_episode(
+    robot: *mut ReactorRobot,
+    callback: Option<ReactorRobotOnEpisodeFn>,
+    user_data: *mut c_void,
+) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    let gate = Arc::clone(&robot.gate);
+    // As an integer, so the closure is Send; the caller vouched for the thread.
+    let user_data = user_data as usize;
+    robot.robot.on_episode(move |boundary| {
+        let Some(callback) = callback else {
+            return;
+        };
+        let json =
+            CString::new(crate::operator::boundary_json(&boundary).to_string()).unwrap_or_default();
+        let Some(_admitted) = gate.enter() else {
+            return;
+        };
+        callback(json.as_ptr(), user_data as *mut c_void);
+    });
+    REACTOR_ROBOT_OK
+}
+
 /// One row of a chunk, handed to the callback set with
 /// [`reactor_robot_execute`] when it is due.
 ///

@@ -413,6 +413,57 @@ class TestPlaybackHoldsAndConnection:
         lib.hold(b"no_actions", 4, None)
         assert len(holds) == 2
 
+    def test_episode_boundaries_reach_the_callback_in_order_once_set(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        heard: list[Any] = []
+        robot.on_episode(heard.append)
+        lib.boundary(
+            {
+                "type": "episode_started",
+                "episode_id": 3,
+                "task": "pick",
+                "seed": 7,
+                "metadata": {"scenario": "slide"},
+            }
+        )
+        lib.boundary(
+            {
+                "type": "episode_ended",
+                "episode_id": 3,
+                "result": "aborted",
+                "reason": "end_episode",
+                "detail": None,
+                "steps": 12,
+                "duration_ms": 800.0,
+            }
+        )
+        assert heard == [
+            reactor_sdk.robot.Episode(id=3, task="pick", seed=7, metadata={"scenario": "slide"}),
+            reactor_sdk.robot.EpisodeEnded(
+                id=3,
+                result="aborted",
+                reason="end_episode",
+                detail=None,
+                steps=12,
+                duration_ms=800.0,
+            ),
+        ]
+        robot.on_episode(None)
+        lib.boundary({"type": "episode_started", "episode_id": 4, "metadata": {}})
+        assert len(heard) == 2
+
+    def test_on_episode_works_as_a_decorator_and_refuses_what_is_not_callable(
+        self, robot: Robot
+    ) -> None:
+        @robot.on_episode
+        def boundary(b: Any) -> None:
+            pass
+
+        assert callable(boundary)
+        with pytest.raises(TypeError, match="callable"):
+            robot.on_episode(3)
+
     def test_a_lost_session_fails_the_captures_still_waiting(self, lib: FakeRobotLib) -> None:
         robot = Robot("robot-echo", local=True)
         robot.connect().result(5)
@@ -950,6 +1001,7 @@ class TestRealLibrary:
         assert lib.reactor_robot_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_execute(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_on_hold(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_on_episode(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_on_connection(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_destroy(None) == 0
         assert lib.reactor_robot_session_id(None) is None
