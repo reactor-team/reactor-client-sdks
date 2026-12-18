@@ -437,6 +437,12 @@ def has_robot_episode_runs(lib: object) -> bool:
     return all(hasattr(lib, name) for name in ROBOT_EPISODE_RUN_FUNCTIONS)
 
 
+def has_robot_on_episode(lib: object) -> bool:
+    """Whether `lib` exports ``reactor_robot_on_episode``, the robot's callback
+    for each episode boundary of its session."""
+    return hasattr(lib, "reactor_robot_on_episode")
+
+
 def _bind_robot(lib: ctypes.CDLL) -> None:
     if not has_robot(lib):
         return
@@ -523,6 +529,13 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     _bind_robot_accessors(lib)
     _bind_robot_episodes(lib)
     _bind_robot_episode_runs(lib)
+    if has_robot_on_episode(lib):
+        lib.reactor_robot_on_episode.restype = ctypes.c_int
+        lib.reactor_robot_on_episode.argtypes = [
+            ctypes.c_void_p,  # robot
+            ctypes.c_void_p,  # callback (ROBOT_ON_EPISODE_FN, NULL = stop delivery)
+            ctypes.c_void_p,  # user_data
+        ]
     if has_robot_executed(lib):
         lib.reactor_robot_executed.restype = ctypes.c_int
         lib.reactor_robot_executed.argtypes = [
@@ -1146,6 +1159,9 @@ class ReactorRobotHold(ctypes.Structure):
 
 # (const ReactorRobotHold*, void*) -> void
 ROBOT_ON_HOLD_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotHold), ctypes.c_void_p)
+
+# (const char* boundary_json, void*) -> void
+ROBOT_ON_EPISODE_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
 
 
 class ReactorRobotConnectionEvent(ctypes.Structure):
