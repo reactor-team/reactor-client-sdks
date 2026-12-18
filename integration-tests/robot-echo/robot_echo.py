@@ -53,12 +53,6 @@ VARIANTS = ("streamed", "cameras", "episodes", "history", "executed")
 if VARIANT not in VARIANTS:
     raise ValueError(f"ROBOT_ECHO_VARIANT must be one of {VARIANTS}, not {VARIANT!r}")
 
-# How long each step takes, as a model's inference does: a camera's view frame
-# then reaches an operator before the step's actions, as against a real
-# policy, rather than the actions overtaking it on a policy that answers at
-# once.
-GENERATE_S = 0.05
-
 # How long a capture waits for a late camera before it repeats the camera's
 # last frame, in the "cameras" variant: well under the replay test's delay.
 LATE_DEADLINE_MS = 100
@@ -115,7 +109,10 @@ class RobotEcho(ReactorRobotApp):
         """Nothing to load: the policy only echoes."""
 
     def generate(self, obs: Observation) -> Actions:
-        time.sleep(HISTORY_GENERATE_S if VARIANT == "history" else GENERATE_S)
+        # It answers at once, so its actions overtake the view frame of their
+        # capture on the way to an operator, which holds them for it.
+        if VARIANT == "history":
+            time.sleep(HISTORY_GENERATE_S)
         extra: dict[str, Any] = {
             # The rows the robot reported it played of the chunk before, or
             # None when it reported none.

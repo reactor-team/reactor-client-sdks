@@ -12,9 +12,10 @@ The robot streams captures of `scene` plus a state. The operator joins the
 robot's session by its id, watches `scene` (which resumes `scene_view` on the
 operator's connection only), and reads `Operator.actions()`. Per action:
 
-- a frame in `a.frames["scene"]` was already in the operator's hands when the
-  actions arrived, since the join looks it up among the frames received so
-  far: the camera reached the operator before the actions did;
+- a frame in `a.frames["scene"]` is the view frame of the capture the step
+  observed. The model answers at once, so the actions usually reach the
+  operator before that frame; the operator holds them until the view shows the
+  frame, or a later one;
 - that frame carries the actions' `capture_time_us`, the stamp of a capture
   the robot sent: it is the frame the step observed;
 - a step with no such frame names `scene` in `a.missing` instead, and most

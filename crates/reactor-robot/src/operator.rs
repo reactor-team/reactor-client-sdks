@@ -440,9 +440,21 @@ impl Operator {
     /// those of the last [`OperatorConfig::frame_window_us`] of capture time:
     /// found, it is in [`JoinedActions::frames`] under the camera's name;
     /// lost, never arrived, unstamped or too old, the camera is in
-    /// [`JoinedActions::missing`]. The frames of a view are those handed to
-    /// [`Operator::on_frame`] by the time the actions arrive. Outputs that are
-    /// no camera's view are not joined.
+    /// [`JoinedActions::missing`]. Outputs that are no camera's view are not
+    /// joined.
+    ///
+    /// The frame of a capture travels on video, slower than the actions on
+    /// the data channel, so it often arrives after them. Actions whose frame
+    /// a watched view has not shown yet wait for it: they are handed over
+    /// once each such view delivers that frame, which joins them, or a later
+    /// frame or one with no stamp, which leaves the camera missing, since a
+    /// view's stamps only increase. Nothing waits on a clock. A view no longer
+    /// watched, a disconnect and a session lost hand them over at once. What
+    /// the model sent after held actions, actions or episode boundaries,
+    /// waits behind them, so the order stays the model's. Up to
+    /// [`ACTIONS_DELIVERY_QUEUE`] events are held: past that, the oldest held
+    /// actions are handed over with the cameras they wait for missing, so a
+    /// view that stops showing frames holds no more.
     ///
     /// Every `actions` message is handed over, in the order they arrived; a
     /// malformed one, and every `actions_failed`, are logged and not handed
