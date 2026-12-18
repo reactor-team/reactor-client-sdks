@@ -318,7 +318,7 @@ async fn a_robot_joins_as_robot_before_it_publishes_and_sends_only_what_joined_l
     let joined = robot.joined().expect("joined once connected");
     assert_eq!(joined.role, ROBOT_ROLE);
     assert!(joined.step);
-    assert_eq!(robot.commands(), strings(&commands_of("robot")));
+    assert_eq!(robot.commands(), strings(&commands_of("robot")[1..]));
     // Connecting measures no clock offset: the host runs that after.
     assert_eq!(connection.commands(), ["join"]);
     assert_eq!(
@@ -342,7 +342,7 @@ async fn a_robot_joins_as_robot_before_it_publishes_and_sends_only_what_joined_l
         }) => {
             assert_eq!(command, "set_task");
             assert_eq!(role, ROBOT_ROLE);
-            assert_eq!(allowed, strings(&commands_of("robot")));
+            assert_eq!(allowed, strings(&commands_of("robot")[1..]));
         }
         other => panic!("expected NotAllowed, got {other:?}"),
     }
@@ -374,7 +374,7 @@ async fn an_operator_joins_as_operator_and_sends_only_what_joined_lists() {
     let joined = operator.joined().expect("joined once connected");
     assert_eq!(joined.role, OPERATOR_ROLE);
     assert!(!joined.step);
-    assert_eq!(operator.commands(), strings(&commands_of("operator")));
+    assert_eq!(operator.commands(), strings(&commands_of("operator")[1..]));
 
     let reply = within(operator.send_command("set_task", json!({"task": "pick"})))
         .await
@@ -509,6 +509,6 @@ async fn connecting_a_robot_already_connected_fails_and_keeps_its_role() {
 
     assert!(within(robot.connect()).await.is_err());
     assert_eq!(robot.joined().map(|j| j.role), Some(ROBOT_ROLE.to_string()));
-    assert_eq!(robot.commands(), strings(&commands_of("robot")));
+    assert_eq!(robot.commands(), strings(&commands_of("robot")[1..]));
     robot.disconnect().await;
 }

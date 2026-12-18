@@ -22,6 +22,7 @@ import pytest
 import reactor_sdk.robot
 from reactor_sdk import _ffi
 from reactor_sdk.robot import (
+    CommandNotAllowedError,
     Episode,
     EpisodeEnded,
     InvalidArgumentError,
@@ -62,6 +63,13 @@ class FakeOperatorLib:
         self.episode_commands: list[tuple[str, Any]] = []
         self.started = 0
         self.running = False
+        # What the model's joined lists for the operator, and what it answers.
+        self.joined_commands = ["join", "get_robot_status", "set_task"]
+        self.sent: list[tuple[str, Any]] = []
+        self.replies: dict[str, dict[str, Any]] = {
+            "get_robot_status": {"type": "robot_status", "data": {"connections": 2}}
+        }
+        self.command_status = _ffi.ROBOT_OK
 
     def deliver(
         self, step: int, frames: dict[str, bytes], missing: list[str], episode_id: int = 0
@@ -163,6 +171,30 @@ class FakeOperatorLib:
             ended = self.ended_json(self.started, data.get("result", "aborted"))
             ended["detail"] = data.get("detail")
             self._string(ended_out, json.dumps(ended).encode())
+        return _ffi.ROBOT_OK
+
+    def reactor_operator_commands(self, operator: Any, commands_out: Any, error_out: Any) -> int:
+        assert _value(operator) == 7
+        sendable = [c for c in self.joined_commands if c != "join"]
+        self._string(commands_out, json.dumps(sendable).encode())
+        return _ffi.ROBOT_OK
+
+    def reactor_operator_send_command(
+        self, operator: Any, command: bytes, data_json: bytes, reply_out: Any, error_out: Any
+    ) -> int:
+        assert _value(operator) == 7
+        name = command.decode()
+        if self.command_status != _ffi.ROBOT_OK:
+            return self._fail(error_out, self.command_status)
+        if name == "join" or name not in self.joined_commands:
+            self.error_message = f'role "operator" may not send "{name}"'.encode()
+            return self._fail(error_out, _ffi.ROBOT_COMMAND_NOT_ALLOWED)
+        self.sent.append((name, json.loads(data_json)))
+        reply = self.replies.get(name)
+        if reply is None:
+            reply_out._obj.value = None
+        else:
+            self._string(reply_out, json.dumps(reply).encode())
         return _ffi.ROBOT_OK
 
     def reactor_operator_on_actions(self, operator: Any, callback: Any, user_data: Any) -> int:
@@ -489,6 +521,66 @@ class TestActions:
         assert operator._trampoline in reactor_sdk.robot._robot._WEDGED
 
 
+class TestCommands:
+    def test_commands_are_what_joined_lists_for_the_role(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        assert operator.commands == ("get_robot_status", "set_task")
+        assert len(lib.freed_strings) == 1
+
+    def test_a_command_returns_the_models_reply_or_none(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        reply = operator.send_command("get_robot_status")
+        assert reply == {"type": "robot_status", "data": {"connections": 2}}
+        assert operator.send_command("set_task", {"task": "pick"}) is None
+        assert lib.sent == [("get_robot_status", {}), ("set_task", {"task": "pick"})]
+        # The one reply the library stored is released; no reply stores none.
+        assert len(lib.freed_strings) == 1
+
+    def test_a_command_the_role_may_not_send_is_refused_and_never_sent(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        for command in ("observe", "join"):
+            with pytest.raises(CommandNotAllowedError, match="operator") as refused:
+                operator.send_command(command)
+            assert refused.value.status == _ffi.ROBOT_COMMAND_NOT_ALLOWED
+        assert lib.sent == []
+
+    def test_a_lost_session_and_a_refusal_raise_with_the_librarys_message(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        lib.command_status = _ffi.ROBOT_NOT_CONNECTED
+        lib.error_message = b"not connected"
+        with pytest.raises(NotConnectedError):
+            operator.send_command("set_task", {"task": "pick"})
+        lib.command_status = _ffi.ROBOT_CORE_ERROR
+        lib.error_message = b"not_homed: the arm is not calibrated"
+        with pytest.raises(RobotError, match="not_homed"):
+            operator.send_command("set_task", {"task": "pick"})
+
+    def test_data_that_is_not_json_is_refused_before_the_library(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        with pytest.raises(TypeError):
+            operator.send_command("set_task", {"task": object()})
+        assert lib.sent == []
+
+    def test_a_closed_operator_refuses(self, operator: Operator) -> None:
+        operator.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            operator.send_command("set_task", {"task": "pick"})
+        with pytest.raises(RuntimeError, match="closed"):
+            _ = operator.commands
+
+    def test_a_library_without_the_command_functions_is_refused(
+        self, lib: FakeOperatorLib, operator: Operator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(FakeOperatorLib, "reactor_operator_send_command")
+        with pytest.raises(RuntimeError, match="no operator command functions"):
+            operator.send_command("set_task")
+
+
 class TestEpisodes:
     def test_start_and_end_send_only_the_fields_given_and_return_what_the_model_said(
         self, lib: FakeOperatorLib, operator: Operator
@@ -673,6 +765,7 @@ class TestRealLibrary:
     def test_the_library_exports_every_operator_function(self) -> None:
         assert _ffi.has_operator(_ffi.get_lib())
         assert _ffi.has_operator_episodes(_ffi.get_lib())
+        assert _ffi.has_operator_commands(_ffi.get_lib())
 
     def test_an_end_with_an_unknown_result_is_an_invalid_argument(self) -> None:
         lib = _ffi.get_lib()
@@ -701,5 +794,14 @@ class TestRealLibrary:
         assert lib.reactor_operator_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         error = ctypes.c_void_p()
         status = lib.reactor_operator_watch(None, b"[]", None, ctypes.byref(error))
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_sdk.robot._robot._check(lib, status, error)
+        out = ctypes.c_void_p()
+        status = lib.reactor_operator_commands(None, ctypes.byref(out), ctypes.byref(error))
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_sdk.robot._robot._check(lib, status, error)
+        status = lib.reactor_operator_send_command(
+            None, b"set_task", None, None, ctypes.byref(error)
+        )
         with pytest.raises(InvalidArgumentError, match="null"):
             reactor_sdk.robot._robot._check(lib, status, error)

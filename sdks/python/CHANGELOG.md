@@ -9,6 +9,17 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `reactor_sdk.robot.Operator.send_command(command, data)` sends the model's
+  commands from the operator's own connection, and returns the model's reply,
+  or None when it answered with no message. `Operator.commands` lists the
+  commands the model's `joined` gives the operator's role, without `join`. A command the role
+  may not send raises the new `CommandNotAllowedError`, and nothing is sent.
+  With these, an operator sets a policy's inputs (`set_<field>`), calls its
+  events and pauses it (`set_policy_enabled`) without a second `Reactor`
+  connection. Experimental, as the rest of `reactor_sdk.robot`.
+
 ## [1.17.0] - 2026-12-17
 
 ### Changed

@@ -711,6 +711,21 @@ async for ep in op.episodes():                     # each episode as it starts
   that joins while an episode runs hears its end, not its start; `episodes()`
   leaves such an episode out.
 
+An operator sends the model's other commands on its own connection: those the
+model's `joined` lists for its role, which `commands` holds, such as the
+policy's inputs and `set_policy_enabled`.
+
+```python
+op.commands                                       # ("set_task", "set_policy_enabled", ...)
+op.send_command("set_policy_enabled", {"enabled": False})   # the robot holds
+reply = op.send_command("get_robot_status")       # {"type": ..., "data": ...}, or None
+```
+
+- `send_command(command, data)` blocks for one round trip and returns the
+  model's reply, or None when it answered with no message, as a generated
+  `set_<field>` does. A command the role may not send raises
+  `CommandNotAllowedError`, and nothing is sent.
+
 ## Samples
 
 Seven minimal examples in [`examples/`](https://github.com/reactor-team/reactor-client-sdks/tree/main/sdks/python/examples),

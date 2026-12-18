@@ -8,9 +8,10 @@
 //! `reactor_operator_connect` with the transport left to the caller;
 //! everything after that goes through the C entry points.
 
-use std::os::raw::c_void;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use reactor_core::peer::{PeerConnectionState, PeerEvent, PeerTransport, Prepared
 use reactor_core::protocol::session::TrackCapability;
 use reactor_core::protocol::webrtc::IceServer;
 use reactor_core::protocol::wire::struct_convert::{struct_to_value, value_to_struct};
+use reactor_core::protocol::wire::v1::common::Error as WireError;
 use reactor_core::protocol::wire::v1::common::MessageKind;
 use reactor_core::protocol::wire::v1::data::{
     data_client_message, data_server_message, DataClientMessage, DataServerMessage,
@@ -33,7 +35,14 @@ use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_ffi::operator::{
     connect_operator_with_deps, reactor_operator_on_actions, ReactorOperatorActions,
 };
-use reactor_ffi::{reactor_operator_destroy, ReactorOperator};
+use reactor_ffi::robot::{
+    REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
+    REACTOR_ROBOT_OK,
+};
+use reactor_ffi::{
+    reactor_free_string, reactor_operator_commands, reactor_operator_destroy,
+    reactor_operator_send_command, ReactorOperator,
+};
 use reactor_robot::OperatorConfig;
 use serde_json::{json, Value};
 
@@ -89,9 +98,14 @@ impl HttpClient for LocalRuntime {
     }
 }
 
+/// The commands the model's `joined` lists for every role.
+const COMMANDS: [&str; 4] = ["join", "get_robot_status", "set_task", "home"];
+
 /// The operator's peer connection to the runtime.
 struct RuntimeConnection {
     events: mpsc::UnboundedSender<PeerEvent>,
+    /// Every command the operator sent, in order.
+    commands: Mutex<Vec<String>>,
 }
 
 impl RuntimeConnection {
@@ -101,13 +115,23 @@ impl RuntimeConnection {
     }
 
     fn send(&self, request_id: String, kind: MessageKind, message: Value) {
+        let payload = data_server_message::Payload::Message(ModelMessage {
+            r#type: message["type"].as_str().unwrap().into(),
+            data: value_to_struct(message["data"].clone()),
+        });
+        self.respond(request_id, kind, Some(payload));
+    }
+
+    fn respond(
+        &self,
+        request_id: String,
+        kind: MessageKind,
+        payload: Option<data_server_message::Payload>,
+    ) {
         let encoded = DataServerMessage {
             request_id,
             kind: kind as i32,
-            payload: Some(data_server_message::Payload::Message(ModelMessage {
-                r#type: message["type"].as_str().unwrap().into(),
-                data: value_to_struct(message["data"].clone()),
-            })),
+            payload,
         }
         .encode_to_vec();
         // Once the operator is destroyed nobody reads this end any more.
@@ -142,18 +166,38 @@ impl PeerTransport for RuntimeConnection {
     }
 
     fn send_data(&self, payload: &[u8], _: bool) -> Result<(), CoreError> {
-        // Answers the operator's `join` as a robot policy does.
+        // Answers the operator's commands as a robot policy does.
         let message = DataClientMessage::decode(payload).expect("a data message");
-        if let Some(data_client_message::Payload::Command(command)) = message.payload {
-            let data = command.data.map(struct_to_value).unwrap_or(Value::Null);
-            if command.r#type == "join" {
+        let Some(data_client_message::Payload::Command(command)) = message.payload else {
+            return Ok(());
+        };
+        self.commands.lock().unwrap().push(command.r#type.clone());
+        let data = command.data.map(struct_to_value).unwrap_or(Value::Null);
+        let id = message.request_id;
+        match command.r#type.as_str() {
+            "join" => {
                 let joined = json!({"type": "joined", "data": {
                     "role": data["role"],
                     "step": false,
-                    "commands": ["join", "get_robot_status"],
+                    "commands": COMMANDS,
                 }});
-                self.send(message.request_id, MessageKind::Response, joined);
+                self.send(id, MessageKind::Response, joined);
             }
+            "get_robot_status" => {
+                let status = json!({"type": "robot_status", "data": {"connections": 2}});
+                self.send(id, MessageKind::Response, status);
+            }
+            // The model refuses to go home, as a handler raising CommandError does.
+            "home" => {
+                let refused = data_server_message::Payload::Error(WireError {
+                    code: "not_homed".into(),
+                    message: "the arm is not calibrated".into(),
+                    ..Default::default()
+                });
+                self.respond(id, MessageKind::Response, Some(refused));
+            }
+            // A generated set_<field>: taken, and answered with no message.
+            _ => self.respond(id, MessageKind::Response, None),
         }
         Ok(())
     }
@@ -174,7 +218,10 @@ impl PeerTransport for RuntimeConnection {
 /// An operator joined to the running session.
 fn joined() -> (*mut ReactorOperator, Arc<RuntimeConnection>) {
     let (tx, rx) = mpsc::unbounded();
-    let connection = Arc::new(RuntimeConnection { events: tx });
+    let connection = Arc::new(RuntimeConnection {
+        events: tx,
+        commands: Mutex::new(Vec::new()),
+    });
     let deps = ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
         auth: Arc::new(StaticAuth(None)) as SharedAuth,
@@ -265,4 +312,116 @@ fn destroy_waits_for_the_callback_in_flight_and_none_runs_after() {
     connection.broadcast(actions(2));
     thread::sleep(Duration::from_millis(100));
     assert_eq!(seen.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Takes the string the library stored at `out`, as JSON, and releases it.
+unsafe fn take_json(out: *mut c_char) -> Value {
+    assert!(!out.is_null(), "the library stored no string");
+    let text = CStr::from_ptr(out).to_str().unwrap().to_string();
+    reactor_free_string(out);
+    serde_json::from_str(&text).expect("JSON")
+}
+
+/// Takes the error message the library stored at `out`, and releases it.
+unsafe fn take_error(out: *mut c_char) -> String {
+    assert!(!out.is_null(), "the library stored no error");
+    let text = CStr::from_ptr(out).to_str().unwrap().to_string();
+    reactor_free_string(out);
+    text
+}
+
+/// Sends `command` with `data` (a JSON object, or none) and returns the status,
+/// the reply and the error message.
+unsafe fn send(
+    operator: *mut ReactorOperator,
+    command: &str,
+    data: Option<&str>,
+) -> (i32, Option<Value>, Option<String>) {
+    let command = CString::new(command).unwrap();
+    let data = data.map(|d| CString::new(d).unwrap());
+    let mut reply: *mut c_char = std::ptr::null_mut();
+    let mut error: *mut c_char = std::ptr::null_mut();
+    let status = reactor_operator_send_command(
+        operator,
+        command.as_ptr(),
+        data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+        &mut reply,
+        &mut error,
+    );
+    let reply = (!reply.is_null()).then(|| take_json(reply));
+    let error = (!error.is_null()).then(|| take_error(error));
+    (status, reply, error)
+}
+
+#[test]
+fn an_operator_lists_the_commands_its_role_may_send() {
+    let (operator, _connection) = joined();
+    unsafe {
+        let mut commands: *mut c_char = std::ptr::null_mut();
+        let status = reactor_operator_commands(operator, &mut commands, std::ptr::null_mut());
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        // All but `join`, which the operator sent to take its role.
+        assert_eq!(take_json(commands), json!(COMMANDS[1..]));
+
+        let mut error: *mut c_char = std::ptr::null_mut();
+        let status = reactor_operator_commands(operator, std::ptr::null_mut(), &mut error);
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        assert!(take_error(error).contains("commands_json_out"));
+        assert_eq!(reactor_operator_destroy(operator), 0);
+    }
+}
+
+#[test]
+fn an_operator_sends_a_command_and_gets_the_reply_or_none() {
+    let (operator, connection) = joined();
+    unsafe {
+        let (status, reply, error) = send(operator, "get_robot_status", None);
+        assert_eq!((status, error), (REACTOR_ROBOT_OK, None));
+        let reply = reply.expect("the model answered with a message");
+        assert_eq!(reply["type"], "robot_status");
+        assert_eq!(reply["data"]["connections"], 2.0);
+
+        // A generated setter takes the field and answers with no message.
+        let (status, reply, error) = send(operator, "set_task", Some(r#"{"task": "pick"}"#));
+        assert_eq!((status, reply, error), (REACTOR_ROBOT_OK, None, None));
+
+        // A refusal names the model's code.
+        let (status, reply, error) = send(operator, "home", None);
+        assert_eq!((status, reply), (REACTOR_ROBOT_CORE_ERROR, None));
+        assert!(error.unwrap().contains("not_homed"));
+        assert_eq!(reactor_operator_destroy(operator), 0);
+    }
+    assert_eq!(
+        *connection.commands.lock().unwrap(),
+        ["join", "get_robot_status", "set_task", "home"]
+    );
+}
+
+#[test]
+fn a_command_the_role_may_not_send_or_bad_data_never_leaves() {
+    let (operator, connection) = joined();
+    unsafe {
+        for command in ["observe", "join"] {
+            let (status, reply, error) = send(operator, command, None);
+            assert_eq!((status, reply), (REACTOR_ROBOT_COMMAND_NOT_ALLOWED, None));
+            assert!(error.unwrap().contains("operator"), "{command}");
+        }
+        for data in ["[1, 2]", "not json"] {
+            let (status, _, error) = send(operator, "set_task", Some(data));
+            assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT, "{data}");
+            assert!(error.unwrap().contains("command data"), "{data}");
+        }
+        let mut error: *mut c_char = std::ptr::null_mut();
+        let status = reactor_operator_send_command(
+            operator,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut error,
+        );
+        assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
+        take_error(error);
+        assert_eq!(reactor_operator_destroy(operator), 0);
+    }
+    assert_eq!(*connection.commands.lock().unwrap(), ["join"]);
 }

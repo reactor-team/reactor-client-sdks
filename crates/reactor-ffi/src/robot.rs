@@ -95,6 +95,9 @@ pub const REACTOR_ROBOT_UNKNOWN_TRACK: c_int = 5;
 pub const REACTOR_ROBOT_PENDING: c_int = 6;
 /// The work was cancelled before it finished.
 pub const REACTOR_ROBOT_CANCELLED: c_int = 7;
+/// A command the client's role may not send, as the model's `joined` lists
+/// them: nothing was sent.
+pub const REACTOR_ROBOT_COMMAND_NOT_ALLOWED: c_int = 8;
 
 /// A capture sent with [`reactor_robot_send_pending`] got its actions.
 pub const REACTOR_PENDING_ACTIONS: c_int = 0;
