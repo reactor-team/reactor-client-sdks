@@ -1951,16 +1951,19 @@ int reactor_operator_watch(
 );
 
 /*
- * A frame of a watched camera's view.  Borrowed for the duration of the
- * callback: copy what you keep.
+ * A frame of a watched output: in ReactorOperatorActions, a camera's view;
+ * handed to reactor_operator_on_frame(), any watched output.  Borrowed for
+ * the duration of the callback: copy what you keep.
  */
 typedef struct ReactorViewFrame {
-    const char    *track;            /* the camera's name */
+    const char    *track;            /* the camera's name; for an output that
+                                        is no camera's view, its name */
     uint32_t       width;
     uint32_t       height;
     const uint8_t *data;             /* BGRA, 4 bytes per pixel, no padding */
     size_t         len;              /* bytes at data */
-    int64_t        capture_time_us;  /* the actions' capture_time_us */
+    int64_t        capture_time_us;  /* in actions, the actions' stamp;
+                                        otherwise the frame's, -1 for none */
 } ReactorViewFrame;
 
 /*
@@ -1996,6 +1999,26 @@ typedef void (*reactor_operator_on_actions_fn)(const ReactorOperatorActions *act
  * REACTOR_ROBOT_INVALID_ARGUMENT when op is NULL.
  */
 int reactor_operator_on_actions(ReactorOperator *op, reactor_operator_on_actions_fn callback, void *user_data);
+
+typedef void (*reactor_operator_on_frame_fn)(const ReactorViewFrame *frame, void *user_data);
+
+/*
+ * Set the callback that receives the frames of the watched outputs; NULL
+ * stops delivery.  For a camera's view, frame->track is the camera's name and
+ * frame->capture_time_us the stamp its metadata carries, or -1 when it carries
+ * none; for any other output, track is the output's name and capture_time_us
+ * is -1.  An output not watched delivers nothing.  The frame is borrowed for
+ * the call: copy what you keep.
+ *
+ * Runs on one SDK thread, never the caller's and not the actions callback's,
+ * in the order the frames arrived, one call at a time.  Up to 64 frames (128
+ * MiB) wait for it; one more drops the oldest, so a slow callback sees fewer
+ * frames, not older ones.  Frames arriving while no callback is set are
+ * dropped.  The callback and user_data stay callable until
+ * reactor_operator_destroy() returns 0.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when op is NULL.
+ */
+int reactor_operator_on_frame(ReactorOperator *op, reactor_operator_on_frame_fn callback, void *user_data);
 
 typedef void (*reactor_operator_on_episode_fn)(const char *boundary_json, void *user_data);
 

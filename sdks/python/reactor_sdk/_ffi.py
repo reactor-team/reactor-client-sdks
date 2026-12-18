@@ -704,6 +704,7 @@ def _bind_operator(lib: ctypes.CDLL) -> None:
     lib.reactor_operator_destroy.argtypes = [ctypes.c_void_p]
     _bind_operator_episodes(lib)
     _bind_operator_commands(lib)
+    _bind_operator_frames(lib)
 
 
 #: The operator's episode functions, added after the operator's own and
@@ -753,6 +754,28 @@ def _bind_operator_commands(lib: ctypes.CDLL) -> None:
         ctypes.c_char_p,  # data_json (NULL = {})
         string_out,  # reply_json_out (NULL = not wanted; set to NULL when no reply)
         string_out,  # error_out
+    ]
+
+
+#: The operator's frame callback, added after its episode functions and
+#: without an ABI bump, so bound only when present; `has_operator_frames()` is
+#: what a caller asks before using it.
+OPERATOR_FRAME_FUNCTIONS = ("reactor_operator_on_frame",)
+
+
+def has_operator_frames(lib: object) -> bool:
+    """Whether `lib` exports the operator's frame callback."""
+    return all(hasattr(lib, name) for name in OPERATOR_FRAME_FUNCTIONS)
+
+
+def _bind_operator_frames(lib: ctypes.CDLL) -> None:
+    if not has_operator_frames(lib):
+        return
+    lib.reactor_operator_on_frame.restype = ctypes.c_int
+    lib.reactor_operator_on_frame.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_void_p,  # callback (OPERATOR_ON_FRAME_FN, NULL = stop delivery)
+        ctypes.c_void_p,  # user_data
     ]
 
 
@@ -1174,18 +1197,20 @@ ROBOT_READ_STATE_FN = ctypes.CFUNCTYPE(
 
 
 class ReactorViewFrame(ctypes.Structure):
-    """A frame of a watched camera's view, inside `ReactorOperatorActions`.
+    """A frame of a watched output: a camera's view inside
+    `ReactorOperatorActions`, or any watched output as
+    `reactor_operator_on_frame` hands it over.
 
     Borrowed for the duration of the callback.
     """
 
     _fields_ = [
-        ("track", ctypes.c_char_p),  # the camera's name
+        ("track", ctypes.c_char_p),  # the camera's name, or another output's
         ("width", ctypes.c_uint32),
         ("height", ctypes.c_uint32),
         ("data", ctypes.POINTER(ctypes.c_uint8)),  # BGRA, `len` bytes
         ("len", ctypes.c_size_t),
-        ("capture_time_us", ctypes.c_int64),
+        ("capture_time_us", ctypes.c_int64),  # -1 for none, from on_frame
     ]
 
 
@@ -1213,6 +1238,9 @@ OPERATOR_ON_ACTIONS_FN = ctypes.CFUNCTYPE(
 
 # (const char* boundary_json, void*) -> void
 OPERATOR_ON_EPISODE_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
+
+# (const ReactorViewFrame*, void*) -> void
+OPERATOR_ON_FRAME_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorViewFrame), ctypes.c_void_p)
 
 
 class ReactorCallbacks(ctypes.Structure):

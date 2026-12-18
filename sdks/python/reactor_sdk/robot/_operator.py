@@ -25,9 +25,11 @@ from ._actions import _Dispatcher
 from ._errors import RobotError, _check
 from ._operator_episode import OperatorEpisode, _boundary, _ended, _EpisodesStream
 from ._operator_stream import (
+    FrameCallback,
     OperatorActions,
-    ViewFrame,  # noqa: F401 - re-exported from its old home
+    ViewFrame,
     _ActionsStream,
+    _LatestFrames,
 )
 from ._robot import _WEDGED, Episode, EpisodeEnded
 
@@ -96,6 +98,11 @@ class Operator:
 
         op.send_command("set_policy_enabled", {"enabled": False})  # the robot holds
 
+    `on_frame` gets every frame of the watched views as it arrives, with the
+    camera's name and the frame's capture stamp, to show the live cameras::
+
+        op.on_frame(lambda camera, frame: show(camera, frame.data))
+
     Build one with `Operator.connect`; release it with `close()`, which leaves
     the session without ending it.
     """
@@ -145,6 +152,11 @@ class Operator:
                     operator._deliver_episode(_boundary(raw))
             except Exception:
                 _log.exception("could not deliver an episode boundary")
+
+        # The frame callback's trampoline, given to the library by the first
+        # `on_frame`, and the frames on their way to the callback.
+        self._frames = _LatestFrames()
+        self._frame_trampoline: Any = None
 
         self._episode_trampoline: Any = None
         if _ffi.has_operator_episodes(lib):
@@ -276,6 +288,75 @@ class Operator:
             except RuntimeError:
                 loop = None
         self._route = (callback, loop)
+
+    def on_frame(
+        self,
+        callback: FrameCallback | None,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Set the callback that receives the frames of the watched outputs,
+        replacing the one before; None stops delivery and drops the frames
+        waiting. Frames arriving while none is set are dropped.
+
+        The callback gets the track, then the `ViewFrame`: for a camera's view,
+        the camera's name and the frame with the capture stamp its metadata
+        carries (None when it carries none); for any other output, its name and
+        no stamp. An output not watched delivers nothing.
+
+        It holds the newest frame of each track that the callback has not had
+        yet, and no other, so a callback slower than the frames sees fewer
+        frames, not older ones. Called with an event loop running, or with
+        `loop`, it runs on that loop, and may be an `async def`. Otherwise it
+        runs on whichever thread calls `dispatch`. Either way it runs one call at
+        a time, never on the library's thread. An exception it raises is logged.
+
+        Raises:
+            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+                has no operator frame callback.
+        """
+        if not _ffi.has_operator_frames(self._lib):
+            raise RuntimeError(
+                "on_frame(): the loaded libreactor_ffi has no operator frame callback; "
+                "rebuild it with `cargo build -p reactor-ffi --release`"
+            )
+        if callback is None:
+            self._frames.set(None)
+            return
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+        with self._lock:
+            if self._handle is None:
+                raise RuntimeError("on_frame(): the operator is closed")
+            if self._frame_trampoline is None:
+                self._give_frame_trampoline(self._handle)
+        self._frames.set((callback, loop))
+
+    def _give_frame_trampoline(self, handle: int) -> None:
+        """Hand the library the frame callback's trampoline; under `_lock`."""
+        weak = weakref.ref(self)
+
+        def deliver_frame(raw: Any, _user_data: Any) -> None:
+            # On the library's frame thread: never raise into it.
+            try:
+                operator = weak()
+                if operator is None or operator._frames._route is None:
+                    return
+                frame = raw.contents
+                operator._frames.put(
+                    frame.track.decode("utf-8", "replace"), ViewFrame._from_native(frame)
+                )
+            except Exception:
+                _log.exception("could not deliver a frame")
+
+        trampoline = _ffi.OPERATOR_ON_FRAME_FN(deliver_frame)
+        status = self._lib.reactor_operator_on_frame(ctypes.c_void_p(handle), trampoline, None)
+        if status != _ffi.ROBOT_OK:
+            raise RobotError(status, "could not set the frame callback")
+        self._frame_trampoline = trampoline
 
     def on_episode(
         self,
@@ -566,17 +647,19 @@ class Operator:
             self._episode_streams.pop(stream, None)
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
-        """Run the actions and episode callbacks waiting for a thread, on this
-        one.
+        """Run the actions, episode and frame callbacks waiting for a thread,
+        on this one.
 
         For a callback set without an event loop. Waits up to `timeout` seconds
-        (None: for ever) for the first, then runs every one already waiting,
-        in the order they arrived, and returns how many ran.
+        (None: for ever) for the first actions or episode call, then runs every
+        one already waiting, in the order they arrived; then runs the frame
+        callback on each frame waiting, without waiting for one. Returns how
+        many calls ran.
 
         Threads calling it at once take turns: the callbacks run one at a time.
         Calls queued before `close()` never run.
         """
-        return self._calls.dispatch(timeout)
+        return self._calls.dispatch(timeout) + self._frames.dispatch()
 
     def actions(self, *, maxsize: int = DEFAULT_ACTIONS_QUEUE) -> AsyncIterator[OperatorActions]:
         """Iterate over the joined actions on the running event loop::
@@ -668,11 +751,14 @@ class Operator:
         # Actions queued for a thread or a loop and not run yet are dropped;
         # a callback already running finishes.
         self._calls.close()
+        self._frames.close()
         if self._lib.reactor_operator_destroy(ctypes.c_void_p(handle)) != 0:
             # The library may still call them: keep them alive for good.
             _WEDGED.append(self._trampoline)
             if self._episode_trampoline is not None:
                 _WEDGED.append(self._episode_trampoline)
+            if self._frame_trampoline is not None:
+                _WEDGED.append(self._frame_trampoline)
             _log.warning("operator closed while a delivery was still running")
         for stream, loop in streams:
             try:

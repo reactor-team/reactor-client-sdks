@@ -6,8 +6,9 @@
 //! `REACTOR_ROBOT_*` statuses as the robot's, and store a message in
 //! `error_out` the same way.
 //!
-//! The frames its transport decodes on the watched outputs feed the operator,
-//! so each step's actions reach the callback set with
+//! The frames its transport decodes on the watched outputs feed the operator:
+//! each one reaches the callback set with [`reactor_operator_on_frame`], and
+//! each step's actions reach the callback set with
 //! [`reactor_operator_on_actions`] joined to the frames of the capture the step
 //! observed. That callback runs on one thread of the SDK, never the caller's,
 //! one call at a time; its pointer and its `user_data` stay callable until
@@ -60,6 +61,14 @@ pub struct ReactorOperator {
     tasks: TaskSet,
 }
 
+impl ReactorOperator {
+    /// The operator, for a test to feed it the frames its transport would.
+    #[doc(hidden)]
+    pub fn operator(&self) -> &Arc<Operator> {
+        &self.operator
+    }
+}
+
 /// What [`reactor_operator_connect`] reads from its JSON.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,14 +83,15 @@ struct ConnectConfig {
     frame_window_ms: Option<f64>,
 }
 
-/// A frame of a watched camera's view, as [`ReactorOperatorActions`] carries
-/// it.
+/// A frame of a watched output, as [`ReactorOperatorActions`] carries it for
+/// a camera's view, and as [`reactor_operator_on_frame`] hands it over.
 ///
 /// Borrowed for the duration of the callback: every pointer in it is invalid
 /// once the callback returns, so copy what you keep.
 #[repr(C)]
 pub struct ReactorViewFrame {
-    /// The camera's name, NUL-terminated.
+    /// The camera's name, NUL-terminated; for an output that is no camera's
+    /// view, handed to [`reactor_operator_on_frame`], the output's name.
     pub track: *const c_char,
     /// Width in pixels.
     pub width: u32,
@@ -92,8 +102,9 @@ pub struct ReactorViewFrame {
     pub data: *const u8,
     /// Bytes at `data`.
     pub len: usize,
-    /// The stamp of the capture the frame shows: the actions'
-    /// `capture_time_us`.
+    /// The stamp of the capture the frame shows: in actions, the actions'
+    /// `capture_time_us`; handed to [`reactor_operator_on_frame`], the stamp
+    /// its metadata carries, or -1 when it carries none.
     pub capture_time_us: i64,
 }
 
@@ -117,6 +128,12 @@ pub struct ReactorOperatorActions {
     /// Number of missing cameras.
     pub missing_count: usize,
 }
+
+/// The callback the frames of watched outputs are handed to, each as a
+/// [`ReactorViewFrame`] borrowed for the call. Its `track` is the camera's
+/// name for a camera's view, or the output's name for any other output; its
+/// `capture_time_us` is -1 when the frame carries no stamp.
+pub type ReactorOperatorOnFrameFn = unsafe extern "C" fn(*const ReactorViewFrame, *mut c_void);
 
 /// The callback joined actions are handed to.
 pub type ReactorOperatorOnActionsFn =
@@ -466,6 +483,62 @@ pub unsafe extern "C" fn reactor_operator_watch(
         }
         Err(failure) => fail(error_out, failure),
     }
+}
+
+/// Set the callback that receives the frames of the watched outputs, replacing
+/// the one set before; null stops delivery. Returns
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `operator`.
+///
+/// Each frame is a [`ReactorViewFrame`] borrowed for the call. For a camera's
+/// view, `track` is the camera's name and `capture_time_us` the stamp of the
+/// capture the frame shows, as the frame's metadata carries it, or -1 when it
+/// carries none; for any other output, `track` is the output's name and
+/// `capture_time_us` is -1. An output not watched delivers nothing.
+///
+/// The callback runs on one thread of the SDK, never the caller's and not the
+/// thread of the actions callback, in the order the frames arrived; one call
+/// ends before the next begins. Up to 64 frames, and 128 MiB of them, wait for
+/// it, and one more drops the oldest, so a slow callback sees fewer frames,
+/// not older ones. Frames that arrive while no callback is set are dropped.
+///
+/// Every callback set, and its `user_data`, stays callable until
+/// [`reactor_operator_destroy`] returns 0.
+///
+/// # Safety
+///
+/// `operator` must be null or a live operator. `user_data` must be safe to use
+/// from the SDK's thread.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_operator_on_frame(
+    operator: *mut ReactorOperator,
+    callback: Option<ReactorOperatorOnFrameFn>,
+    user_data: *mut c_void,
+) -> c_int {
+    let Some(operator) = operator.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    let gate = Arc::clone(&operator.gate);
+    // As an integer, so the closure is Send; the caller vouched for the thread.
+    let user_data = user_data as usize;
+    operator.operator.on_frame(move |track, frame| {
+        let Some(callback) = callback else {
+            return;
+        };
+        let track = c_string(track);
+        let raw = ReactorViewFrame {
+            track: track.as_ptr(),
+            width: frame.width,
+            height: frame.height,
+            data: frame.data.as_ptr(),
+            len: frame.data.len(),
+            capture_time_us: frame.capture_time_us.unwrap_or(-1),
+        };
+        let Some(_admitted) = gate.enter() else {
+            return;
+        };
+        callback(&raw, user_data as *mut c_void);
+    });
+    REACTOR_ROBOT_OK
 }
 
 /// Set the callback that receives the model's actions, each joined to the

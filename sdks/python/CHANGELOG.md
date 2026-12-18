@@ -19,6 +19,18 @@ versioning follows [Semantic Versioning](https://semver.org/).
   With these, an operator sets a policy's inputs (`set_<field>`), calls its
   events and pauses it (`set_policy_enabled`) without a second `Reactor`
   connection. Experimental, as the rest of `reactor_sdk.robot`.
+- `reactor_sdk.robot.Operator.on_frame(callback)` hands over every frame of
+  the watched outputs as it arrives: the camera's name and a `ViewFrame` with
+  the capture stamp its metadata carries, to show the live cameras. It holds
+  only the newest frame of each track that the callback has not had, so a slow
+  callback sees fewer frames, not older ones. Before, an operator got a
+  camera's frames only inside the actions, one per step. Experimental, as the
+  rest of `reactor_sdk.robot`.
+
+### Changed
+
+- `ViewFrame.capture_time_us` is `int | None`: `on_frame` gives None for a
+  frame with no stamp. Frames inside `OperatorActions` always have one.
 
 ## [1.17.0] - 2026-12-17
 
