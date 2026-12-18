@@ -313,9 +313,10 @@ impl Operator {
     }
 
     /// The commands this operator may send with [`Operator::send_command`],
-    /// as the model's `joined` lists them. Empty while disconnected.
+    /// as the model's `joined` lists them, without `join`. Empty while
+    /// disconnected.
     pub fn commands(&self) -> Vec<String> {
-        self.joined().map(|j| j.commands).unwrap_or_default()
+        self.joined().map(|j| j.sendable()).unwrap_or_default()
     }
 
     /// Sends the command `command` with `data` to the model, and returns its

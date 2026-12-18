@@ -19,6 +19,10 @@
 //! callback and in the order the model sent both. An operator may start an
 //! episode with [`reactor_operator_start_episode`], and end the one running,
 //! with how it turned out, with [`reactor_operator_end_episode`].
+//!
+//! An operator sends the model's other commands with
+//! [`reactor_operator_send_command`]: only those the model's `joined` lists
+//! for its role, which [`reactor_operator_commands`] returns.
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
@@ -31,8 +35,8 @@ use reactor_core::peer::PeerEvent;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_robot::{
-    EpisodeEnd, EpisodeEnded, EpisodeMessage, EpisodeResult, EpisodeStart, JoinedActions, Operator,
-    OperatorConfig, OperatorError,
+    CommandError, EpisodeEnd, EpisodeEnded, EpisodeMessage, EpisodeResult, EpisodeStart,
+    JoinedActions, Operator, OperatorConfig, OperatorError,
 };
 
 use crate::callbacks::{CallbackGate, Quiescence};
@@ -40,8 +44,9 @@ use crate::http::ReqwestHttpClient;
 use crate::peer::{self, ReactorWebRtcPeerTransport};
 use crate::robot::{
     episode_failure, fail, invalid, required_str, stop_tasks, ActionsView, Failure,
-    ReactorRobotActions, StartConfig, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
-    REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK, REACTOR_ROBOT_UNKNOWN_TRACK,
+    ReactorRobotActions, StartConfig, REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR,
+    REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK,
+    REACTOR_ROBOT_UNKNOWN_TRACK,
 };
 use crate::{runtime, spawn_tracked, TaskSet};
 
@@ -668,6 +673,126 @@ pub unsafe extern "C" fn reactor_operator_end_episode(
             if !ended_json_out.is_null() {
                 *ended_json_out = match ended {
                     Some(ended) => c_string(&ended_json(&ended).to_string()).into_raw(),
+                    None => std::ptr::null_mut(),
+                };
+            }
+            REACTOR_ROBOT_OK
+        }
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+fn command_failure(error: CommandError) -> Failure {
+    let status = match error {
+        CommandError::NotConnected => REACTOR_ROBOT_NOT_CONNECTED,
+        CommandError::NotAllowed { .. } => REACTOR_ROBOT_COMMAND_NOT_ALLOWED,
+        CommandError::Core(_) => REACTOR_ROBOT_CORE_ERROR,
+    };
+    (status, error.to_string())
+}
+
+/// The commands `operator` may send with [`reactor_operator_send_command`],
+/// as the model's `joined` lists them for its role, in that order, without
+/// `join`.
+///
+/// Stores them in `*commands_json_out` as a JSON array of strings, for the
+/// caller to release with [`reactor_free_string`](crate::reactor_free_string):
+/// `[]` once the operator left its session.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `operator` or
+/// `commands_json_out`. `*commands_json_out` is untouched on error.
+///
+/// # Safety
+///
+/// `operator` must be null or a live operator. `commands_json_out` and
+/// `error_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_operator_commands(
+    operator: *mut ReactorOperator,
+    commands_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let operator = operator
+            .as_ref()
+            .ok_or_else(|| invalid("operator is null"))?;
+        if commands_json_out.is_null() {
+            return Err(invalid("commands_json_out is null"));
+        }
+        let commands = serde_json::Value::from(operator.operator.commands());
+        *commands_json_out = c_string(&commands.to_string()).into_raw();
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// Send the command `command`, with `data_json`, to the model of `operator`'s
+/// session, and wait for its reply.
+///
+/// `data_json` is null, for an empty object, or a JSON object. Only the
+/// commands [`reactor_operator_commands`] lists are sent, and never `join`:
+/// the operator keeps its role for the whole connection.
+///
+/// When `reply_json_out` is not null, stores there the model's reply, the JSON
+/// message `{"type": ..., "data": ...}` it answered with, for the caller to
+/// release with [`reactor_free_string`](crate::reactor_free_string); or null
+/// when the model took the command and answered with no message, as a
+/// generated `set_<field>` does.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `operator` or `command`, or a
+/// `data_json` that is not a JSON object. `REACTOR_ROBOT_COMMAND_NOT_ALLOWED`
+/// for a command the operator's role may not send: nothing was sent.
+/// `REACTOR_ROBOT_NOT_CONNECTED` once the operator left its session.
+/// `REACTOR_ROBOT_CORE_ERROR` when the request failed or the model refused the
+/// command; the message names the model's error code. `*reply_json_out` is
+/// untouched on error.
+///
+/// # Safety
+///
+/// `operator` must be null or a live operator. `command` and `data_json` must
+/// be null or NUL-terminated strings. `reply_json_out` and `error_out` must be
+/// null or writable. Must not be called from a thread of this library's async
+/// runtime, nor from inside a callback of this library.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_operator_send_command(
+    operator: *mut ReactorOperator,
+    command: *const c_char,
+    data_json: *const c_char,
+    reply_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let operator = operator
+            .as_ref()
+            .ok_or_else(|| invalid("operator is null"))?;
+        let command = required_str(command, "command")?;
+        let data = if data_json.is_null() {
+            serde_json::json!({})
+        } else {
+            let raw = required_str(data_json, "data_json")?;
+            let value: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| invalid(format!("command data is not JSON: {e}")))?;
+            if !value.is_object() {
+                return Err(invalid("command data must be a JSON object"));
+            }
+            value
+        };
+        runtime()
+            .block_on(operator.operator.send_command(command, data))
+            .map_err(command_failure)
+    })();
+    match result {
+        Ok(reply) => {
+            if !reply_json_out.is_null() {
+                *reply_json_out = match reply {
+                    Some(reply) => c_string(&reply.to_string()).into_raw(),
                     None => std::ptr::null_mut(),
                 };
             }

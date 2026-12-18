@@ -1332,6 +1332,9 @@ typedef struct ReactorRobotSet     ReactorRobotSet;
 #define REACTOR_ROBOT_PENDING          6
 /* The work was cancelled before it finished. */
 #define REACTOR_ROBOT_CANCELLED        7
+/* A command the client's role may not send, as the model's joined lists
+ * them: nothing was sent. */
+#define REACTOR_ROBOT_COMMAND_NOT_ALLOWED 8
 
 /* RGB, three bytes per pixel, rows top to bottom, no padding. */
 #define REACTOR_PIXEL_FORMAT_RGB8 0
@@ -2038,6 +2041,29 @@ int reactor_operator_start_episode(ReactorOperator *op, const char *start_json, 
  * for another reason than no episode running, or announced no end.
  */
 int reactor_operator_end_episode(ReactorOperator *op, const char *end_json, char **ended_json_out, char **error_out);
+
+/*
+ * The commands op may send with reactor_operator_send_command(), as the
+ * model's joined lists them for its role, in that order, without join: a JSON array of
+ * strings, heap-allocated (release with reactor_free_string()), stored in
+ * *commands_json_out.  [] once the operator left its session.
+ */
+int reactor_operator_commands(ReactorOperator *op, char **commands_json_out, char **error_out);
+
+/*
+ * Send command, with data_json (NULL for {}, or a JSON object), to the model,
+ * and wait for its reply.  Only the commands reactor_operator_commands()
+ * lists are sent, and never join.
+ *
+ * When reply_json_out is not NULL, stores there the message the model answered
+ * with, {"type": ..., "data": ...}, heap-allocated (release with
+ * reactor_free_string()), or NULL when it took the command and answered with
+ * no message, as a generated set_<field> does.
+ * REACTOR_ROBOT_COMMAND_NOT_ALLOWED: the role may not send it; nothing was
+ * sent.  REACTOR_ROBOT_CORE_ERROR: the request failed or the model refused
+ * the command; the message names the model's error code.
+ */
+int reactor_operator_send_command(ReactorOperator *op, const char *command, const char *data_json, char **reply_json_out, char **error_out);
 
 /*
  * Leave the session and release an operator; the session goes on.  Blocks

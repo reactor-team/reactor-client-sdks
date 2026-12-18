@@ -38,6 +38,11 @@ class UnknownTrackError(RobotError, LookupError):
     its outputs."""
 
 
+class CommandNotAllowedError(RobotError):
+    """A command the client's role may not send, as the model's ``joined``
+    lists them; nothing was sent."""
+
+
 class CaptureSkippedError(Exception):
     """A capture got no actions: the model answered a newer one first.
 
@@ -100,6 +105,7 @@ _ERRORS: dict[int, type[RobotError]] = {
     _ffi.ROBOT_NOT_CONNECTED: NotConnectedError,
     _ffi.ROBOT_UNKNOWN_CAMERA: UnknownCameraError,
     _ffi.ROBOT_UNKNOWN_TRACK: UnknownTrackError,
+    _ffi.ROBOT_COMMAND_NOT_ALLOWED: CommandNotAllowedError,
 }
 
 

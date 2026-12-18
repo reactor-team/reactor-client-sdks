@@ -137,6 +137,17 @@ impl Joined {
     pub fn allows(&self, command: &str) -> bool {
         self.commands.iter().any(|c| c == command)
     }
+
+    /// The commands the client may send after it joined, in the order of
+    /// the model's list: all of [`Joined::commands`] but `join`, which the
+    /// client sends once, to take its role.
+    pub fn sendable(&self) -> Vec<String> {
+        self.commands
+            .iter()
+            .filter(|c| c.as_str() != JOIN)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Why a client could not take its role.
@@ -241,8 +252,8 @@ pub(crate) async fn send_allowed(
     if command == JOIN || !joined.allows(command) {
         return Err(CommandError::NotAllowed {
             command: command.to_string(),
+            allowed: joined.sendable(),
             role: joined.role,
-            allowed: joined.commands,
         });
     }
     Ok(reactor.send_command(command, data, None).await?)
@@ -267,6 +278,8 @@ mod tests {
         assert_eq!(joined.role, "operator");
         assert!(!joined.step);
         assert_eq!(joined.commands, ["set_task", "join", "get_robot_status"]);
+        // `join` is sent once, to take the role: the client may not send it again.
+        assert_eq!(joined.sendable(), ["set_task", "get_robot_status"]);
         assert!(joined.allows("set_task"));
         assert!(!joined.allows("observe"));
         // An older model says nothing of its history.

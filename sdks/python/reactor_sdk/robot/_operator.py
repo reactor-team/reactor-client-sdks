@@ -90,6 +90,12 @@ class Operator:
         ...
         op.end_episode(result="success", detail="cube in the bin")
 
+    It sends the model's other commands with `send_command`: those the model's
+    ``joined`` lists for the operator's role, which `commands` holds, such as
+    a policy's inputs (``set_<field>``) and ``set_policy_enabled``::
+
+        op.send_command("set_policy_enabled", {"enabled": False})  # the robot holds
+
     Build one with `Operator.connect`; release it with `close()`, which leaves
     the session without ending it.
     """
@@ -431,6 +437,94 @@ class Operator:
             return _ended(json.loads(ctypes.string_at(ended.value)))
         finally:
             lib.reactor_free_string(ended)
+
+    def _require_commands(self, what: str) -> None:
+        if not _ffi.has_operator_commands(self._lib):
+            raise RuntimeError(
+                f"{what}: the loaded libreactor_ffi has no operator command functions; "
+                "rebuild it with `cargo build -p reactor-ffi --release`"
+            )
+
+    @property
+    def commands(self) -> tuple[str, ...]:
+        """The commands `send_command` sends, as the model's ``joined`` lists
+        them for the operator's role, in that order, without ``join``; empty
+        once the operator left its session.
+
+        Raises:
+            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+                has no operator command functions.
+        """
+        self._require_commands("commands")
+        lib = self._lib
+        listed = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        with self._lock:
+            if self._handle is None:
+                raise RuntimeError("commands: the operator is closed")
+            status = lib.reactor_operator_commands(
+                ctypes.c_void_p(self._handle), ctypes.byref(listed), ctypes.byref(error)
+            )
+        _check(lib, status, error)
+        if not listed.value:
+            return ()
+        try:
+            return tuple(json.loads(ctypes.string_at(listed.value)))
+        finally:
+            lib.reactor_free_string(listed)
+
+    def send_command(
+        self, command: str, data: Mapping[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Send `command`, with `data`, to the model, and return its reply.
+
+        Only the commands `commands` lists are sent, and never ``join``: the
+        operator keeps its role for the whole connection. Blocks for a round
+        trip to the model; from async code, run it with `asyncio.to_thread`.
+
+        Args:
+            command: The command's name, such as ``"set_task"``.
+            data: Its fields, a JSON-serializable mapping; None sends ``{}``.
+
+        Returns:
+            The message the model answered with, ``{"type": ..., "data": ...}``;
+            None when it took the command and answered with no message, as a
+            generated ``set_<field>`` does.
+
+        Raises:
+            CommandNotAllowedError: The operator's role may not send
+                `command`; nothing was sent.
+            NotConnectedError: The operator left its session.
+            InvalidArgumentError: `data` is not a JSON object.
+            RobotError: The request failed, or the model refused the command;
+                the message names the model's error code.
+            TypeError: `data` is not JSON-serializable.
+            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+                has no operator command functions.
+        """
+        self._require_commands("send_command()")
+        encoded = json.dumps(dict(data) if data is not None else {}).encode()
+        lib = self._lib
+        reply = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        with self._lock:
+            if self._handle is None:
+                raise RuntimeError("send_command(): the operator is closed")
+            status = lib.reactor_operator_send_command(
+                ctypes.c_void_p(self._handle),
+                command.encode(),
+                encoded,
+                ctypes.byref(reply),
+                ctypes.byref(error),
+            )
+        _check(lib, status, error)
+        if not reply.value:
+            return None
+        try:
+            answered: dict[str, Any] = json.loads(ctypes.string_at(reply.value))
+            return answered
+        finally:
+            lib.reactor_free_string(reply)
 
     def episodes(self, *, maxsize: int = DEFAULT_ACTIONS_QUEUE) -> AsyncIterator[OperatorEpisode]:
         """Iterate over the episodes that start from this call on, each with

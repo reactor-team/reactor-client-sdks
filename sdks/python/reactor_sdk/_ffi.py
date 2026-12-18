@@ -397,6 +397,7 @@ ROBOT_CORE_ERROR = 4
 ROBOT_UNKNOWN_TRACK = 5
 ROBOT_PENDING = 6
 ROBOT_CANCELLED = 7
+ROBOT_COMMAND_NOT_ALLOWED = 8
 
 #: A frame's pixel layout: three bytes per pixel, rows top to bottom, no padding.
 PIXEL_FORMAT_RGB8 = 0
@@ -702,6 +703,7 @@ def _bind_operator(lib: ctypes.CDLL) -> None:
     lib.reactor_operator_destroy.restype = ctypes.c_int
     lib.reactor_operator_destroy.argtypes = [ctypes.c_void_p]
     _bind_operator_episodes(lib)
+    _bind_operator_commands(lib)
 
 
 #: The operator's episode functions, added after the operator's own and
@@ -717,6 +719,41 @@ OPERATOR_EPISODE_FUNCTIONS = (
 def has_operator_episodes(lib: object) -> bool:
     """Whether `lib` exports every operator episode function."""
     return all(hasattr(lib, name) for name in OPERATOR_EPISODE_FUNCTIONS)
+
+
+#: The operator's command functions, added after its episode functions and
+#: without an ABI bump, so bound only when present; `has_operator_commands()`
+#: is what a caller asks before using one.
+OPERATOR_COMMAND_FUNCTIONS = (
+    "reactor_operator_commands",
+    "reactor_operator_send_command",
+)
+
+
+def has_operator_commands(lib: object) -> bool:
+    """Whether `lib` exports every operator command function."""
+    return all(hasattr(lib, name) for name in OPERATOR_COMMAND_FUNCTIONS)
+
+
+def _bind_operator_commands(lib: ctypes.CDLL) -> None:
+    if not has_operator_commands(lib):
+        return
+    string_out = ctypes.POINTER(ctypes.c_void_p)
+
+    lib.reactor_operator_commands.restype = ctypes.c_int
+    lib.reactor_operator_commands.argtypes = [
+        ctypes.c_void_p,  # operator
+        string_out,  # commands_json_out
+        string_out,  # error_out
+    ]
+    lib.reactor_operator_send_command.restype = ctypes.c_int
+    lib.reactor_operator_send_command.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_char_p,  # command
+        ctypes.c_char_p,  # data_json (NULL = {})
+        string_out,  # reply_json_out (NULL = not wanted; set to NULL when no reply)
+        string_out,  # error_out
+    ]
 
 
 def _bind_operator_episodes(lib: ctypes.CDLL) -> None:
