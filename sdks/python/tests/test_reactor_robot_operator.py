@@ -58,6 +58,8 @@ class FakeOperatorLib:
         self._strings: list[Any] = []
         self.on_actions: Any = None
         self.on_episode: Any = None
+        self.on_frame: Any = None
+        self.on_frame_calls = 0
         self.destroy_status = 0
         self.episode_status = _ffi.ROBOT_OK
         self.episode_commands: list[tuple[str, Any]] = []
@@ -112,6 +114,21 @@ class FakeOperatorLib:
         thread.start()
         thread.join()
         del keep
+
+    def frame(self, track: str, data: bytes, stamp: int) -> None:
+        """Hand the operator's frame callback a frame of `track`, as the
+        library's frame thread does: on another thread, borrowed."""
+        pixels = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
+        raw = _ffi.ReactorViewFrame(track.encode(), 1, len(data) // 4, pixels, len(data), stamp)
+        thread = threading.Thread(target=self.on_frame, args=(ctypes.pointer(raw), None))
+        thread.start()
+        thread.join()
+
+    def reactor_operator_on_frame(self, operator: Any, callback: Any, user_data: Any) -> int:
+        assert _value(operator) == 7
+        self.on_frame = callback
+        self.on_frame_calls += 1
+        return _ffi.ROBOT_OK
 
     def boundary(self, boundary: dict[str, Any]) -> None:
         """Hand the operator's episode callback `boundary`, as the library's
@@ -581,6 +598,144 @@ class TestCommands:
             operator.send_command("set_task")
 
 
+class TestFrames:
+    def test_frames_reach_the_callback_with_their_camera_and_stamp(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        got: list[tuple[str, ViewFrame]] = []
+        operator.on_frame(lambda track, frame: got.append((track, frame)))
+        lib.frame("scene", b"\x01" * 8, 1_000)
+        lib.frame("main_video", b"\x02" * 8, -1)
+        assert got == []  # set without a loop: they wait for dispatch()
+        assert operator.dispatch() == 2
+        assert got == [
+            ("scene", ViewFrame(width=1, height=2, data=b"\x01" * 8, capture_time_us=1_000)),
+            ("main_video", ViewFrame(width=1, height=2, data=b"\x02" * 8, capture_time_us=None)),
+        ]
+
+    def test_a_slow_callback_gets_the_newest_frame_of_each_track(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        got: list[tuple[str, int | None]] = []
+        operator.on_frame(lambda track, frame: got.append((track, frame.capture_time_us)))
+        for stamp in (1, 2, 3):
+            lib.frame("scene", b"\x00" * 4, stamp)
+        lib.frame("wrist", b"\x00" * 4, 10)
+        lib.frame("scene", b"\x00" * 4, 4)
+        assert operator.dispatch() == 2
+        # Each track's newest, in the order those arrived.
+        assert got == [("wrist", 10), ("scene", 4)]
+
+    async def test_on_a_loop_an_async_callback_runs_one_frame_at_a_time(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        got: list[int | None] = []
+        running = 0
+
+        async def show(track: str, frame: ViewFrame) -> None:
+            nonlocal running
+            running += 1
+            assert running == 1
+            await asyncio.sleep(0.01)
+            got.append(frame.capture_time_us)
+            running -= 1
+
+        operator.on_frame(show)
+        for stamp in (1, 2):
+            lib.frame("scene", b"\x00" * 4, stamp)
+            await asyncio.sleep(0.05)
+        assert got == [1, 2]
+
+    async def test_a_callback_set_again_without_a_loop_waits_for_the_call_on_the_loop(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        calls: list[str] = []
+        release = asyncio.Event()
+
+        async def on_the_loop(track: str, frame: ViewFrame) -> None:
+            calls.append("loop starts")
+            await release.wait()
+            calls.append("loop ends")
+
+        operator.on_frame(on_the_loop)
+        lib.frame("scene", b"\x00" * 4, 1)
+        await asyncio.sleep(0.01)
+        assert calls == ["loop starts"]
+
+        # Set from a thread, it runs on the thread that calls dispatch().
+        def on_dispatch(track: str, frame: ViewFrame) -> None:
+            calls.append(f"dispatch {frame.capture_time_us}")
+
+        await asyncio.to_thread(operator.on_frame, on_dispatch)
+        lib.frame("scene", b"\x00" * 4, 2)
+        # The call on the loop still runs: the frame waits for it.
+        assert await asyncio.to_thread(operator.dispatch) == 0
+        release.set()
+        await asyncio.sleep(0.01)
+        assert await asyncio.to_thread(operator.dispatch) == 1
+        assert calls == ["loop starts", "loop ends", "dispatch 2"]
+
+    async def test_a_callback_set_again_on_a_loop_waits_for_the_call_dispatch_runs(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        calls: list[str] = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def on_dispatch(track: str, frame: ViewFrame) -> None:
+            calls.append("dispatch starts")
+            entered.set()
+            release.wait(5)
+            calls.append("dispatch ends")
+
+        await asyncio.to_thread(operator.on_frame, on_dispatch)
+        lib.frame("scene", b"\x00" * 4, 1)
+        dispatching = asyncio.ensure_future(asyncio.to_thread(operator.dispatch))
+        await asyncio.to_thread(entered.wait, 5)
+
+        async def on_the_loop(track: str, frame: ViewFrame) -> None:
+            calls.append(f"loop {frame.capture_time_us}")
+
+        operator.on_frame(on_the_loop)
+        lib.frame("scene", b"\x00" * 4, 2)
+        await asyncio.sleep(0.02)
+        assert calls == ["dispatch starts"]
+        release.set()
+        assert await dispatching == 1
+        await asyncio.sleep(0.02)
+        assert calls == ["dispatch starts", "dispatch ends", "loop 2"]
+
+    def test_one_trampoline_and_none_stops_delivery_and_drops_what_waits(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        got: list[str] = []
+        operator.on_frame(lambda track, frame: got.append(track))
+        operator.on_frame(lambda track, frame: got.append(track.upper()))
+        assert lib.on_frame_calls == 1
+        lib.frame("scene", b"\x00" * 4, 1)
+        operator.on_frame(None)
+        lib.frame("scene", b"\x00" * 4, 2)
+        assert operator.dispatch() == 0
+        assert got == []
+
+    def test_close_drops_the_frames_waiting(self, lib: FakeOperatorLib, operator: Operator) -> None:
+        got: list[str] = []
+        operator.on_frame(lambda track, frame: got.append(track))
+        lib.frame("scene", b"\x00" * 4, 1)
+        operator.close()
+        assert operator.dispatch() == 0
+        assert got == []
+        with pytest.raises(RuntimeError, match="closed"):
+            operator.on_frame(lambda track, frame: None)
+
+    def test_a_library_without_the_frame_callback_is_refused(
+        self, lib: FakeOperatorLib, operator: Operator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(FakeOperatorLib, "reactor_operator_on_frame")
+        with pytest.raises(RuntimeError, match="no operator frame callback"):
+            operator.on_frame(lambda track, frame: None)
+
+
 class TestEpisodes:
     def test_start_and_end_send_only_the_fields_given_and_return_what_the_model_said(
         self, lib: FakeOperatorLib, operator: Operator
@@ -766,6 +921,7 @@ class TestRealLibrary:
         assert _ffi.has_operator(_ffi.get_lib())
         assert _ffi.has_operator_episodes(_ffi.get_lib())
         assert _ffi.has_operator_commands(_ffi.get_lib())
+        assert _ffi.has_operator_frames(_ffi.get_lib())
 
     def test_an_end_with_an_unknown_result_is_an_invalid_argument(self) -> None:
         lib = _ffi.get_lib()
@@ -792,6 +948,7 @@ class TestRealLibrary:
 
         assert lib.reactor_operator_destroy(None) == 0
         assert lib.reactor_operator_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_operator_on_frame(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         error = ctypes.c_void_p()
         status = lib.reactor_operator_watch(None, b"[]", None, ctypes.byref(error))
         with pytest.raises(InvalidArgumentError, match="null"):

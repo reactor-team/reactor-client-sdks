@@ -34,6 +34,7 @@ use reactor_core::runtime::TokioPlatform;
 use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_ffi::operator::{
     connect_operator_with_deps, reactor_operator_on_actions, ReactorOperatorActions,
+    ReactorViewFrame,
 };
 use reactor_ffi::robot::{
     REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
@@ -41,7 +42,8 @@ use reactor_ffi::robot::{
 };
 use reactor_ffi::{
     reactor_free_string, reactor_operator_commands, reactor_operator_destroy,
-    reactor_operator_send_command, ReactorOperator,
+    reactor_operator_on_frame, reactor_operator_send_command, reactor_operator_watch,
+    ReactorOperator,
 };
 use reactor_robot::OperatorConfig;
 use serde_json::{json, Value};
@@ -424,4 +426,99 @@ fn a_command_the_role_may_not_send_or_bad_data_never_leaves() {
         assert_eq!(reactor_operator_destroy(operator), 0);
     }
     assert_eq!(*connection.commands.lock().unwrap(), ["join"]);
+}
+
+/// A frame as the operator's frame callback saw it: track, size, first byte
+/// and stamp.
+type SeenFrame = (String, u32, u32, usize, u8, i64);
+
+unsafe extern "C" fn record_frame(frame: *const ReactorViewFrame, user_data: *mut c_void) {
+    let seen = &*(user_data as *const Mutex<Vec<SeenFrame>>);
+    let frame = &*frame;
+    let track = CStr::from_ptr(frame.track).to_str().unwrap().to_string();
+    let first = *frame.data;
+    seen.lock().unwrap().push((
+        track,
+        frame.width,
+        frame.height,
+        frame.len,
+        first,
+        frame.capture_time_us,
+    ));
+}
+
+/// Watches `names` through the C ABI.
+unsafe fn watch(operator: *mut ReactorOperator, names: &str) {
+    let names = CString::new(names).unwrap();
+    let mut watched: *mut c_char = std::ptr::null_mut();
+    let status =
+        reactor_operator_watch(operator, names.as_ptr(), &mut watched, std::ptr::null_mut());
+    assert_eq!(status, REACTOR_ROBOT_OK);
+    reactor_free_string(watched);
+}
+
+#[test]
+fn the_frame_callback_gets_each_watched_frame_with_its_camera_and_stamp() {
+    let (operator, _connection) = joined();
+    let seen: Arc<Mutex<Vec<SeenFrame>>> = Arc::default();
+    unsafe {
+        let status = reactor_operator_on_frame(
+            operator,
+            Some(record_frame),
+            Arc::as_ptr(&seen) as *mut c_void,
+        );
+        assert_eq!(status, REACTOR_ROBOT_OK);
+        watch(operator, r#"["scene"]"#);
+        let inner = (*operator).operator();
+        inner.receive_frame(
+            "scene_view",
+            2,
+            1,
+            vec![7; 8],
+            br#"{"capture_time_us": 1000}"#,
+        );
+        // No stamp in its metadata: -1.
+        inner.receive_frame("scene_view", 2, 1, vec![8; 8], b"");
+        // Not watched: nothing.
+        inner.receive_frame("main_video", 2, 1, vec![9; 8], b"");
+        wait_for("the two frames", || seen.lock().unwrap().len() >= 2);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("scene".to_string(), 2, 1, 8, 7, 1000),
+                ("scene".to_string(), 2, 1, 8, 8, -1),
+            ]
+        );
+
+        // Null stops delivery.
+        assert_eq!(
+            reactor_operator_on_frame(operator, None, std::ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        inner.receive_frame(
+            "scene_view",
+            2,
+            1,
+            vec![7; 8],
+            br#"{"capture_time_us": 2000}"#,
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(reactor_operator_destroy(operator), 0);
+    }
+}
+
+#[test]
+fn a_null_operator_is_refused_by_on_frame() {
+    unsafe {
+        assert_eq!(
+            reactor_operator_on_frame(
+                std::ptr::null_mut(),
+                Some(record_frame),
+                std::ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+    }
 }

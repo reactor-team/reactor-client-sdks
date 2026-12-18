@@ -686,6 +686,16 @@ async for a in op.actions():
     print(a.step, a.chunk[0], a.missing)
 ```
 
+- `on_frame(cb)` gets every frame of the watched outputs as it arrives, to show
+  the live cameras: the camera's name and a `ViewFrame` (BGRA pixels and the
+  capture's `capture_time_us`; None for a frame with no stamp). It holds only
+  the newest frame of each camera the callback has not had yet, so a slow
+  callback sees fewer frames, not older ones.
+
+```python
+op.on_frame(lambda camera, frame: show(camera, frame.data, frame.width, frame.height))
+```
+
 An operator also follows the session's episodes, and may start one and end the
 one running, saying how it turned out. The robot sees that end as any other:
 its `run_episode` returns with the operator's result, and it plays no chunk of
