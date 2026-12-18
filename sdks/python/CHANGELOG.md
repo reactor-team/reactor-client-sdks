@@ -32,6 +32,19 @@ versioning follows [Semantic Versioning](https://semver.org/).
 - `ViewFrame.capture_time_us` is `int | None`: `on_frame` gives None for a
   frame with no stamp. Frames inside `OperatorActions` always have one.
 
+### Fixed
+
+- An `Operator` joins a step's actions to the frame of their capture also when
+  the frame arrives after the actions, as it does with a policy that answers
+  in a few milliseconds: the video is slower than the data channel. Before,
+  such actions came with the camera in `missing`, step after step. Now the
+  operator holds actions until each watched view has shown their frame, or a
+  later one, which means the frame never comes; what the model sent after
+  them waits behind them, in order. No timeout: a view no longer watched, a
+  disconnect or a lost session hand over what waits at once. Up to 64 events
+  are held: past that, the oldest held actions go with their camera in
+  `missing`, so a view that stops showing frames holds no more.
+
 ## [1.17.0] - 2026-12-17
 
 ### Changed
