@@ -61,7 +61,8 @@ use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::{Mode, RobotConfig};
 use crate::episode::{
-    self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
+    self, Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeSummary,
+    Spawner,
 };
 use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
@@ -741,6 +742,29 @@ impl Robot {
     /// connections.
     pub fn on_actions(&self, callback: impl Fn(Actions) + Send + Sync + 'static) {
         self.actions.set(Arc::new(callback));
+    }
+
+    /// Sets the callback that hears each episode boundary of the session,
+    /// whoever started or ended the episode, replacing the one set before.
+    ///
+    /// An episode belongs to the session: the robot starts one with
+    /// [`Robot::start_episode`], and so may an operator or an evaluation
+    /// script. The callback gets an [`EpisodeMessage`] for each: `Started`,
+    /// with the episode's task, seed and metadata, and `Ended`, with how it
+    /// turned out. It is where a robot goes home between attempts, and where
+    /// a simulator builds the scene an episode's metadata names.
+    ///
+    /// It runs on the thread of [`Robot::on_actions`], in the order the model
+    /// sent boundaries and actions: an episode's start before its first chunk.
+    /// Each boundary is handed once: the start of an episode the robot
+    /// started itself is not heard again as the announcement. It holds that
+    /// thread while it runs, so actions wait for it. Boundaries that arrive
+    /// while no callback is set are dropped. A callback that panics is logged.
+    ///
+    /// The callback may be set before [`Robot::connect`], and stays set across
+    /// connections.
+    pub fn on_episode(&self, callback: impl Fn(EpisodeMessage) + Send + Sync + 'static) {
+        self.actions.set_episode(Arc::new(callback));
     }
 
     /// Sets the callback that plays the policy's actions, one row at a time,

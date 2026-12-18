@@ -566,6 +566,26 @@ for r in results:
   thread, or from an actions callback on an event loop, since they are what make
   the policy step. From async code, use `asyncio.to_thread`.
 
+An episode belongs to the session, not to the robot: an operator or an
+evaluation script may start and end one too. `on_episode` hears each boundary,
+whoever sent it, so the robot can go home between attempts, or a simulator can
+build the scene an episode's metadata names:
+
+```python
+@robot.on_episode
+def boundary(b):
+    if isinstance(b, Episode):                       # task, seed, metadata
+        sim.reset(b.metadata["scenario"], b.seed)
+    else:                                            # EpisodeEnded: result, detail
+        arm.home()
+```
+
+- It hears each start and each end once, the start of an episode the robot
+  started itself included, in the order the model sent boundaries and actions:
+  an episode's start before its first chunk.
+- Without an event loop it runs on the actions thread, so actions wait for it;
+  a slow scene reset delays the first chunk, not a chunk of another episode.
+
 A model that saves step results keeps what each step of an episode did:
 `ep.steps()` reads them back, and `ep.record(path)` copies them to a directory
 that `reactor-robot export` turns into a LeRobot dataset or an MCAP file:

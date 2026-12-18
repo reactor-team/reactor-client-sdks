@@ -18,8 +18,10 @@ The robot streams captures of `scene` plus a state the whole time. Then:
   episode's steps;
 - the operator starts a second episode, gets its actions, and ends it as a
   failure; the robot, which handed on chunks of it, sees that end too;
-- `on_episode` heard the four boundaries in order, and every chunk either
-  side got names one of the two episodes.
+- the operator's and the robot's `on_episode` each heard the four
+  boundaries in order, once each, the robot the start of the operator's
+  episode before any of its chunks, and every chunk either side got names
+  one of the two episodes.
 """
 
 from __future__ import annotations
@@ -96,7 +98,10 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
     operator: Operator | None = None
     robot_actions: list[Actions] = []
     boundaries: list[Episode | EpisodeEnded] = []
-    robot.on_actions(robot_actions.append)
+    # What the robot heard, actions and boundaries, in the order it heard them.
+    robot_heard: list[Actions | Episode | EpisodeEnded] = []
+    robot.on_actions(lambda a: (robot_actions.append(a), robot_heard.append(a)))
+    robot.on_episode(robot_heard.append)
     try:
 
         async def stream() -> None:
@@ -173,6 +178,10 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
             assert await asyncio.to_thread(operator.end_episode, "success") is None
             await episodes.aclose()
             await wait_until(lambda: len(boundaries) >= 4, timeout=TIMEOUT_S)
+            await wait_until(
+                lambda: sum(not isinstance(h, Actions) for h in robot_heard) >= 4,
+                timeout=TIMEOUT_S,
+            )
         finally:
             streamer.cancel()
             await asyncio.gather(streamer, return_exceptions=True)
@@ -185,11 +194,22 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
         (type(b).__name__, b.id, b.result if isinstance(b, EpisodeEnded) else None)
         for b in boundaries
     ]
-    assert heard == [
+    expected = [
         ("Episode", first.id, None),
         ("EpisodeEnded", first.id, "success"),
         ("Episode", second.id, None),
         ("EpisodeEnded", second.id, "failure"),
     ]
+    assert heard == expected
+    robot_boundaries = [h for h in robot_heard if not isinstance(h, Actions)]
+    assert [
+        (type(b).__name__, b.id, b.result if isinstance(b, EpisodeEnded) else None)
+        for b in robot_boundaries
+    ] == expected, "the robot hears each boundary once, whoever sent it"
+    second_start = robot_heard.index(robot_boundaries[2])
+    assert all(
+        not (isinstance(h, Actions) and h.episode_id == second.id)
+        for h in robot_heard[:second_start]
+    ), "the robot hears the operator's start before any chunk of that episode"
     assert robot_actions, "the robot got the chunks of its episodes"
     assert {a.episode_id for a in robot_actions} <= {first.id, second.id}

@@ -11,6 +11,14 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `reactor_sdk.robot.Robot.on_episode(callback)` hears each episode boundary
+  of the session, whoever started or ended the episode: an `Episode` when one
+  starts, with its task, seed and metadata, and an `EpisodeEnded` when one
+  ends. Before, a robot knew only the episodes it started itself, so it could
+  not set the scene for an episode an operator or an evaluation script
+  started. Each boundary is heard once, in order with the actions. The native
+  library adds `reactor_robot_on_episode`. Experimental, as the rest of
+  `reactor_sdk.robot`.
 - `reactor_sdk.robot.Operator.send_command(command, data)` sends the model's
   commands from the operator's own connection, and returns the model's reply,
   or None when it answered with no message. `Operator.commands` lists the
