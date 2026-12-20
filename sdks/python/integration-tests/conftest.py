@@ -14,10 +14,12 @@ own vitest suite.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import struct
 import sys
 import time
+import urllib.request
 import zlib
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -35,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import numpy as np
 import pytest
 
-from reactor_sdk import DEFAULT_API_URL, Reactor
+from reactor_sdk import DEFAULT_API_URL, ConflictError, Reactor
 
 # ── configuration ────────────────────────────────────────────────────────────
 #
@@ -47,6 +49,28 @@ API_URL = os.environ.get("REACTOR_API_URL", DEFAULT_API_URL)
 MODEL_NAME = os.environ.get("REACTOR_MODEL_NAME", "reactor/echo")
 LOCAL = os.environ.get("REACTOR_LOCAL", "").lower() in ("1", "true")
 API_KEY = os.environ.get("INTEGRATION_TESTS_REACTOR_API_KEY")
+# A second local runtime, for the tests that hold two sessions at once: a local
+# runtime serves one session. Unset, those tests skip in local mode.
+SECOND_API_URL = os.environ.get("REACTOR_SECOND_API_URL")
+# Whether the robot tests run against local runtimes serving
+# integration-tests/robot-echo: always in local mode, and, with
+# REACTOR_ROBOT_LOCAL=true, also when the rest of the suite runs against a
+# platform, as the release workflow does: no platform model serves the robot
+# policy to the CI key.
+ROBOT_LOCAL = LOCAL or os.environ.get("REACTOR_ROBOT_LOCAL", "").lower() in ("1", "true")
+# The reference robot policy the robot tests run against, one runtime per
+# variant when ROBOT_LOCAL (integration-tests/robot-echo, started by
+# scripts/local-runtime.sh with ROBOT_RUNTIMES); against a platform, the same
+# API URL as the rest of the suite.
+ROBOT_API_URL = os.environ.get("REACTOR_ROBOT_API_URL", API_URL)
+# The variant with three cameras and a deadline for a late one.
+ROBOT_CAMERAS_API_URL = os.environ.get("REACTOR_ROBOT_CAMERAS_API_URL", API_URL)
+# The variant whose policy runs only inside an episode a client starts.
+ROBOT_EPISODES_API_URL = os.environ.get("REACTOR_ROBOT_EPISODES_API_URL", API_URL)
+# The variant whose observation holds a window of several instants.
+ROBOT_HISTORY_API_URL = os.environ.get("REACTOR_ROBOT_HISTORY_API_URL", API_URL)
+# The variant whose policy waits for the robot's report of each chunk.
+ROBOT_EXECUTED_API_URL = os.environ.get("REACTOR_ROBOT_EXECUTED_API_URL", API_URL)
 
 if not LOCAL and not API_KEY:
     pytest.exit(
@@ -56,7 +80,9 @@ if not LOCAL and not API_KEY:
     )
 
 
-def new_reactor(*, model_name: str = MODEL_NAME, jwt: str | None = None) -> Reactor:
+def new_reactor(
+    *, model_name: str = MODEL_NAME, jwt: str | None = None, api_url: str = API_URL
+) -> Reactor:
     """A `Reactor` configured from this suite's env, not yet connected.
 
     Unlike the JS harness, nothing mints a token up front here by default:
@@ -68,8 +94,8 @@ def new_reactor(*, model_name: str = MODEL_NAME, jwt: str | None = None) -> Reac
     instead.
     """
     if jwt is not None:
-        return Reactor(model_name=model_name, jwt=jwt, api_url=API_URL, local=LOCAL)
-    return Reactor(model_name=model_name, api_key=API_KEY, api_url=API_URL, local=LOCAL)
+        return Reactor(model_name=model_name, jwt=jwt, api_url=api_url, local=LOCAL)
+    return Reactor(model_name=model_name, api_key=API_KEY, api_url=api_url, local=LOCAL)
 
 
 # ── session-creation pacing ──────────────────────────────────────────────────
@@ -91,13 +117,15 @@ _session_create_lock = asyncio.Lock()
 _last_session_create_at = 0.0
 
 
-async def paced_connect(client: Reactor, /, **kwargs: Any) -> None:
-    """`await client.connect(**kwargs)`, paced against every other call to
-    this function in the process — not just other calls on `client` itself.
+async def pace_session_create(api_url: str | None = None) -> None:
+    """Wait for this process's turn to create a session, against every other
+    session creation paced here — for a client that is not a `Reactor`, such
+    as a `reactor_sdk.robot.Robot`, whose own `connect` creates one.
 
-    `reconnect()` deliberately isn't routed through here: it reuses the
-    existing session rather than creating a new one (see its own docstring),
-    so it isn't what the quota this paces against is even counted against.
+    Given the `api_url` of a local runtime the session is for (local mode,
+    or a robot test with ROBOT_LOCAL), also wait until that runtime is free:
+    it serves one session, and refuses another while the one before is still
+    closing.
     """
     global _last_session_create_at
     async with _session_create_lock:
@@ -106,7 +134,58 @@ async def paced_connect(client: Reactor, /, **kwargs: Any) -> None:
         if wait > 0:
             await asyncio.sleep(wait)
         _last_session_create_at = asyncio.get_running_loop().time()
-    await client.connect(**kwargs)
+    if ROBOT_LOCAL and api_url is not None:
+        await _wait_until_free(api_url)
+
+
+async def _wait_until_free(api_url: str) -> None:
+    """Wait until the local runtime at `api_url` reports itself available,
+    as scripts/local-runtime.sh does before a suite starts."""
+
+    def state() -> str | None:
+        try:
+            with urllib.request.urlopen(f"{api_url}/health", timeout=2) as response:
+                return json.load(response).get("state")
+        except (OSError, ValueError):
+            return None
+
+    deadline = asyncio.get_running_loop().time() + _LOCAL_BUSY_TIMEOUT
+    while await asyncio.to_thread(state) != "available":
+        if asyncio.get_running_loop().time() > deadline:
+            raise TimeoutError(f"the local runtime at {api_url} stayed busy")
+        await asyncio.sleep(0.25)
+
+
+async def paced_connect(client: Reactor, /, **kwargs: Any) -> None:
+    """`await client.connect(**kwargs)`, paced against every other call to
+    this function in the process — not just other calls on `client` itself.
+
+    `reconnect()` deliberately isn't routed through here: it reuses the
+    existing session rather than creating a new one (see its own docstring),
+    so it isn't what the quota this paces against is even counted against.
+    """
+    await pace_session_create()
+    if not LOCAL:
+        await client.connect(**kwargs)
+        return
+    # A local runtime serves one session, and refuses a new one with 409 while
+    # the previous one is still closing, or orphaned by a client that went
+    # away without stopping it (close(), a failed test) until its orphan
+    # timeout ends it. Wait that out rather than fail the next test.
+    deadline = asyncio.get_running_loop().time() + _LOCAL_BUSY_TIMEOUT
+    while True:
+        try:
+            await client.connect(**kwargs)
+            return
+        except ConflictError:
+            if asyncio.get_running_loop().time() > deadline:
+                raise
+            await asyncio.sleep(0.5)
+
+
+# How long a local connect waits for the runtime to free up: well past the
+# orphan timeout scripts/local-runtime.sh starts it with.
+_LOCAL_BUSY_TIMEOUT = 30.0
 
 
 @pytest.fixture
@@ -126,8 +205,10 @@ async def reactor_factory() -> AsyncIterator[Callable[..., Reactor]]:
     """
     created: list[Reactor] = []
 
-    def factory(*, model_name: str = MODEL_NAME, jwt: str | None = None) -> Reactor:
-        r = new_reactor(model_name=model_name, jwt=jwt)
+    def factory(
+        *, model_name: str = MODEL_NAME, jwt: str | None = None, api_url: str = API_URL
+    ) -> Reactor:
+        r = new_reactor(model_name=model_name, jwt=jwt, api_url=api_url)
         created.append(r)
         return r
 

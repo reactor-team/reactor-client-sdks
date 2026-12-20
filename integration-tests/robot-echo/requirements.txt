@@ -1,0 +1,5 @@
+# Installed next to the runtime by scripts/local-runtime.sh, in a venv of its
+# own. Keep the reactor-runtime pin equal to reactor.yaml's
+# build.runtime_version. 3.14.0 is the first release with the robot app
+# (reactor_runtime.apps.robot).
+reactor-runtime==3.14.0

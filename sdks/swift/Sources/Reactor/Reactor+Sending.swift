@@ -10,7 +10,12 @@ extension Reactor {
     /// that one value: tracks are synchronised by sharing a capture time, not by
     /// reaching the encoder at the same moment.
     ///
-    /// Unrelated to `time(2)`'s epoch. A UNIX timestamp is not a substitute.
+    /// It counts from the first time the process reads it, starting at about one
+    /// hour, so it does not reveal the device's uptime. Only the difference
+    /// between two readings taken in one process means anything.
+    ///
+    /// Unrelated to `time(2)`'s epoch and to host time: neither a UNIX timestamp
+    /// nor `CACurrentMediaTime()` is a substitute.
     public static func timeMicros() -> Int64 {
         FFI.system.timeMicros()
     }

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 
-from conftest import solid_rgb_frame
+from conftest import LOCAL, solid_rgb_frame
 
 from reactor_sdk import Reactor
 
@@ -45,7 +45,10 @@ async def test_request_clip_and_download_produces_a_playable_file(reactor: React
         await asyncio.sleep(CLIP_SECONDS + 2.0)
 
         clip = await reactor.request_clip(CLIP_SECONDS)
-        assert clip.session_id == reactor.session_id
+        # A local runtime reports one fixed session id but records under an id
+        # of its own, so the two only match against a platform.
+        if not LOCAL:
+            assert clip.session_id == reactor.session_id
         assert clip.playlist_url
 
         data = await reactor.download(clip, ready_timeout=30.0)
@@ -71,7 +74,8 @@ async def test_request_recording_covers_the_whole_session(reactor: Reactor) -> N
 
         clip = await reactor.request_recording()
         assert clip.start_marker == 0.0
-        assert clip.session_id == reactor.session_id
+        if not LOCAL:  # see test_request_clip_and_download_produces_a_playable_file
+            assert clip.session_id == reactor.session_id
 
         data = await reactor.download(clip, ready_timeout=30.0)
     finally:

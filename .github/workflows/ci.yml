@@ -41,6 +41,7 @@ jobs:
       java: ${{ steps.filter.outputs.java }}
       android: ${{ steps.filter.outputs.android }}
       swift: ${{ steps.effective.outputs.swift }}
+      swift_privacy_manifest: ${{ steps.effective.outputs.swift_privacy_manifest }}
       swift_package: ${{ steps.effective.outputs.swift_package }}
     steps:
       - uses: actions/checkout@v7
@@ -98,6 +99,11 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+            # The local runtimes every integration suite connects to: the
+            # model they serve and the script that starts them.
+            integration: &integration
+              - 'integration-tests/**'
+              - 'scripts/local-runtime.sh'
             rust:
               - *shared
               - *core
@@ -107,22 +113,27 @@ jobs:
             python:
               - *shared
               - *core
+              - *integration
               - 'sdks/python/**'
             js:
               - *shared
               - *core
+              - *integration
               - 'sdks/js/**'
             cpp:
               - *shared
               - *core
+              - *integration
               - 'sdks/cpp/**'
             java:
               - *shared
               - *core
+              - *integration
               - 'sdks/java/**'
             android:
               - *shared
               - *core
+              - *integration
               - 'sdks/android/**'
               # Every script the Android jobs actually run. `setup-android-sdk.sh` was the only
               # one listed while it was the only one that existed; a change to the cross-build or
@@ -144,10 +155,17 @@ jobs:
             swift:
               - *shared
               - *core
+              - *integration
               - 'sdks/swift/**'
               - 'Package.swift'
               - 'scripts/swift.sh'
-            # Narrower than `swift` on purpose: this one builds four Rust target
+            # The manifest checker and its tests. Only the `swift` job runs
+            # them, so a change to these two files alone starts that job and
+            # not the integration and simulator jobs that `swift` also gates.
+            swift_privacy_manifest:
+              - 'scripts/check-privacy-manifest.py'
+              - 'scripts/test_check_privacy_manifest.py'
+            # Narrower than `swift` on purpose: this one builds six Rust target
             # triples, each downloading its own prebuilt libwebrtc. It is worth
             # that for a change to packaging or to the library the package
             # carries, and not worth it for a change to the Swift object model.
@@ -163,21 +181,24 @@ jobs:
 
       # Overrides the raw filter results above with `false` when this push is
       # bot-checksum's own commit — see that step's comment. Done once, here,
-      # rather than in each of the four Swift jobs' own `if:` (swift,
-      # swift-package, and both swift-integration-tests jobs all key off
-      # `needs.changes.outputs.swift`/`swift_package`): a job-by-job repeat of
-      # this condition is a fifth place to keep in sync, and Codex review on
-      # the equivalent release-swift.yml check already flagged how easy a
-      # partial version of this guard is to get wrong.
+      # rather than in each of the five Swift jobs' own `if:` (swift,
+      # swift-package, swift-tvos-simulator and both swift-integration-tests
+      # jobs all key off `needs.changes.outputs.swift`/`swift_package`, and
+      # swift off `swift_privacy_manifest` as well): a job-by-job repeat of
+      # this condition is one more place each to keep in sync, and Codex
+      # review on the equivalent release-swift.yml check already flagged how
+      # easy a partial version of this guard is to get wrong.
       - name: Effective swift filters (a bot-checksum-only push never counts)
         id: effective
         run: |
           set -euo pipefail
           if [ "${{ steps.bot-checksum.outputs.skip }}" = "true" ]; then
             echo "swift=false" >> "$GITHUB_OUTPUT"
+            echo "swift_privacy_manifest=false" >> "$GITHUB_OUTPUT"
             echo "swift_package=false" >> "$GITHUB_OUTPUT"
           else
             echo "swift=${{ steps.filter.outputs.swift }}" >> "$GITHUB_OUTPUT"
+            echo "swift_privacy_manifest=${{ steps.filter.outputs.swift_privacy_manifest }}" >> "$GITHUB_OUTPUT"
             echo "swift_package=${{ steps.filter.outputs.swift_package }}" >> "$GITHUB_OUTPUT"
           fi
 
@@ -228,7 +249,7 @@ jobs:
       #
       # Polls instead of failing immediately when the checksum isn't there
       # yet — which it never is on the very first push, since
-      # release-swift.yml's build takes on the order of ten minutes. This
+      # release-swift.yml's build takes a quarter of an hour or more. This
       # is cosmetic, not load-bearing: stage-release's own commit is a new
       # push to this branch, which reruns ci.yml on its own regardless, and
       # that later run is what actually determines whether the PR can
@@ -266,7 +287,7 @@ jobs:
           fi
 
           BRANCH="${{ github.head_ref }}"
-          DEADLINE=$((SECONDS + 1200))   # 20 minutes — build-xcframework alone runs ~10
+          DEADLINE=$((SECONDS + 1800))   # 30 minutes — build-xcframework ran 15 with four targets, and builds six
           while [ "$SECONDS" -lt "$DEADLINE" ]; do
             git fetch origin "$BRANCH"
             if git show "origin/${BRANCH}:Package.swift" \
@@ -355,18 +376,8 @@ jobs:
 
   python-integration-tests:
     name: Python SDK integration tests (real FFI, real model)
-    # No longer chained onto js-integration-tests (see that job's own
-    # comment): each suite self-paces its own session creation to ~86/min,
-    # well under the shared reactor/echo quota (500/min), so running every
-    # binding's integration suite at once no longer needs artificial
-    # serialization to stay under it. Experimental — see js-integration-tests.
     needs: changes
-    # Same fork-PR reasoning as js-integration-tests below: GitHub withholds
-    # repo secrets from a fork's pull_request runs, so
-    # INTEGRATION_TESTS_REACTOR_API_KEY would never be populated there —
-    # skipped rather than failing every external contribution. Still runs
-    # for every same-repo PR and on push.
-    if: github.event_name == 'push' || (needs.changes.outputs.python == 'true' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' || needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -384,12 +395,35 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      # Plus one runtime per variant of integration-tests/robot-echo, the
+      # robot policy the reactor_sdk.robot tests run against.
+      - name: Start the local runtimes
+        env:
+          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
+        run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
-          # A dedicated secret, not the general REACTOR_API_KEY examples use —
-          # this key exists only to run this suite (shared with js-integration-tests).
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          REACTOR_LOCAL: "true"
+          REACTOR_API_URL: http://localhost:18080
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
+          # The robot policy's variants: integration-tests/robot-echo.
+          REACTOR_ROBOT_API_URL: http://localhost:18082
+          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
+          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
+          REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
+          REACTOR_ROBOT_EXECUTED_API_URL: http://localhost:18086
         run: mise run test:python:integration-tests
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
 
   js:
     name: JS SDK + browser binding
@@ -448,41 +482,7 @@ jobs:
   js-integration-tests:
     name: JS SDK integration tests (real browser, real model)
     needs: changes
-    # GitHub withholds repo secrets from a fork's pull_request runs, so a
-    # fork PR could never populate INTEGRATION_TESTS_REACTOR_API_KEY —
-    # skipped there rather than failing every external contribution. Still
-    # runs for every same-repo PR and on push, same as before.
-    if: github.event_name == 'push' || (needs.changes.outputs.js == 'true' && github.event.pull_request.head.repo.full_name == github.repository)
-    # No cross-workflow lock against reactor/echo's shared session-creation
-    # quota (there used to be one — a `reactor-echo-live-session-quota-<sha>`
-    # environment referenced here and by every release-*.yml integration
-    # job for the same commit, which GitHub queues arbitrarily deep instead
-    # of cancelling past a `concurrency:` group's one-running/one-pending
-    # limit. Dropped because it left a permanent, never-cleaned-up
-    # environment per commit for no ongoing benefit — see below).
-    #
-    # Each suite paces its own session creation to ~86/min (see
-    # conftest.py/fixtures.cpp/this suite's own harness), so the worst case —
-    # a push touching crates/** firing ci.yml plus all three release-*.yml
-    # workflows at once, 4 simultaneous same-commit claimants — sums to
-    # ~344/min, comfortably under the 500/min quota (raised from 100, itself
-    # raised from 10). A commit/PR racing an unrelated one is accepted the
-    # same as before: paced_connect()'s own retry-on-429 covers that
-    # residual case.
-    #
-    # EXPERIMENT (REA CI speed review): this used to also feed a js -> python
-    # -> cpp -> swift `needs:` chain inside this one workflow, purely to keep
-    # reactor/echo's live session load down to one suite at a time — a much
-    # stricter constraint than the quota math above actually requires now.
-    # That chain is removed here (python/cpp/swift-integration-tests all now
-    # depend on just `changes`) to see how 4-5 suites hitting reactor/echo
-    # genuinely concurrently behaves in practice. Known risk: reactor/echo
-    # has an unrelated, still-open capacity issue (429 "no available
-    # servers", isolated to echo's model-server pool, not this quota) that
-    # concurrent load could make more visible. If this run trips that a lot
-    # more than the sequential chain did, that is itself the answer and the
-    # chain should come back — the self-pacing math was never the part in
-    # doubt.
+    if: github.event_name == 'push' || needs.changes.outputs.js == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -507,16 +507,29 @@ jobs:
         with:
           path: ~/.cache/.wasm-pack
           key: wasm-pack-binaryen-${{ hashFiles('mise.lock') }}
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # test:js:integration-tests builds wasm + dist/ itself (mise.toml)
       # rather than reusing the `js` job's — same reasoning as
       # release-js.yml's build job: never test something that wasn't built
       # by the exact steps that just ran.
       - name: Integration tests (Playwright, real browser + real model)
         env:
-          # A dedicated secret, not the general REACTOR_API_KEY examples use —
-          # this key exists only to run this suite.
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          REACTOR_LOCAL: "true"
+          REACTOR_API_URL: http://localhost:18080
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
         run: mise run test:js:integration-tests
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: js-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
 
   cpp:
     name: C++ SDK
@@ -582,15 +595,7 @@ jobs:
   java-integration-tests:
     name: Java SDK integration tests (real FFI, real model)
     needs: changes
-    # Same fork-PR reasoning as the other integration jobs: GitHub withholds repo
-    # secrets from a fork's pull_request runs, so INTEGRATION_TESTS_REACTOR_API_KEY
-    # would never be populated there. This suite deliberately *fails* rather than
-    # skips when the key is missing — a required check that goes green because a
-    # secret was absent is worse than one that fails — which means without this
-    # condition every external contribution fails here for a reason that has
-    # nothing to do with the contribution. Skipped for a fork, and still run for
-    # every same-repo PR and on push.
-    if: github.event_name == 'push' || (needs.changes.outputs.java == 'true' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' || needs.changes.outputs.java == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -614,11 +619,26 @@ jobs:
         uses: ./.github/actions/setup-libwebrtc-cxx
       - name: Build libreactor_ffi (what the suite loads)
         run: mise run build:ffi
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # Retries live inside the mise task, not around this step: release-java.yml runs the same
       # task, and a wrapper each caller had to remember is the drift that rule exists to prevent.
       - run: mise run test:java:integration-tests
         env:
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          REACTOR_LOCAL: "true"
+          REACTOR_API_URL: http://localhost:18080
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: java-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
 
   java:
     name: Java SDK (JDK ${{ matrix.jdk }})
@@ -787,15 +807,7 @@ jobs:
   android-integration-tests:
     name: Android SDK integration tests (real FFI, real model)
     needs: [changes, android-native]
-    # Same fork-PR reasoning as every other integration job: GitHub withholds repo secrets from a
-    # fork's pull_request runs, so INTEGRATION_TESTS_REACTOR_API_KEY would never be populated
-    # there. This suite deliberately *fails* rather than skips when the key is missing, which
-    # without this condition means every external contribution fails here for a reason that has
-    # nothing to do with the contribution.
-    if: >-
-      github.event_name == 'push' ||
-      (needs.changes.outputs.android == 'true' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' || needs.changes.outputs.android == 'true'
     # An x86_64 emulator on a hosted x86_64 runner, because that is the one combination GitHub's
     # runners can host: an emulator needs a hypervisor, and only the hosted x86_64 Linux runners
     # expose one (KVM). The hosted Apple Silicon runners are VMs without Hypervisor.framework and
@@ -836,12 +848,20 @@ jobs:
         with:
           name: android-native
           path: sdks/android/reactor-sdk-android/build/reactor-native
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # A 16 KB page-size image on purpose. On an ordinary 4 KB image a misaligned library loads
       # fine and the suite proves nothing; on this one it fails the way an Android 15 device does.
       - name: Run the live suite on an x86_64 emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          REACTOR_LOCAL: "true"
+          REACTOR_API_URL: http://10.0.2.2:18080
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://10.0.2.2:18081
           # The artifact above is this commit's cross-build. Without this the mise task's
           # `depends` would rebuild it here. The script still verifies what it was handed — see
           # its own comment for why this is opt-in rather than "skip if the files are there".
@@ -874,6 +894,13 @@ jobs:
           path: |
             sdks/android/integration-tests/build/reports/androidTests/connected/
             sdks/android/integration-tests/build/outputs/androidTest-results/connected/
+          if-no-files-found: ignore
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
   android-instrumented-tests:
@@ -951,15 +978,8 @@ jobs:
 
   cpp-integration-tests:
     name: C++ SDK integration tests (real FFI, real model)
-    # No longer chained onto python-integration-tests — see
-    # js-integration-tests' comment (the experiment this is part of).
     needs: changes
-    # Same fork-PR reasoning as the other two integration jobs: GitHub
-    # withholds repo secrets from a fork's pull_request runs, so
-    # INTEGRATION_TESTS_REACTOR_API_KEY would never be populated there —
-    # skipped rather than failing every external contribution. Still runs for
-    # every same-repo PR and on push.
-    if: github.event_name == 'push' || (needs.changes.outputs.cpp == 'true' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' || needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1000,26 +1020,30 @@ jobs:
             exit 1
           fi
           echo "CXX=/usr/bin/clang++" >> "$GITHUB_ENV"
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
-          # A dedicated secret, not the general REACTOR_API_KEY examples use —
-          # this key exists only to run this suite (shared with
-          # js-integration-tests/python-integration-tests).
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          REACTOR_LOCAL: "true"
+          REACTOR_API_URL: http://localhost:18080
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
         run: mise run test:cpp:integration-tests
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpp-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
 
   swift-integration-tests:
     name: Swift SDK integration tests (real FFI, real model)
-    # No longer chained onto cpp-integration-tests, and the
-    # reactor-echo-live-session-quota concurrency group that used to serialize
-    # this with swift-integration-tests-ios-simulator is gone too — both were
-    # leftover from before self-pacing (~86/min/suite) made that manual
-    # serialization unnecessary; main dropped the equivalent lock for
-    # js/python/cpp back in PR #149 but this job never got reconciled to
-    # match. See js-integration-tests' comment for the parallelization
-    # experiment this is now part of.
     needs: changes
-    if: github.event_name == 'push' || (needs.changes.outputs.swift == 'true' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' || needs.changes.outputs.swift == 'true'
     runs-on: macos-latest
     env:
       REACTOR_REQUIRE_SWIFT: "1"
@@ -1039,25 +1063,35 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Build libreactor_ffi (the library the tests link)
         run: mise run build:ffi
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       - name: Swift SDK integration tests (real FFI, real model)
         env:
-          # Same dedicated secret js/python/cpp-integration-tests use.
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          REACTOR_LOCAL: "true"
+          REACTOR_API_URL: http://localhost:18080
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
         run: mise run test:swift:integration-tests
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swift-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
 
   swift-integration-tests-ios-simulator:
     name: Swift SDK integration tests (iOS Simulator, real FFI, real model)
-    # No longer chained after swift-integration-tests, and the shared
-    # concurrency group with it is gone too — see that job's own comment.
-    # Runs concurrently with swift-integration-tests itself now, not just
-    # with the other bindings' suites.
     needs: changes
-    if: github.event_name == 'push' || (needs.changes.outputs.swift == 'true' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name == 'push' || needs.changes.outputs.swift == 'true'
     runs-on: macos-latest
     env:
       # Prunes the one target triple this job builds after copying its
       # archive out — cheap insurance on disk, though with only one slice
-      # (see below) it is no longer the 13-GB-across-4-slices concern
+      # (see below) it is no longer the 14-GB-across-six-targets concern
       # swift-package's own job has.
       REACTOR_XCFRAMEWORK_PRUNE: "1"
     steps:
@@ -1067,7 +1101,7 @@ jobs:
           cache-on-failure: true
           cache-key: ${{ hashFiles('mise.lock') }}
           # Its own key, not swift-package's reactor-swift-xcframework-<hash>:
-          # that job builds all 4 slices, this one only 1 (see below) — sharing
+          # that job builds all six targets, this one only 1 (see below) — sharing
           # a key would mean whichever job's cache save runs last overwrites
           # the other's with a mismatched shape.
           cache-shared-key: reactor-swift-xcframework-ios-sim-${{ hashFiles('mise.lock') }}
@@ -1078,17 +1112,25 @@ jobs:
         with:
           version: ${{ env.MISE_VERSION }}
           sha256: ${{ env.MISE_SHA256 }}
+      # The suite connects straight to local runtimes serving
+      # integration-tests/echo (the SDK's local mode); see
+      # integration-tests/README.md. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        run: mise run integration:runtime:start
       # test:swift:integration-tests:ios-simulator depends on
       # build:xcframework:ios-simulator-only (mise.toml), not the full
       # build:xcframework swift-package uses: this suite only ever runs
       # xcodebuild against a Simulator destination (see swift.sh's own
-      # comment on it), so building the macOS and iOS-device slices too —
+      # comment on it), so building the other four slices too —
       # each its own cargo build plus a multi-GB libwebrtc-prebuilt download —
       # would be pure waste here. One line still does build-then-run, same
       # reasoning as swift-package's own single-line job.
       - name: Swift SDK integration tests, iOS Simulator (real FFI, real model)
         env:
-          INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
+          REACTOR_LOCAL: "true"
+          REACTOR_API_URL: http://localhost:18080
+          # For the tests that hold a second session at once.
+          REACTOR_SECOND_API_URL: http://localhost:18081
           # Package.swift's binaryTarget resolves to this archive rather than
           # the dev (REACTOR_SWIFT_DEV) or released shape — the whole point:
           # xcodebuild picks the right slice per destination on its own.
@@ -1096,11 +1138,74 @@ jobs:
           # for a local binaryTarget path and refuses an absolute one outright.
           REACTOR_XCFRAMEWORK: target/xcframework/ReactorFFI.xcframework
         run: mise run test:swift:integration-tests:ios-simulator
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swift-integration-tests-ios-simulator-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
+
+  swift-tvos-simulator:
+    name: Swift SDK unit tests (tvOS Simulator, through Package.swift)
+    needs: changes
+    # swift_package as well as swift: this job links what
+    # scripts/build-swift-xcframework.sh builds, and that script is in the
+    # narrower filter alone.
+    if: >-
+      github.event_name == 'push' ||
+      needs.changes.outputs.swift == 'true' ||
+      needs.changes.outputs.swift_package == 'true'
+    runs-on: macos-latest
+    env:
+      # No xcodebuild is a failure here and not a skip, as in the swift job.
+      REACTOR_REQUIRE_SWIFT: "1"
+      # Each tvOS triple's build tree goes once its archive is copied out, and
+      # the copies go once the framework exists.
+      REACTOR_XCFRAMEWORK_PRUNE: "1"
+      # Seconds xcodebuild searches for the tvOS simulator, in place of its own
+      # minute or so. A hosted runner has taken longer than that to list its
+      # simulators: one run found the simulator after 27 seconds, and the next
+      # gave up after 60 with none listed for any platform. Set here and not
+      # in scripts/swift.sh, so a destination that names nothing on a
+      # contributor's Mac still fails in a minute.
+      SIMULATOR_DESTINATION_TIMEOUT: "300"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-on-failure: true
+          cache-key: ${{ hashFiles('mise.lock') }}
+          # Its own key, for the reason the iOS Simulator job above has one:
+          # this job builds the two tvOS targets and no other.
+          cache-shared-key: reactor-swift-xcframework-tvos-${{ hashFiles('mise.lock') }}
+      - name: Read mise pin
+        shell: bash
+        run: bash .github/scripts/mise-pin.sh >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v4
+        with:
+          version: ${{ env.MISE_VERSION }}
+          sha256: ${{ env.MISE_SHA256 }}
+      # The one place a tvOS slice is linked the way an app links it, and then
+      # run. xcodebuild resolves Package.swift's binary target to the
+      # XCFramework, picks its tvOS simulator slice for the destination, links
+      # the examples and the unit test bundles against it, and runs the unit
+      # suites in a tvOS Simulator. swift-package links that slice with the
+      # linker directly, and the swift job's build:swift:tvos links nothing.
+      #
+      # test:swift:tvos-simulator depends on build:xcframework:tvos-only
+      # (mise.toml), so this one line builds the two tvOS slices and then
+      # tests. No model and no secret: these are the unit suites.
+      - name: Swift SDK unit tests, tvOS Simulator
+        run: mise run test:swift:tvos-simulator
 
   swift:
     name: Swift SDK
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.swift == 'true'
+    if: >-
+      github.event_name == 'push' ||
+      needs.changes.outputs.swift == 'true' ||
+      needs.changes.outputs.swift_privacy_manifest == 'true'
     # The only macOS job in this workflow, and the only place it could run: the
     # SDK targets macOS and iOS, and swift-format comes from the runner's Xcode.
     runs-on: macos-latest
@@ -1148,10 +1253,11 @@ jobs:
       # Libraries only and no link step, so it costs a compile rather than an
       # XCFramework build.
       - run: mise run build:swift:ios
-      # The same for tvOS, and the only tvOS compile in this pipeline: the
-      # XCFramework's tvOS slice is opt-in and no job builds it. Without this
-      # step nothing checks the platform Package.swift declares, its `os(tvOS)`
-      # branches, or the `@available(tvOS, unavailable)` devices.
+      # The same for tvOS, and the only tvOS compile of the Swift sources in
+      # this pipeline: the XCFramework job builds the Rust library for tvOS, not
+      # this code. Without this step nothing checks the platform Package.swift
+      # declares, its `os(tvOS)` branches, or the `@available(tvOS,
+      # unavailable)` devices.
       - run: mise run build:swift:tvos
       - run: mise run test:swift
 
@@ -1161,9 +1267,8 @@ jobs:
     if: github.event_name == 'push' || needs.changes.outputs.swift_package == 'true'
     runs-on: macos-latest
     env:
-      # Keep one target triple's build tree at a time. Four of them come to about
-      # 13 GB — the iOS device triple alone is 8 GB — and a macOS runner has
-      # roughly 14 GB free.
+      # Keep one target triple's build tree at a time. Six of them come to about
+      # 14 GB — an iOS one is 3 GB — and a macOS runner has roughly 14 GB free.
       REACTOR_XCFRAMEWORK_PRUNE: "1"
     steps:
       - uses: actions/checkout@v7
@@ -1171,8 +1276,8 @@ jobs:
         with:
           cache-on-failure: true
           cache-key: ${{ hashFiles('mise.lock') }}
-          # Shared with swift-integration-tests-ios-simulator below: both
-          # cross-compile the full four-slice XCFramework, so pooling this
+          # Shared with release-swift.yml's build-xcframework job: both
+          # cross-compile every target of the XCFramework, so pooling this
           # cache is worth far more here than on the plain macOS-host jobs —
           # see the swift job's own comment on cache-shared-key vs cache-key.
           cache-shared-key: reactor-swift-xcframework-${{ hashFiles('mise.lock') }}
@@ -1187,12 +1292,13 @@ jobs:
       # a separate `mise run build:xcframework` line before it would be a second
       # mise invocation rather than a cache hit — the build task declares no
       # sources/outputs, so mise has no freshness rule to skip it with, and all
-      # four slices (minutes, ~13 GB of build tree) would be built twice.
+      # six targets (minutes, ~14 GB of build tree) would be built twice.
       #
-      # So this one line does both: builds every slice, links an iOS dylib
-      # against exactly the framework list Package.swift declares — the only
-      # thing that catches a framework missing from it, since a static library
-      # links nothing and the failure would otherwise land in a consumer's app —
+      # So this one line does both: builds every slice, links the iOS device
+      # slice and both tvOS slices against exactly the framework list
+      # Package.swift declares — the only thing that catches a framework missing
+      # from it, since a static library links nothing and the failure would
+      # otherwise land in a consumer's app —
       # then consumes the result from a throwaway package, moves the tree, and
       # builds and runs again.
       - run: mise run test:swift:package
@@ -1219,6 +1325,7 @@ jobs:
         swift,
         swift-integration-tests,
         swift-integration-tests-ios-simulator,
+        swift-tvos-simulator,
         swift-package,
       ]
     if: always()
@@ -1247,6 +1354,7 @@ jobs:
                    "${{ needs.swift.result }}" \
                    "${{ needs.swift-integration-tests.result }}" \
                    "${{ needs.swift-integration-tests-ios-simulator.result }}" \
+                   "${{ needs['swift-tvos-simulator'].result }}" \
                    "${{ needs['swift-package'].result }}"; do
             if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
               echo "::error::a required job failed ($r)"; exit 1

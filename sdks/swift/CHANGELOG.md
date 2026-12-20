@@ -7,17 +7,46 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-17
+
 ### Added
 
 - tvOS 17, experimental and receive-only. The package declares tvOS and the
   sources compile for it: `Reactor`, `ReactorVideoView` and `Speaker` are
   available, `Camera` and `Microphone` are marked unavailable on tvOS. The
-  released XCFramework still has no tvOS slice, so an app cannot link the
-  package for an Apple TV from a release yet. `scripts/build-swift-xcframework.sh
-  tvos-only` (or `REACTOR_XCFRAMEWORK_TVOS=1` in a full build) builds an arm64
-  device slice against a tvOS libwebrtc given as `REACTOR_WEBRTC_TVOS_LIB_DIR`,
-  which no reactor-webrtc release publishes yet. There is no simulator slice.
-  Built on reactor-webrtc 0.32.0, the first release that builds for tvOS.
+  XCFramework gains two arm64 slices, one for Apple TV hardware and one for
+  the tvOS simulator on Apple Silicon, so an app links the package for either
+  from this release. Built on reactor-webrtc 0.34.0, which adds a published
+  libwebrtc for tvOS.
+- A privacy manifest. The package ships `PrivacyInfo.xcprivacy`, which declares
+  the two required-reason API categories the SDK's binary uses, File Timestamp
+  (`C617.1`, `3B52.1`) and System Boot Time (`35F9.1`, `8FFB.1`), and the data
+  the SDK collects: Performance Data and Other Diagnostic Data, not linked to
+  the user and not used for tracking. The SDK is a static library, so an app
+  still adds the two API entries to its own manifest; the README has them to
+  copy.
+
+### Changed
+
+- The XCFramework archive grows from 390 MB to about 690 MB with the two tvOS
+  slices. SwiftPM downloads the whole archive whichever platform an app builds
+  for.
+- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.36.0, and its
+  libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p18`,
+  which is built with H.265's RTP packetizer and SDP negotiation.
+- A received audio track now gives every 10 ms block while its remote sends,
+  silence included, so a pause arrives at its true length. Before, all-zero
+  blocks did not arrive: 2 s of silence between two sounds arrived as a few
+  milliseconds. Code that treats each received audio frame as speech must look
+  at the samples. When the remote stops sending, frames stop after about 1 s,
+  as before.
+- `Reactor.timeMicros()` counts from the first time the process reads it,
+  starting at about one hour, instead of from the device's boot. Capture times,
+  and the fields the WebRTC engine derives from the same clock, no longer carry
+  the device's uptime. Only the difference between two readings taken in one
+  process means anything. A capture time taken from host time, such as
+  `CACurrentMediaTime()` or a sample buffer's presentation time, no longer
+  matches the engine's clock: stamp frames from `Reactor.timeMicros()`.
 
 ## [1.8.0] - 2026-11-19
 

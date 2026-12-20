@@ -8,6 +8,8 @@
 //!
 //! Local HTTP runtime endpoints (when `CoordinatorConfig::local = true`):
 //! * `POST   /start_session`         — start session (returns full capabilities immediately)
+//!   with a `session_id` the client mints, the id the runtime stores the
+//!   session's recording and step results under (`/sessions/{id}/steps`)
 //! * `GET    /session`               — read session descriptor (no id)
 //! * `POST   /stop_session`          — stop session
 
@@ -52,6 +54,9 @@ pub struct CoordinatorClient {
     platform: SharedPlatform,
     config: CoordinatorConfig,
     local_session: Mutex<Option<SessionResponse>>,
+    /// The id the newest local session was started under, kept once it stops,
+    /// as its step results are.
+    local_session_key: Mutex<Option<String>>,
 }
 
 impl CoordinatorClient {
@@ -68,6 +73,7 @@ impl CoordinatorClient {
             platform,
             config,
             local_session: Mutex::new(None),
+            local_session_key: Mutex::new(None),
         }
     }
 
@@ -165,8 +171,21 @@ impl CoordinatorClient {
         }
     }
 
+    /// The id a local runtime keeps the newest session this client started
+    /// under: its recording and its step results (`/sessions/{id}/steps`) are
+    /// addressed by it, while transport goes through the runtime's fixed id.
+    /// `None` against the cloud, where both are the session id, and for a
+    /// local session this client joined without starting it.
+    pub fn local_session_key(&self) -> Option<String> {
+        self.local_session_key.lock().unwrap().clone()
+    }
+
     async fn local_start_session(&self) -> Result<SessionResponse, CoreError> {
         let mut body = serde_json::Map::new();
+        // A lowercase UUID, the only id a local runtime records a session
+        // under; it adopts it, so the client can address what it keeps.
+        let key = mint_uuid(self.platform.now_ms());
+        body.insert("session_id".to_string(), Value::String(key.clone()));
         if let Some(extra_args) = &self.config.extra_args {
             body.insert("extra_args".to_string(), extra_args.clone());
         }
@@ -188,6 +207,7 @@ impl CoordinatorClient {
         check_status(&response, "start session")?;
         let session: SessionResponse = response.json()?;
         *self.local_session.lock().unwrap() = Some(session.clone());
+        *self.local_session_key.lock().unwrap() = Some(key);
         Ok(session)
     }
 
@@ -222,6 +242,8 @@ impl CoordinatorClient {
         }
 
         *self.local_session.lock().unwrap() = Some(session.clone());
+        // Another client started it, under an id this one does not know.
+        *self.local_session_key.lock().unwrap() = None;
         Ok(session)
     }
 
@@ -316,6 +338,34 @@ impl CoordinatorClient {
         check_status(&response, "create upload")?;
         response.json()
     }
+}
+
+/// A random lowercase UUID (version 4), from the standard library's random
+/// hash keys, a per-process counter and `now_ms`: unique, not secret.
+fn mint_uuid(now_ms: f64) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static MINTED: AtomicU64 = AtomicU64::new(0);
+    let n = MINTED.fetch_add(1, Ordering::Relaxed);
+    let half = |salt: u64| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(salt);
+        hasher.write_u64(n);
+        hasher.write_u64(now_ms.to_bits());
+        hasher.finish()
+    };
+    let hi = (half(0) & !0xF000) | 0x4000;
+    let lo = (half(1) & 0x3FFF_FFFF_FFFF_FFFF) | 0x8000_0000_0000_0000;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        hi >> 32,
+        (hi >> 16) & 0xFFFF,
+        hi & 0xFFFF,
+        lo >> 48,
+        lo & 0xFFFF_FFFF_FFFF
+    )
 }
 
 /// The error for a session found in a terminal state. It names the state and,
@@ -478,8 +528,9 @@ mod tests {
             .create_session()
             .await
             .unwrap();
-        let (url, body) = only_body(&http);
+        let (url, mut body) = only_body(&http);
         assert!(url.ends_with("/start_session"));
+        body.as_object_mut().unwrap().remove("session_id");
         assert_eq!(
             body,
             serde_json::json!({"extra_args": {"seed": 1}, "generation": "stepped"})
@@ -487,14 +538,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_streamed_local_session_body_is_unchanged() {
+    async fn a_streamed_local_session_sends_only_its_arguments_and_id() {
         let http = Arc::new(BodyHttp::default());
         body_client(http.clone(), true, GenerationMode::Streamed)
             .create_session()
             .await
             .unwrap();
-        let (_, body) = only_body(&http);
+        let (_, mut body) = only_body(&http);
+        body.as_object_mut().unwrap().remove("session_id");
         assert_eq!(body, serde_json::json!({"extra_args": {"seed": 1}}));
+    }
+
+    #[tokio::test]
+    async fn a_local_session_is_started_under_an_id_the_client_minted() {
+        let http = Arc::new(BodyHttp::default());
+        let client = body_client(http.clone(), true, GenerationMode::Streamed);
+        assert!(client.local_session_key().is_none());
+        let session = client.create_session().await.unwrap();
+        let (_, body) = only_body(&http);
+        let key = body["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(client.local_session_key().as_deref(), Some(key.as_str()));
+        // Transport still goes through the id the runtime answers with.
+        assert_eq!(session.session_id, "sess_1");
+        client.terminate_session("sess_1").await.unwrap();
+        assert_eq!(
+            client.local_session_key().as_deref(),
+            Some(key.as_str()),
+            "the key outlives the session, as its step results do"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cloud_session_has_no_local_key() {
+        let http = Arc::new(BodyHttp::default());
+        let client = body_client(http.clone(), false, GenerationMode::Streamed);
+        client.create_session().await.unwrap();
+        assert!(client.local_session_key().is_none());
+        assert!(only_body(&http).1.get("session_id").is_none());
+    }
+
+    #[test]
+    fn a_minted_id_is_a_fresh_lowercase_version_4_uuid() {
+        let a = mint_uuid(1.0);
+        let b = mint_uuid(1.0);
+        assert_ne!(a, b);
+        for id in [&a, &b] {
+            let groups: Vec<&str> = id.split('-').collect();
+            let lengths: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+            assert_eq!(lengths, [8, 4, 4, 4, 12], "{id}");
+            assert!(id
+                .chars()
+                .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c)));
+            assert!(groups[2].starts_with('4'), "{id}");
+            assert!(matches!(&groups[3][..1], "8" | "9" | "a" | "b"), "{id}");
+        }
     }
 
     /// Answers every request with the same session body.

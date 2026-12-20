@@ -58,6 +58,13 @@ TEST_CASE("connect walks disconnected to ready, and the getters agree") {
   // this.
   const std::map<std::string, int> rank = {
       {"disconnected", 0}, {"connecting", 1}, {"waiting", 2}, {"ready", 3}};
+  if (integration::LOCAL) {
+    // paced_connect retried while the local runtime was still busy with the
+    // previous test's session; each refused attempt ends in "disconnected".
+    // Check the attempt that connected.
+    const auto last = std::find(statuses.rbegin(), statuses.rend(), "disconnected");
+    statuses.erase(statuses.begin(), last.base());
+  }
   REQUIRE(statuses.front() == "connecting");
   REQUIRE(statuses.back() == "ready");
   REQUIRE(std::find(statuses.begin(), statuses.end(), "waiting") != statuses.end());
@@ -181,12 +188,22 @@ TEST_CASE("two independent clients on the same model do not cross talk") {
   // Two independent sessions — not adoption (see multi_connection_test.cpp
   // for that) — proving one client's commands don't leak into the other's
   // session.
+  if (integration::LOCAL && integration::SECOND_API_URL.empty()) {
+    SKIP("a local runtime serves one session; set REACTOR_SECOND_API_URL");
+  }
   integration::ReactorFactory factory;
   auto& a = factory.create();
-  auto& b = factory.create();
+  // Locally, the second session needs a runtime of its own.
+  auto& b = integration::LOCAL
+                ? factory.create(std::nullopt, integration::MODEL_NAME, integration::SECOND_API_URL)
+                : factory.create();
   integration::paced_connect(a);
   integration::paced_connect(b);
-  REQUIRE(a.session_id() != b.session_id());
+  // A local runtime reports one fixed session id, so ids are only compared
+  // against a platform, which gives every session its own.
+  if (!integration::LOCAL) {
+    REQUIRE(a.session_id() != b.session_id());
+  }
 
   a.send_command("set_effect", {{"effect", "grayscale"}}).get();
   b.send_command("set_effect", {{"effect", "invert"}}).get();

@@ -38,13 +38,17 @@ extern const std::string API_URL;
 extern const std::string MODEL_NAME;
 extern const bool LOCAL;
 extern const std::string API_KEY;  // empty when LOCAL, required otherwise
+// A second local runtime, for the tests that hold two sessions at once: a local
+// runtime serves one session. Empty unless REACTOR_SECOND_API_URL is set.
+extern const std::string SECOND_API_URL;
 
 /// A `Reactor` configured from this suite's env, not yet connected.
 ///
 /// Pass `jwt` to hand the client an already-minted token instead of letting it
 /// exchange `API_KEY` for one itself.
 reactor::Reactor new_reactor(std::optional<reactor::Jwt> jwt = std::nullopt,
-                             std::string model_name = MODEL_NAME);
+                             std::string model_name = MODEL_NAME,
+                             const std::string& api_url = API_URL);
 
 /// `client.connect(options).get()`, paced against every other call to this
 /// function in the process — not just other calls on `client` itself.
@@ -54,6 +58,10 @@ reactor::Reactor new_reactor(std::optional<reactor::Jwt> jwt = std::nullopt,
 /// client — confirmed against prod while building the Python suite this one
 /// mirrors. Retries once on a transient `RateLimitedError` as a second line of
 /// defense; the pacing gate is the primary one.
+///
+/// Locally, also retries a `ConflictError` for a while: a local runtime serves one
+/// session and refuses a new one while the previous one is closing, or orphaned
+/// by a client that went away without stopping it, until its orphan timeout.
 ///
 /// `reconnect()` deliberately isn't routed through here: it reuses the existing
 /// session rather than creating a new one, so it isn't counted against the
@@ -82,7 +90,8 @@ class ReactorFactory {
 
   /// A new, not-yet-connected client, tracked for teardown.
   reactor::Reactor& create(std::optional<reactor::Jwt> jwt = std::nullopt,
-                           std::string model_name = MODEL_NAME);
+                           std::string model_name = MODEL_NAME,
+                           const std::string& api_url = API_URL);
 
  private:
   std::vector<std::unique_ptr<reactor::Reactor>> created_;

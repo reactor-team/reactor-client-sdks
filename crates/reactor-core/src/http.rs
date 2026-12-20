@@ -157,9 +157,54 @@ pub fn check_status(response: &HttpResponse, context: &str) -> Result<(), CoreEr
     }
 }
 
+/// The scheme and authority of an absolute URL, or `None` when it has no
+/// scheme.
+fn origin(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    Some((scheme, authority))
+}
+
+/// Whether `a` and `b` are both absolute URLs with the same scheme and
+/// authority (host and port). A URL with no scheme shares no origin, so a
+/// caller deciding whether credentials may go to a URL never sends them to
+/// one it cannot place.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    matches!((origin(a), origin(b)), (Some(a), Some(b)) if a == b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origins_match_only_on_the_same_scheme_and_authority() {
+        assert!(same_origin("http://runtime.test/a", "http://runtime.test"));
+        assert!(same_origin(
+            "http://runtime.test?x=1",
+            "http://runtime.test/b"
+        ));
+        // A host that only starts like the other is another host.
+        assert!(!same_origin(
+            "http://runtime.test.evil/a",
+            "http://runtime.test"
+        ));
+        assert!(!same_origin(
+            "http://runtime.test@evil/a",
+            "http://runtime.test"
+        ));
+        assert!(!same_origin(
+            "https://runtime.test/a",
+            "http://runtime.test"
+        ));
+        assert!(!same_origin(
+            "http://runtime.test:81/a",
+            "http://runtime.test"
+        ));
+        // Nothing with no scheme shares an origin, not even with itself.
+        assert!(!same_origin("runtime.test/a", "runtime.test/a"));
+        assert!(!same_origin("/a", "http://runtime.test"));
+    }
 
     fn response(status: u16, headers: &[(&str, &str)]) -> HttpResponse {
         HttpResponse {

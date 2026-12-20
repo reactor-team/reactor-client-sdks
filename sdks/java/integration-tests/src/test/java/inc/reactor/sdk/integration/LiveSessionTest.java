@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -37,10 +38,9 @@ final class LiveSessionTest extends LiveFixture {
         // Its own client, because this is the one test about connecting rather than about
         // something a connected session does.
         List<ConnectionStatus> seen = new CopyOnWriteArrayList<>();
-        try (Reactor reactor = Reactor.open(
-                ReactorOptions.builder(Live.API_URL, Live.MODEL).jwt(Live.jwt()).build())) {
+        try (Reactor reactor = Reactor.open(Live.ownClientOptions().build())) {
             reactor.onStatus(seen::add);
-            reactor.connect().join();
+            Live.connect(reactor);
 
             assertEquals(ConnectionStatus.READY, reactor.status());
             assertTrue(reactor.sessionId().isPresent(), "a connected client has a session id");
@@ -128,7 +128,7 @@ final class LiveSessionTest extends LiveFixture {
         // client disconnected, and on a shared client that turns one slow transport into every
         // later test in the class failing with INVALID_STATE — a cascade that hides whatever the
         // real failure was. Found by watching exactly that happen.
-        try (Reactor reactor = Live.connected(Live.jwt())) {
+        try (Reactor reactor = Live.connected(Live.ownClientOptions())) {
             String session = reactor.sessionId().orElseThrow();
 
             reactor.reconnect().join();
@@ -151,6 +151,7 @@ final class LiveSessionTest extends LiveFixture {
         // rather than proving against a fake, because what the coordinator does with a
         // model-scoped token — and whether the token this SDK asks for is one it accepts — is not
         // something a fake library can answer.
+        Assumptions.assumeFalse(Live.LOCAL, "a local runtime takes no key, so there is nothing to exchange");
         Live.pace();
         try (Reactor reactor = Reactor.open(ReactorOptions.builder(Live.API_URL, Live.MODEL)
                 .apiKey(Live.apiKey())

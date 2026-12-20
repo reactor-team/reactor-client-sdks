@@ -44,7 +44,11 @@ TEST_CASE("request_clip + download produces a playable file") {
   std::this_thread::sleep_for(std::chrono::duration<double>(CLIP_SECONDS + 2.0));
 
   const auto clip = reactor->request_clip(CLIP_SECONDS).get();
-  REQUIRE(clip.session_id() == reactor->session_id());
+  // A local runtime reports one fixed session id but records under an id of
+  // its own, so the two only match against a platform.
+  if (!integration::LOCAL) {
+    REQUIRE(clip.session_id() == reactor->session_id());
+  }
   REQUIRE_FALSE(clip.playlist_url().empty());
 
   const auto path = std::filesystem::temp_directory_path() / "reactor-cpp-integration-clip.mp4";
@@ -80,7 +84,9 @@ TEST_CASE("request_recording covers the whole session") {
 
   const auto clip = reactor->request_recording().get();
   REQUIRE(clip.start_marker() == 0.0);
-  REQUIRE(clip.session_id() == reactor->session_id());
+  if (!integration::LOCAL) {  // see the clip test above
+    REQUIRE(clip.session_id() == reactor->session_id());
+  }
 
   const auto path =
       std::filesystem::temp_directory_path() / "reactor-cpp-integration-recording.mp4";

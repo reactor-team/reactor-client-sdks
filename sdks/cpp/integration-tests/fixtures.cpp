@@ -30,10 +30,12 @@ const std::string API_URL = env_or("REACTOR_API_URL", std::string{reactor::DEFAU
 const std::string MODEL_NAME = env_or("REACTOR_MODEL_NAME", "reactor/echo");
 const bool LOCAL = env_flag("REACTOR_LOCAL");
 const std::string API_KEY = env_or("INTEGRATION_TESTS_REACTOR_API_KEY", "");
+const std::string SECOND_API_URL = env_or("REACTOR_SECOND_API_URL", "");
 
-reactor::Reactor new_reactor(std::optional<reactor::Jwt> jwt, std::string model_name) {
+reactor::Reactor new_reactor(std::optional<reactor::Jwt> jwt, std::string model_name,
+                             const std::string& api_url) {
   reactor::Options options;
-  options.api_url = API_URL;
+  options.api_url = api_url;
   options.local = LOCAL;
 
   if (jwt.has_value()) {
@@ -56,6 +58,9 @@ namespace {
 // RateLimitedError still gets one retry as a second line of defense.
 constexpr auto SESSION_CREATE_INTERVAL = std::chrono::milliseconds(700);
 constexpr int MAX_CONNECT_ATTEMPTS = 3;
+// How long a local connect waits for the runtime to free up: well past the
+// orphan timeout scripts/local-runtime.sh starts it with.
+constexpr auto LOCAL_BUSY_TIMEOUT = std::chrono::seconds(30);
 
 // A process-wide gate, deliberately: the quota it paces against is per API key
 // across the whole suite, not per test.
@@ -77,10 +82,17 @@ void paced_connect(reactor::Reactor& client, const reactor::ConnectOptions& opti
     g_last_connect_at = std::chrono::steady_clock::now();
   }  // released before the real connect(), so other callers only wait for the gate
 
+  const auto busy_deadline = std::chrono::steady_clock::now() + LOCAL_BUSY_TIMEOUT;
   for (int attempt = 1;; ++attempt) {
     try {
       client.connect(options).get();
       return;
+    } catch (const reactor::ConflictError&) {
+      if (!LOCAL || std::chrono::steady_clock::now() >= busy_deadline) {
+        throw;
+      }
+      --attempt;  // waiting for a busy local runtime is not a rate-limit attempt
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
     } catch (const reactor::RateLimitedError& error) {
       if (attempt >= MAX_CONNECT_ATTEMPTS) {
         throw;
@@ -107,9 +119,10 @@ ReactorFactory::~ReactorFactory() {
   // so the order here doesn't matter the way the disconnect order above does.
 }
 
-reactor::Reactor& ReactorFactory::create(std::optional<reactor::Jwt> jwt, std::string model_name) {
-  created_.push_back(
-      std::make_unique<reactor::Reactor>(new_reactor(std::move(jwt), std::move(model_name))));
+reactor::Reactor& ReactorFactory::create(std::optional<reactor::Jwt> jwt, std::string model_name,
+                                         const std::string& api_url) {
+  created_.push_back(std::make_unique<reactor::Reactor>(
+      new_reactor(std::move(jwt), std::move(model_name), api_url)));
   return *created_.back();
 }
 

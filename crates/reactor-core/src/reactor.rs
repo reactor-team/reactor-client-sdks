@@ -8,7 +8,7 @@
 //! acquisition so that two concurrent callers cannot both pass the guard.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::channel::{mpsc, oneshot};
@@ -107,7 +107,8 @@ pub struct ReactorOptions {
     /// [`CoreError::GenerationModeMismatch`] when the runtime does not report
     /// starting in the requested mode, and a stepped one with
     /// [`CoreError::ChunkingRequired`] when the data channel did not negotiate
-    /// chunking.
+    /// chunking. A connection that adopts the session's mode
+    /// ([`ConnectOptions::adopt_session_generation`]) needs no chunking.
     pub generation: GenerationMode,
     /// How long to wait for the transport readiness gate (peer connected +
     /// both channels open) after applying the SDP answer.
@@ -178,7 +179,11 @@ impl ReactorOptions {
 }
 
 /// Per-connect options.
+///
+/// Non-exhaustive, so a field added later breaks no caller: outside this
+/// crate, start from [`ConnectOptions::default`] and set the fields wanted.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ConnectOptions {
     /// Adopt an existing (backend-created) session instead of creating one.
     /// Adopters never terminate the session on disconnect.
@@ -193,6 +198,12 @@ pub struct ConnectOptions {
     /// Override the SDP-answer poll attempt limit for this connection (and the
     /// reconnects that follow it).
     pub max_sdp_attempts: Option<u32>,
+    /// With [`ConnectOptions::session_id`], take the session's generation
+    /// mode as the runtime reports it instead of requiring
+    /// [`ReactorOptions::generation`]: for a client that only observes a
+    /// session another started, whichever way it runs. Sticky for the
+    /// reconnects that follow, like the mode itself.
+    pub adopt_session_generation: bool,
 }
 
 #[derive(Default)]
@@ -297,6 +308,32 @@ fn check_generation(requested: GenerationMode, session: &SessionResponse) -> Res
     }
 }
 
+thread_local! {
+    /// The error events each [`Reactor`] raised on this thread while it held
+    /// its step input locks, keyed by the reactor's address, to dispatch once
+    /// it released them ([`Reactor::deferring_events`]).
+    static DEFERRED_EVENTS: std::cell::RefCell<Vec<(usize, Vec<ReactorEvent>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The generation mode `session` reports, for a connection that adopts it:
+/// no echo is a runtime from before the mode existed, so streamed.
+///
+/// # Errors
+///
+/// [`CoreError::UnsupportedSessionGeneration`] for a mode this client does
+/// not know.
+fn session_generation(session: &SessionResponse) -> Result<GenerationMode, CoreError> {
+    match session.generation() {
+        None => Ok(GenerationMode::Streamed),
+        Some(mode) if mode == GenerationMode::Streamed.as_str() => Ok(GenerationMode::Streamed),
+        Some(mode) if mode == GenerationMode::Stepped.as_str() => Ok(GenerationMode::Stepped),
+        Some(other) => Err(CoreError::UnsupportedSessionGeneration {
+            echoed: other.to_string(),
+        }),
+    }
+}
+
 /// A step [`Reactor::begin_step`] checked, gave its input frames and wrote
 /// to the data channel (or failed to), for [`Reactor::send_step`] to await.
 /// Always hand it to `send_step`: that is what forgets the request once its
@@ -311,6 +348,21 @@ pub struct Reactor {
     platform: SharedPlatform,
     peer: SharedPeer,
     options: ReactorOptions,
+    /// The generation mode of the current connection: [`ReactorOptions::
+    /// generation`] unless the last `connect()` adopted the session's own.
+    /// A lock of its own, so it is read under the state's.
+    generation: Mutex<GenerationMode>,
+    /// Whether the last `connect()` adopted the session's generation mode
+    /// ([`ConnectOptions::adopt_session_generation`]): a client that only
+    /// observes, sends no steps and so needs no data-channel chunking. Sticky
+    /// for the reconnects that follow, like the mode itself.
+    adopted_generation: std::sync::atomic::AtomicBool,
+    /// Held to read by a frame push bound to a connection
+    /// ([`Reactor::push_video_frame_of`], [`Reactor::push_video_frame_timed`])
+    /// for the whole handoff, to the transport or to the next step's inputs,
+    /// and to write while a new connection begins: a push of the connection
+    /// before is through, or refused, before the next one starts.
+    push_gate: RwLock<()>,
     dispatcher: Dispatcher,
     control: ControlCorrelator,
     data: DataCorrelator,
@@ -435,6 +487,9 @@ impl Reactor {
             #[cfg(feature = "webrtc-codecs")]
             input_encoders,
             message_times: MessageTimes::new(),
+            generation: Mutex::new(options.generation),
+            adopted_generation: std::sync::atomic::AtomicBool::new(false),
+            push_gate: RwLock::new(()),
             state: Mutex::new(State {
                 auto_resume_tracks: options.auto_resume_tracks,
                 sdp_max_attempts: options.sdp_poll.max_attempts,
@@ -456,6 +511,21 @@ impl Reactor {
         self.state.lock().unwrap().session_id.clone()
     }
 
+    /// The id the session's step results and recording are addressed by
+    /// (`/sessions/{id}/steps`): the session id, except for a session this
+    /// client started on a local runtime, which keeps them under the id the
+    /// client minted for it while transport goes through the runtime's fixed
+    /// one. Kept once the session ends, as the results are; `None` before any
+    /// session.
+    pub fn results_session_id(&self) -> Option<String> {
+        if self.options.local {
+            if let Some(key) = self.coordinator.local_session_key() {
+                return Some(key);
+            }
+        }
+        self.session_id()
+    }
+
     pub fn capabilities(&self) -> Option<Capabilities> {
         self.state.lock().unwrap().capabilities.clone()
     }
@@ -475,6 +545,28 @@ impl Reactor {
 
     pub fn subscribe(&self) -> futures::channel::mpsc::UnboundedReceiver<ReactorEvent> {
         self.dispatcher.subscribe()
+    }
+
+    /// How many step results the data channel has delivered to an awaiting
+    /// [`Reactor::step`] since the client was created. Read in a
+    /// [`Reactor::subscribe_tapped`] tap, it tells how many results came
+    /// before the event, as the data channel interleaved them with the
+    /// model's messages.
+    ///
+    /// Each result is counted before its step can read it: a step that
+    /// reads this once its result came reads a count that includes it, its
+    /// place among the results while no other step runs at once.
+    pub fn step_results_received(&self) -> u64 {
+        self.data.step_results_received()
+    }
+
+    /// [`Reactor::subscribe`], with `tap` called with each event on the
+    /// thread that dispatches it, before it is queued for the receiver.
+    pub fn subscribe_tapped(
+        &self,
+        tap: crate::events::EventTap,
+    ) -> futures::channel::mpsc::UnboundedReceiver<ReactorEvent> {
+        self.dispatcher.subscribe_tapped(tap)
     }
 
     // ------------------------------------------------------------------
@@ -505,11 +597,15 @@ impl Reactor {
                 state.sdp_max_attempts = attempts;
             }
         }
+        *self.generation.lock().unwrap() = self.options.generation;
+        let adopts =
+            connect_options.adopt_session_generation && connect_options.session_id.is_some();
+        self.adopted_generation
+            .store(adopts, std::sync::atomic::Ordering::Relaxed);
         // Frames timed before this connection belong to no batch of it. Cleared
         // here, at the boundary, not when the reporter task first runs: the host
         // can push frames before that.
-        self.stage_times.begin_connection();
-        self.message_times.begin_connection();
+        self.begin_connection();
         self.dispatcher
             .dispatch(ReactorEvent::StatusChanged(ReactorStatus::Connecting));
 
@@ -545,7 +641,12 @@ impl Reactor {
             .dispatch(ReactorEvent::SessionIdChanged(Some(session_id.clone())));
         self.set_status(ReactorStatus::Waiting);
 
-        let preset_tracks = self.options.preset_tracks.clone();
+        // The offer depends on the generation mode, so a connection that
+        // adopts the session's mode learns it before building one.
+        let adopts = self
+            .adopted_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let preset_tracks = self.options.preset_tracks.clone().filter(|_| !adopts);
         if let Some(preset) = preset_tracks {
             // Parallel path: the caller already knows the model's tracks, so
             // build the SDP offer while the session-ready poll is still in
@@ -591,7 +692,11 @@ impl Reactor {
                 .await?;
         } else {
             let session = self.coordinator.poll_session_ready(&session_id).await?;
-            check_generation(self.options.generation, &session)?;
+            if adopts {
+                *self.generation.lock().unwrap() = session_generation(&session)?;
+            } else {
+                check_generation(self.options.generation, &session)?;
+            }
             let capabilities = session
                 .capabilities
                 .clone()
@@ -661,8 +766,7 @@ impl Reactor {
             sid
         };
         // As in connect(): the previous connection's frames end here.
-        self.stage_times.begin_connection();
-        self.message_times.begin_connection();
+        self.begin_connection();
         self.dispatcher
             .dispatch(ReactorEvent::StatusChanged(ReactorStatus::Connecting));
         self.set_status(ReactorStatus::Waiting);
@@ -748,7 +852,7 @@ impl Reactor {
         preferences: &CodecPreferences,
         local: &LocalStepCodecs,
     ) -> Vec<TrackCapability> {
-        if self.options.generation == GenerationMode::Streamed {
+        if !self.is_stepped() {
             return tracks.to_vec();
         }
         let encoded_inputs = may_encode_step_frames(tracks, preferences, local);
@@ -850,8 +954,10 @@ impl Reactor {
         {
             // A step's inputs and result each ride one data-channel message:
             // without chunking a single camera frame outgrows it, so a stepped
-            // session fails here rather than at its first step.
-            Ok(()) if self.is_stepped() && !self.peer.data_channel_chunked() => {
+            // session fails here rather than at its first step. A client that
+            // adopted the session's mode only observes: it sends no step and
+            // receives no step result, so it needs no chunking.
+            Ok(()) if self.sends_steps() && !self.peer.data_channel_chunked() => {
                 Err(CoreError::ChunkingRequired)
             }
             Ok(()) => Ok(()),
@@ -1525,22 +1631,25 @@ impl Reactor {
     ) -> Result<StepRequest, CoreError> {
         let mut request = self.build_step(state, commands)?;
         // The encoders first, then the push lock: the order a frame being
-        // encoded takes them in, as it hands itself on.
-        self.holding_input_encoders(|| {
-            let _serialized = self.push_lock.lock().unwrap();
-            request.media_input = self.step_inputs.take()?;
-            // The frames belong to this attempt: a send that fails takes them
-            // with it, and their encoded tracks start again at keyframes. What
-            // the channel accepts, it delivers; the SDK resends nothing.
-            let encoded_tracks = StepInputs::encoded_tracks(&request.media_input);
-            let pending = self
-                .data
-                .begin(data_client_message::Payload::RequestStep(request));
-            let sent = self.send_pending("step", &pending);
-            if sent.is_err() {
-                self.step_inputs.request_keyframes(&encoded_tracks);
-            }
-            Ok(StepRequest(sent.map(|()| pending)))
+        // encoded takes them in, as it hands itself on. An error raised while
+        // they are held is dispatched once both are released.
+        self.deferring_events(|| {
+            self.holding_input_encoders(|| {
+                let _serialized = self.push_lock.lock().unwrap();
+                request.media_input = self.step_inputs.take()?;
+                // The frames belong to this attempt: a send that fails takes them
+                // with it, and their encoded tracks start again at keyframes. What
+                // the channel accepts, it delivers; the SDK resends nothing.
+                let encoded_tracks = StepInputs::encoded_tracks(&request.media_input);
+                let pending = self
+                    .data
+                    .begin(data_client_message::Payload::RequestStep(request));
+                let sent = self.send_pending("step", &pending);
+                if sent.is_err() {
+                    self.step_inputs.request_keyframes(&encoded_tracks);
+                }
+                Ok(StepRequest(sent.map(|()| pending)))
+            })
         })
     }
 
@@ -1560,7 +1669,7 @@ impl Reactor {
         state: Value,
         commands: Vec<StepCommand>,
     ) -> Result<RequestStep, CoreError> {
-        if self.options.generation != GenerationMode::Stepped {
+        if !self.is_stepped() {
             return Err(CoreError::InvalidState(
                 "step() needs a session connected with generation: stepped".into(),
             ));
@@ -1642,6 +1751,54 @@ impl Reactor {
             return encoders.hold(f);
         }
         f()
+    }
+
+    /// Run `f`, which takes the step input locks (the input encoders and
+    /// the push lock), with the error events it raises held back and
+    /// dispatched once it returned and released them, in the order raised.
+    ///
+    /// An event tap runs on the dispatching thread, and may call back into
+    /// this reactor, [`Reactor::begin_step`] or a push among others, which
+    /// take those same locks: dispatched while they are held, it would
+    /// deadlock. Nested calls on the same thread dispatch at the outermost.
+    /// A panic in `f` drops what it raised, as the call it came from failed.
+    fn deferring_events<R>(&self, f: impl FnOnce() -> R) -> R {
+        let key = self as *const Self as usize;
+        let outermost = DEFERRED_EVENTS.with(|deferred| {
+            let mut deferred = deferred.borrow_mut();
+            let nested = deferred.iter().any(|(k, _)| *k == key);
+            if !nested {
+                deferred.push((key, Vec::new()));
+            }
+            !nested
+        });
+        if !outermost {
+            return f();
+        }
+        // Leaves this reactor's queue behind however `f` ends.
+        struct Forget(usize);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                DEFERRED_EVENTS.with(|deferred| {
+                    deferred.borrow_mut().retain(|(k, _)| *k != self.0);
+                });
+            }
+        }
+        let forget = Forget(key);
+        let result = f();
+        let events = DEFERRED_EVENTS.with(|deferred| {
+            let mut deferred = deferred.borrow_mut();
+            deferred
+                .iter_mut()
+                .find(|(k, _)| *k == key)
+                .map(|(_, events)| std::mem::take(events))
+                .unwrap_or_default()
+        });
+        drop(forget);
+        for event in events {
+            self.dispatcher.dispatch(event);
+        }
+        result
     }
 
     pub fn ping(&self) -> Result<(), CoreError> {
@@ -1873,6 +2030,52 @@ impl Reactor {
         self.submitted(track_name, started);
     }
 
+    /// Starts the timing of a new connection, once every frame push bound to
+    /// the connection before ([`Reactor::push_video_frame_of`],
+    /// [`Reactor::push_video_frame_timed`]) is through.
+    ///
+    /// The wait has no bound: a push whose handoff never returns holds the
+    /// new connection here, and the wait is synchronous, so cancelling the
+    /// connecting future does not interrupt it.
+    fn begin_connection(&self) {
+        let _gate = self.push_gate.write().unwrap();
+        self.stage_times.begin_connection();
+        self.message_times.begin_connection();
+    }
+
+    /// [`Reactor::push_video_frame_with_metadata_at`], for a frame of the
+    /// connection `connection` ([`Reactor::push_begin`]) only: once a newer
+    /// connection began, the frame is refused rather than sent into it.
+    /// Returns whether the frame was handed on.
+    ///
+    /// The check and the handoff to the transport happen together: a new
+    /// connection waits for a push already past the check to return, so a
+    /// frame of one session never reaches the next.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_video_frame_of(
+        &self,
+        connection: u64,
+        track_name: &str,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        user_data: &[u8],
+        capture_time_us: i64,
+    ) -> bool {
+        let Some(_gate) = self.pushing_on(connection) else {
+            return false;
+        };
+        self.push_video_frame_with_metadata_at(
+            track_name,
+            data,
+            width,
+            height,
+            user_data,
+            capture_time_us,
+        );
+        true
+    }
+
     /// The connection a frame push belongs to, for a host binding to read as
     /// the app hands it a frame and pass to [`Self::push_video_frame_timed`]:
     /// a reconnect during the binding's own work must not move the frame to
@@ -1881,11 +2084,21 @@ impl Reactor {
         self.stage_times.generation()
     }
 
+    /// The push gate, held to read, when `connection` ([`Self::push_begin`])
+    /// is still the current one; `None` once a newer connection began. Hold
+    /// it for the whole handoff: a new connection waits for it.
+    fn pushing_on(&self, connection: u64) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        let gate = self.push_gate.read().unwrap();
+        (self.push_begin() == connection).then_some(gate)
+    }
+
     /// Push a frame the host binding has already spent *binding_ms*
     /// milliseconds on, since the app handed it over: the binding's own copy
     /// or conversion counts toward `submit` too. *generation* is what
     /// [`Self::push_begin`] returned then; a frame whose connection has since
-    /// been replaced is left out of the stats. Tagged with `user_data` when
+    /// been replaced is dropped, stepped or streamed, rather than sent into
+    /// the new connection, as [`Self::push_video_frame_of`] does. Tagged with
+    /// `user_data` when
     /// not empty, and stamped with `capture_time_us` when given, as the other
     /// push methods do.
     #[allow(clippy::too_many_arguments)]
@@ -1900,6 +2113,9 @@ impl Reactor {
         binding_ms: f64,
         generation: u64,
     ) {
+        let Some(_gate) = self.pushing_on(generation) else {
+            return;
+        };
         if self.is_stepped() {
             let metadata = (!user_data.is_empty()).then_some(user_data);
             self.buffer_video_frame(
@@ -1948,7 +2164,9 @@ impl Reactor {
                 return;
             }
             match raw_audio_frame(data, num_channels) {
-                Some(frame) => self.push_step_input(track_name, WireTrackKind::Audio, frame),
+                Some(frame) => self.deferring_events(|| {
+                    self.push_step_input(track_name, WireTrackKind::Audio, frame)
+                }),
                 None => log::warn!(
                     "dropping audio frame for '{track_name}': {} samples do not divide into {num_channels} channels",
                     data.len()
@@ -1960,8 +2178,20 @@ impl Reactor {
             .push_audio_frame(track_name, data, sample_rate, num_channels);
     }
 
+    /// Whether the current connection runs in [`GenerationMode::Stepped`]:
+    /// as [`ReactorOptions::generation`] asked, or as the adopted session
+    /// reported.
     fn is_stepped(&self) -> bool {
-        self.options.generation == GenerationMode::Stepped
+        *self.generation.lock().unwrap() == GenerationMode::Stepped
+    }
+
+    /// Whether the current connection is a stepped one this client steps:
+    /// stepped, and not adopted from a session another client steps.
+    fn sends_steps(&self) -> bool {
+        self.is_stepped()
+            && !self
+                .adopted_generation
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether a pushed input frame goes to the runtime now, in a
@@ -2166,9 +2396,9 @@ impl Reactor {
                 };
                 #[cfg(feature = "webrtc-codecs")]
                 if let Some(encoders) = &self.input_encoders {
-                    return encoders.restart(track_name, push);
+                    return self.deferring_events(|| encoders.restart(track_name, push));
                 }
-                push()
+                self.deferring_events(push)
             }
             None => log::warn!(
                 "dropping encoded video frame for '{track_name}': {} bytes of {encoding:?} at {width}x{height} is not a frame",
@@ -2188,30 +2418,34 @@ impl Reactor {
         metadata: Option<&[u8]>,
         capture_time_us: Option<i64>,
     ) {
-        if !self.takes_step_input(track_name, SessionTrackKind::Video) {
-            return;
-        }
-        #[cfg(feature = "webrtc-codecs")]
-        if self.encode_video_frame(
-            track_name,
-            &PushedPicture {
-                pixels: data,
-                width,
-                height,
-                layout,
-                metadata,
-                capture_time_us,
-            },
-        ) {
-            return;
-        }
-        match raw_video_frame(data, width, height, layout, metadata, capture_time_us) {
-            Some(frame) => self.push_step_input(track_name, WireTrackKind::Video, frame),
-            None => log::warn!(
-                "dropping video frame for '{track_name}': {} bytes is not {width}x{height} {layout:?}",
-                data.len()
-            ),
-        }
+        // Pushed with the step input locks held: an error raised meanwhile
+        // is dispatched once they are released.
+        self.deferring_events(|| {
+            if !self.takes_step_input(track_name, SessionTrackKind::Video) {
+                return;
+            }
+            #[cfg(feature = "webrtc-codecs")]
+            if self.encode_video_frame(
+                track_name,
+                &PushedPicture {
+                    pixels: data,
+                    width,
+                    height,
+                    layout,
+                    metadata,
+                    capture_time_us,
+                },
+            ) {
+                return;
+            }
+            match raw_video_frame(data, width, height, layout, metadata, capture_time_us) {
+                Some(frame) => self.push_step_input(track_name, WireTrackKind::Video, frame),
+                None => log::warn!(
+                    "dropping video frame for '{track_name}': {} bytes is not {width}x{height} {layout:?}",
+                    data.len()
+                ),
+            }
+        })
     }
 
     /// Stepped: encode `picture` as the next frame of `track_name`'s stream and
@@ -2890,7 +3124,17 @@ impl Reactor {
             timestamp_ms: self.platform.now_ms(),
         };
         self.state.lock().unwrap().last_error = Some(error.clone());
-        self.dispatcher.dispatch(ReactorEvent::Error(error));
+        // Held back while this thread holds the step input locks.
+        let key = self as *const Self as usize;
+        let mut event = Some(ReactorEvent::Error(error));
+        DEFERRED_EVENTS.with(|deferred| {
+            if let Some((_, events)) = deferred.borrow_mut().iter_mut().find(|(k, _)| *k == key) {
+                events.extend(event.take());
+            }
+        });
+        if let Some(event) = event {
+            self.dispatcher.dispatch(event);
+        }
     }
 }
 
@@ -4612,6 +4856,21 @@ mod tests {
 
         let current = reactor.push_begin();
         assert!(reactor.stage_times.take_from(current).unwrap().is_empty());
+    }
+
+    /// A push bound to a connection a newer one replaced is refused, and one
+    /// of the current connection goes through.
+    #[test]
+    fn a_push_of_a_connection_that_ended_is_refused() {
+        let reactor = make_reactor();
+        let first = reactor.push_begin();
+        reactor.begin_connection();
+        let second = reactor.push_begin();
+
+        assert!(!reactor.push_video_frame_of(first, "webcam", &[0; 16], 2, 2, &[], 1));
+        assert!(reactor.push_video_frame_of(second, "webcam", &[0; 16], 2, 2, &[], 2));
+        let stages = reactor.stage_times.take_from(second).unwrap();
+        assert_eq!(stages["webcam"][0].frames, 1);
     }
 
     /// A frame timed before `reconnect()` belongs to the old connection, and

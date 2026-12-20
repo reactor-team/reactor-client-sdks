@@ -9,12 +9,112 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `reactor_sdk.robot.Operator.send_command(command, data)` sends the model's
+  commands from the operator's own connection, and returns the model's reply,
+  or None when it answered with no message. `Operator.commands` lists the
+  commands the model's `joined` gives the operator's role, without `join`. A command the role
+  may not send raises the new `CommandNotAllowedError`, and nothing is sent.
+  With these, an operator sets a policy's inputs (`set_<field>`), calls its
+  events and pauses it (`set_policy_enabled`) without a second `Reactor`
+  connection. Experimental, as the rest of `reactor_sdk.robot`.
+
 ### Fixed
 
 - `Track.push_frame` refuses a numpy array of the wrong dtype with a
   `TypeError` instead of sending it. A video array has to be `uint8` and an
   audio array native-order `int16`. Before, float32 PCM went out as twice the
   samples of noise, and a float RGB image in [0, 1] became a black frame.
+
+## [1.17.0] - 2026-12-17
+
+### Changed
+
+- The WebRTC engine moves from reactor-webrtc 0.32.0 to 0.36.0, and its
+  libwebrtc from `webrtc-7907-a5ddff60-p15` to `webrtc-7907-a5ddff60-p18`,
+  which is built with H.265's RTP packetizer and SDP negotiation.
+- A received audio track now gives every 10 ms block while its remote sends,
+  silence included, so a pause arrives at its true length. Before, all-zero
+  blocks did not arrive: 2 s of silence between two sounds arrived as a few
+  milliseconds. Code that treats each received audio frame as speech must look
+  at the samples. When the remote stops sending, frames stop after about 1 s,
+  as before.
+- On macOS, `time_micros()` counts from the first time the process reads it,
+  starting at about one hour, instead of from the machine's boot. Only the
+  difference between two readings taken in one process means anything. A
+  capture time taken from another clock, such as `time.monotonic()`, no longer
+  matches it: stamp frames from `time_micros()`. Linux and Windows are
+  unchanged.
+
+## [1.16.1] - 2026-12-11
+
+### Fixed
+
+- **A robot that plays its chunks itself waited forever on a policy that waits
+  for the robot.** A policy declared with `trigger = "executed"` takes its next
+  observation only once the robot reports the chunk before. `execute` sent that
+  report, but a robot that plays its chunks itself, as a simulator stepping
+  through each chunk or a controller handed the whole chunk does, had no way to
+  send it: against such a policy it got one chunk and then waited. It now
+  reports with `robot.executed(rows)`, the rows it played from the chunk's
+  first row on, once the chunk is done; it returns the chunk's step. A robot
+  whose chunks `execute` plays is refused, as `execute` reports them already.
+  The native library exports it as `reactor_robot_executed`.
+
+## [1.16.0] - 2026-12-10
+
+### Added
+
+- **`reactor_sdk.robot`, the robot SDK. Experimental.** It
+  connects a robot to a robot policy, a model built on reactor-runtime's
+  `ReactorRobotApp`, and needs reactor-runtime 3.14.0 or later. It is
+  experimental: its API, and the wire messages of the models it talks to, may
+  change in a minor release.
+- **Captures with one stamp.** `robot.capture()` reads one stamp from the
+  robot's monotonic clock (`reactor_sdk.robot.now_us()`); the capture's frames and
+  state go out under it, the model pairs them by it, and every `Actions` names
+  the stamp of the capture it answers. `robot.send(capture)` returns a future
+  of that capture's actions, and `robot.send_observation()` sends frames and
+  state in one call.
+- **Streamed and stepped sessions.** `Robot(mode="streamed")`, the default,
+  sends frames as video and the state as `observe` messages; `mode="stepped"`
+  sends each capture as one step request, one in flight and one waiting, and
+  fills a model's history window with the frames of the captures it replaced.
+- **Operators.** A `Robot` joins its session as `robot`. An `Operator` joins
+  it as `operator`, watches the cameras' views (`operator.watch()`), and
+  receives each step's actions joined to the frames of the capture the step
+  observed (`OperatorActions`, each frame a `ViewFrame` with its capture
+  stamp).
+- **Episodes.** `robot.episode(task=..., seed=..., metadata=...)`, and
+  `start_episode()` / `end_episode()` with a `result` (`"success"`,
+  `"failure"` or `"aborted"`) and a `detail`; a chunk of another episode never
+  reaches the robot. `run_episode()` and `run_episodes()` run episodes for an
+  evaluation, up to `max_steps` each, and return an `EpisodeSummary` for each.
+  An `Operator` starts and ends episodes too, hears them with `on_episode()`,
+  and iterates over them with their actions (`operator.episodes()`).
+- **Results.** `robot.episode_steps(id)` reads back what each step of an
+  episode did, and `robot.record_episode(id, path)` copies it to disk, for the
+  `reactor-robot export` command-line tool to turn into a LeRobot dataset or an
+  MCAP file.
+- **`reactor_sdk.robot.Robot` runs the robot's loop.** `robot.camera(name, reader)`
+  and `robot.state(reader)` register what to read, as calls or decorators, and
+  `robot.run()` (or `start()` and `stop()`) ticks at `hz` without drift, one
+  stamp per tick, every reader in parallel within half a period; Ctrl-C stops it.
+  `Robot(model, hz=..., cameras={...}, state=..., on_actions=...)` does it all in
+  one call, and `@robot.on_actions` works as a decorator. A camera with a reader
+  that the model does not declare, or the robot does not publish, fails
+  `connect()` with `UnknownCameraError`. `run_stats` tells what the run did.
+- **`robot.set(**fields)`** sets the model's fields with their `set_<field>`
+  commands at every connect, and at once while connected.
+- **`robot.execute(cb)`** plays each row of a chunk when it is due on the
+  robot's clock and reports the rows played to the model; **`robot.on_hold(cb)`**
+  hears once per hold why the robot has no fresh actions, with
+  `Robot(action_timeout_ms=...)` for how long it waits for a chunk.
+- **A robot reconnects on its own** after losing its session: it holds, retries
+  with a backoff, joins, sets its fields and publishes its cameras again, while
+  its run goes on. `robot.on_connection(cb)` follows each step;
+  `Robot(reconnect=False)` turns it off, and a mapping tunes the backoff.
 
 ## [1.15.0] - 2026-11-19
 

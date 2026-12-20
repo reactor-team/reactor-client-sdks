@@ -37,6 +37,7 @@ val integrationTest =
                 "REACTOR_API_URL",
                 "REACTOR_LOCAL",
                 "REACTOR_MODEL_NAME",
+                "REACTOR_SECOND_API_URL",
                 "CI",
             )
                 .forEach { name -> System.getenv(name)?.let { environment(name, it) } }

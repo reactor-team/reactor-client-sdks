@@ -85,9 +85,12 @@ pub mod codes {
     /// outgrows it.
     pub const DATA_CHANNEL_CHUNKING_REQUIRED: &str = "DATA_CHANNEL_CHUNKING_REQUIRED";
     /// The runtime refused a step — the request or the model turned it down.
-    /// The runtime checks the whole request before it applies any of it, so a
-    /// refused step changed nothing. Lowercase, as the runtime names the
-    /// outcome (its `StepResult.failure_code` `REFUSED`).
+    /// A request that fails the runtime's check changes nothing. When the
+    /// model's `process_input()` turns the step down, the state keys and
+    /// commands the step carried stay applied, and its frames stay buffered on
+    /// the model's input tracks, where the next step can read them. Don't
+    /// resend them. Lowercase, as the runtime names the outcome (its
+    /// `StepResult.failure_code` `REFUSED`).
     pub const STEP_REFUSED: &str = "step_refused";
     /// The session cannot run a step yet: it is not in a running state that
     /// can take one. The step did not run. Lowercase, as [`STEP_REFUSED`].
@@ -271,6 +274,16 @@ pub enum CoreError {
         echoed: Option<String>,
     },
 
+    /// A connection that adopts the session's generation mode
+    /// ([`crate::reactor::ConnectOptions::adopt_session_generation`]) found it
+    /// in `echoed`, a mode this client does not know. It requested no mode, so
+    /// the message names only the one the runtime reported. Same code as
+    /// [`CoreError::GenerationModeMismatch`].
+    #[error(
+        "the runtime runs the session in {echoed} generation, which this client does not support"
+    )]
+    UnsupportedSessionGeneration { echoed: String },
+
     /// A stepped session's data channel did not negotiate chunking: this
     /// client, or the runtime, does not support it.
     #[error(
@@ -279,10 +292,12 @@ pub enum CoreError {
     ChunkingRequired,
 
     /// The runtime refused the step (`step_refused`): the request or the model
-    /// turned it down. The runtime checks a whole request before it applies
-    /// any of it, so a request it refuses changed nothing; `entry` names the
-    /// part at fault (`state.<key>`, `commands[<i>]`, `media_input[<i>]`) when
-    /// one is.
+    /// turned it down. A request that fails the runtime's check changes
+    /// nothing. When the model's `process_input()` turns the step down, the
+    /// state keys and commands the step carried stay applied, and its frames
+    /// stay buffered on the model's input tracks, where the next step can read
+    /// them. Don't resend them. `entry` names the part at fault
+    /// (`state.<key>`, `commands[<i>]`, `media_input[<i>]`) when one is.
     #[error("step refused: {message}")]
     StepRefused {
         message: String,
@@ -392,7 +407,8 @@ impl CoreError {
             // An argument (the preset track list) rejected here before anything
             // built from it was sent — same category as a rejected 4xx.
             CoreError::PresetTracksMismatch { .. } => codes::BAD_REQUEST,
-            CoreError::GenerationModeMismatch { .. } => codes::GENERATION_MODE_MISMATCH,
+            CoreError::GenerationModeMismatch { .. }
+            | CoreError::UnsupportedSessionGeneration { .. } => codes::GENERATION_MODE_MISMATCH,
             CoreError::ChunkingRequired => codes::DATA_CHANNEL_CHUNKING_REQUIRED,
         }
     }

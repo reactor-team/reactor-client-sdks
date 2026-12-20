@@ -35,7 +35,16 @@ struct ConnectionStatsTests {
 
             #expect((second.incomingBitrateBPS ?? 0) > 0, "no incoming bitrate measured")
             #expect((second.outgoingBitrateBPS ?? 0) > 0, "no outgoing bitrate measured")
-            #expect(second.rttMS != nil, "no RTT on the pair carrying the media")
+            // RTT comes from the pair's connectivity checks, not the media, so a
+            // fresh pair can carry media for a while before it has a sample —
+            // seconds on loopback against a local runtime. Wait for one.
+            var measured = second
+            let rttDeadline = ContinuousClock.now + .seconds(10)
+            while measured.rttMS == nil, ContinuousClock.now < rttDeadline {
+                try await Task.sleep(for: .milliseconds(500))
+                measured = try await reactor.stats()
+            }
+            #expect(measured.rttMS != nil, "no RTT on the pair carrying the media")
             #expect(second.candidatePairState == "succeeded")
             #expect(second.candidateType != nil)
             #expect(second.packetsReceived > 0)

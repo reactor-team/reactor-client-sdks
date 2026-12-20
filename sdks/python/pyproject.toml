@@ -1,6 +1,6 @@
 [project]
 name = "reactor-sdk"
-version = "1.15.0"
+version = "1.17.0"
 description = "Reactor client SDK — Python"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,9 +40,13 @@ dev = [
     "numpy",
     "psutil>=6.0",
     "mypy>=2.4",
+    # PyAV (FFmpeg, bundled in its wheels) decodes the videos the robot export
+    # writes in the integration tests, independently of the SDK.
+    "av>=14",
 ]
 
 [tool.hatch.build.targets.wheel]
+# reactor_sdk.robot, the robot SDK, is a subpackage and ships with it.
 packages = ["reactor_sdk"]
 
 # Bundles libreactor_ffi and turns the wheel into a platform wheel. See

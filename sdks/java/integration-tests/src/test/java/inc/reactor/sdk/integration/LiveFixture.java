@@ -30,7 +30,7 @@ abstract class LiveFixture {
 
     @BeforeAll
     void openOneSession() {
-        shared = Live.connected(Live.jwt());
+        shared = Live.connected();
     }
 
     /** How many times this class's session had to be put back. Printed at the end, always. */
@@ -62,7 +62,7 @@ abstract class LiveFixture {
             }
             shared.close();
         }
-        shared = Live.connected(Live.jwt());
+        shared = Live.connected();
     }
 
     /**

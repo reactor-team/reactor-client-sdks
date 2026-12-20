@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from conftest import paced_connect, wait_until
+from conftest import LOCAL, SECOND_API_URL, paced_connect, wait_until
 
 from reactor_sdk import DisconnectedError, Reactor, ReactorStatus
 
@@ -42,6 +42,11 @@ async def test_connect_walks_disconnected_to_ready_and_getters_agree(reactor_fac
     # first/last value, so a status silently skipped or reordered still fails
     # this. Same check as the JS suite's equivalent assertion.
     rank = {"disconnected": 0, "connecting": 1, "waiting": 2, "ready": 3}
+    if LOCAL and "disconnected" in statuses:
+        # paced_connect retried while the local runtime was still busy with
+        # the previous test's session; each refused attempt ends in
+        # "disconnected". Check the attempt that connected.
+        statuses = statuses[len(statuses) - statuses[::-1].index("disconnected") :]
     assert statuses[0] == "connecting"
     assert statuses[-1] == "ready"
     assert "waiting" in statuses
@@ -143,10 +148,16 @@ async def test_two_clients_do_not_cross_talk(reactor_factory) -> None:
     # Two independent sessions on the same model — not adoption (see
     # test_multi_connection.py for that) — proving one client's commands
     # don't leak into the other's session.
+    if LOCAL and not SECOND_API_URL:
+        pytest.skip("a local runtime serves one session; set REACTOR_SECOND_API_URL")
     a = reactor_factory()
-    b = reactor_factory()
+    # Locally, the second session needs a runtime of its own.
+    b = reactor_factory(api_url=SECOND_API_URL) if LOCAL else reactor_factory()
     await asyncio.gather(paced_connect(a), paced_connect(b))
-    assert a.session_id != b.session_id
+    # A local runtime reports one fixed session id, so ids are only compared
+    # against a platform, which gives every session its own.
+    if not LOCAL:
+        assert a.session_id != b.session_id
 
     await a.send_command("set_effect", {"effect": "grayscale"})
     await b.send_command("set_effect", {"effect": "invert"})

@@ -37,7 +37,11 @@ package enum IntegrationConfig {
     /// Same names as `sdks/js/integration-tests/harness/src/config.ts` and
     /// `sdks/python/integration-tests/conftest.py`.
     static let apiURL = value("REACTOR_API_URL") ?? Reactor.defaultAPIURL
-    package static let local = value("REACTOR_LOCAL") == "1"
+    package static let local = ["1", "true"].contains(value("REACTOR_LOCAL")?.lowercased())
+
+    /// How long a local connect waits for the runtime to free up: well past the
+    /// orphan timeout `scripts/local-runtime.sh` starts it with.
+    static let localBusyTimeout: Duration = .seconds(30)
 
     /// A separate key from `REACTOR_API_KEY` (which the examples use): the
     /// integration suite's own quota-bearing key, so a contributor running the
@@ -180,15 +184,26 @@ package func pacedConnect(
     _ reactor: Reactor, sessionID: String? = nil, connectionID: UInt32? = nil
 ) async throws {
     let maxAttempts = 4
-    for attempt in 1...maxAttempts {
+    let busyDeadline = ContinuousClock.now + IntegrationConfig.localBusyTimeout
+    var attempt = 1
+    while true {
         await SessionPacer.shared.waitTurn()
         do {
             try await reactor.connect(sessionID: sessionID, connectionID: connectionID)
             return
         } catch let error as ReactorError
+            where IntegrationConfig.local && error.code == .conflict
+            && ContinuousClock.now < busyDeadline
+        {
+            // A local runtime serves one session and refuses a new one while the
+            // previous one is still closing, or orphaned by a client that went
+            // away without stopping it, until its orphan timeout ends it.
+            try await Task.sleep(for: .milliseconds(500))
+        } catch let error as ReactorError
             where error.code == .rateLimited || error.code == .requestTimeout
         {
             guard attempt < maxAttempts else { throw error }
+            attempt += 1
             let backoff: Duration = error.retryAfterMS.map { .milliseconds($0) } ?? .seconds(2)
             try await Task.sleep(for: backoff)
         }

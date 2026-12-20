@@ -42,7 +42,9 @@
 mod audio_input;
 mod callbacks;
 mod http;
+pub mod operator;
 mod peer;
+pub mod robot;
 mod step;
 
 use std::collections::BTreeMap;
@@ -69,7 +71,29 @@ use reactor_webrtc::AdmMode;
 
 use self::callbacks::{CallbackGate, HostSender, HostThread, Overflow, Quiescence};
 use self::http::ReqwestHttpClient;
+pub use self::operator::{
+    reactor_operator_commands, reactor_operator_connect, reactor_operator_destroy,
+    reactor_operator_end_episode, reactor_operator_on_episode, reactor_operator_send_command,
+    reactor_operator_start_episode, reactor_operator_watch, ReactorOperator,
+};
 use self::peer::ReactorWebRtcPeerTransport;
+pub use self::robot::{
+    reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
+    reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
+    reactor_robot_camera, reactor_robot_capture_begin, reactor_robot_clock_now_us,
+    reactor_robot_connect, reactor_robot_connect_cancel, reactor_robot_connect_free,
+    reactor_robot_connect_wait, reactor_robot_destroy, reactor_robot_end_episode,
+    reactor_robot_episode_record, reactor_robot_episode_run, reactor_robot_episode_steps,
+    reactor_robot_execute, reactor_robot_media_received, reactor_robot_on_actions,
+    reactor_robot_on_connection, reactor_robot_on_hold, reactor_robot_run_stats,
+    reactor_robot_run_wait, reactor_robot_send, reactor_robot_send_pending,
+    reactor_robot_session_id, reactor_robot_set, reactor_robot_set_begin, reactor_robot_set_cancel,
+    reactor_robot_set_free, reactor_robot_set_wait, reactor_robot_start,
+    reactor_robot_start_episode, reactor_robot_state, reactor_robot_stop, ReactorCapture,
+    ReactorEpisodeRun, ReactorPendingOutcome, ReactorRobot, ReactorRobotActionRow,
+    ReactorRobotActions, ReactorRobotConnect, ReactorRobotConnectionEvent, ReactorRobotFrame,
+    ReactorRobotHold, ReactorRobotSet,
+};
 pub use self::step::{
     reactor_step_result_data, reactor_step_result_elapsed, reactor_step_result_error,
     reactor_step_result_file_content_type, reactor_step_result_file_count,
@@ -466,7 +490,7 @@ fn fallback_error_json(message: &str) -> String {
 /// type changed, a return value repurposed. Do **not** bump it when a function is
 /// added: a binding built against the older version calls every function it knows
 /// about exactly as before, so refusing to run would strand it for no reason.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 5;
 
 /// The ABI version, so a binding can refuse a library it was not built for.
 ///
@@ -1428,16 +1452,13 @@ pub unsafe extern "C" fn reactor_connect(
         completion,
         userdata,
         move |r: Arc<Reactor>, tasks: TaskSet| async move {
-            r.connect(ConnectOptions {
-                session_id: sid,
-                connection_id: cid,
-                // The C ABI exposes no per-connect overrides; native hosts
-                // configure both at creation time, so the client's own
-                // defaults stand.
-                auto_resume_tracks: None,
-                max_sdp_attempts: None,
-            })
-            .await?;
+            // The C ABI exposes no per-connect overrides; native hosts
+            // configure them at creation time, so the client's own defaults
+            // stand.
+            let mut options = ConnectOptions::default();
+            options.session_id = sid;
+            options.connection_id = cid;
+            r.connect(options).await?;
             let r2 = r.clone();
             spawn_tracked(&tasks, async move { r2.run_heartbeat().await });
             let r3 = r.clone();
@@ -2378,7 +2399,8 @@ pub extern "C" fn reactor_frame_delivered() {
 /// The connection a frame push belongs to. A binding reads it as the app
 /// hands it a frame, before its own work, and passes it to
 /// [`reactor_push_video_frame_timed`], so a reconnect during that work leaves
-/// the frame with the connection it was pushed on. 0 for a null handle.
+/// the frame with the connection it was pushed on: the frame is dropped
+/// rather than sent into the new connection. 0 for a null handle.
 ///
 /// # Safety
 ///
@@ -2511,6 +2533,11 @@ pub unsafe extern "C" fn reactor_push_step_encoded_video_frame(
 /// encoder at the same moment. It is a wall clock's opposite — no handle, no
 /// state, and unrelated to `time(2)`'s epoch, so a UNIX timestamp is not a
 /// substitute for it.
+///
+/// On Apple platforms it counts from the first time the process reads it,
+/// starting at about one hour, so it does not reveal the device's uptime. On
+/// every platform only the difference between two readings taken in one process
+/// means anything.
 #[no_mangle]
 pub extern "C" fn reactor_time_micros() -> i64 {
     reactor_webrtc::time_micros()

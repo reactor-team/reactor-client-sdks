@@ -4,6 +4,7 @@ members = [
     "crates/reactor-core",
     "crates/reactor-ffi",
     "crates/reactor-wasm",
+    "crates/reactor-robot",
 ]
 resolver = "2"
 
@@ -17,10 +18,21 @@ repository = "https://github.com/reactor-team/reactor-client-sdks"
 reactor-protocol = { path = "crates/reactor-protocol" }
 reactor-core     = { path = "crates/reactor-core" }
 reactor-wasm     = { path = "crates/reactor-wasm" }
+reactor-robot    = { path = "crates/reactor-robot" }
+# 0.34: the prebuilt release gains a libwebrtc for `aarch64-apple-tvos` and
+# one for `aarch64-apple-tvos-sim`, which the XCFramework's two tvOS slices
+# link. Nothing else changes.
+#
+# 0.33: libwebrtc p17, built with H.265's RTP packetizer and SDP negotiation
+# on every platform; no H.265 encoder or decoder comes with it. NVENC encode
+# on NVIDIA GPUs (Linux, opt-in through `with_nvenc`), which nothing here asks
+# for. On tvOS, libwebrtc no longer references a camera API, for which the App
+# Store asked an app for a camera usage description.
+#
 # 0.32: `reactor-webrtc-sys` builds for `aarch64-apple-tvos` (arm64 device,
-# tvOS 17), which the XCFramework's opt-in tvOS slice needs. It publishes no
-# tvOS libwebrtc, so that slice still takes one built locally. libwebrtc p15
-# on the other platforms: a Windows build fix that changes no behavior.
+# tvOS 17). It publishes no tvOS libwebrtc, so the XCFramework's tvOS slice
+# took one built locally. libwebrtc p15 on the other platforms: a Windows
+# build fix that changes no behavior.
 #
 # 0.31.1: a standalone decoder on `Backend::Auto` falls back from NVDEC to
 # software on a stream NVDEC does not take.
@@ -97,13 +109,23 @@ reactor-wasm     = { path = "crates/reactor-wasm" }
 # instant the engine pushed the frame, and the field is named `capture_time_us`
 # for it (reactor-webrtc #64). 0.10 brought the outbound push that accepts a
 # capture time in the first place (#53); 0.11 is additive.
-reactor-webrtc   = "0.32.0"
+#
+# 0.35: on macOS, iOS and tvOS the engine's clock, which `time_micros()` reads,
+# counts from the process's first reading instead of the device's boot, so
+# nothing the engine sends carries the device's uptime. The Swift SDK's privacy
+# manifest declares 35F9.1 on the strength of it (REA-9536, REA-9553).
+#
+# 0.36: a received audio track's sink gets every 10 ms block while its remote
+# sends, silence included, so a pause arrives at its true length (REA-9379).
+reactor-webrtc   = "0.36.0"
 # The sans-I/O framing reactor-webrtc uses for chunked data channels, for the
 # browser, which never links libwebrtc. Released in lockstep with it.
-reactor-webrtc-dc-chunking = "0.32.0"
+reactor-webrtc-dc-chunking = "0.36.0"
 
 serde       = { version = "1",   features = ["derive"] }
-serde_json  = "1"
+# float_roundtrip: JSON text (a capture's state, a stepped step's data) reads
+# back the closest double to each number, as the double it was written from.
+serde_json  = { version = "1", features = ["float_roundtrip"] }
 thiserror   = "2"
 async-trait = "0.1"
 futures     = "0.3"

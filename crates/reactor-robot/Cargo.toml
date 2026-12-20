@@ -1,0 +1,42 @@
+[package]
+name        = "reactor-robot"
+description = "Robot SDK on top of the Reactor client core: stamped captures from a robot, actions back from a policy model"
+version.workspace    = true
+edition.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[features]
+# `reactor-robot export`: an episode's step results as a LeRobot dataset
+# (Parquet, one MP4 per camera) or an MCAP file. Off by default, so neither
+# library reaches libreactor_ffi or the wheels; the command-line tool turns it
+# on through reactor-ffi's own `export` feature.
+export = ["dep:parquet", "dep:mcap"]
+# `sources::realsense`: an Intel RealSense camera's color stream, through
+# librealsense 2.50 or newer, linked as `realsense2`. Off by default, so a
+# build without librealsense installed keeps working; nothing turns it on for
+# libreactor_ffi or the wheels.
+realsense = []
+
+[dependencies]
+futures      = { workspace = true }
+log          = { workspace = true }
+reactor-core = { workspace = true }
+serde_json   = { workspace = true }
+thiserror    = { workspace = true }
+# Without arrow, and uncompressed: the column writer alone.
+parquet      = { version = "57", default-features = false, optional = true }
+# Uncompressed chunks; no zstd or lz4.
+mcap         = { version = "0.24", default-features = false, optional = true }
+
+# The V4L2 source's system calls (`sources::v4l2`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+prost = { workspace = true }
+tokio = { workspace = true }
+
+[[test]]
+name              = "export"
+required-features = ["export"]

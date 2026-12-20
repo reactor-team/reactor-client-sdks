@@ -53,7 +53,7 @@ final class LiveStepCodecsTest {
             client.setCodecPreference(codecs);
             Live.pace();
             try {
-                client.connect().orTimeout(90, TimeUnit.SECONDS).join();
+                Live.connect(client);
             } catch (CompletionException failed) {
                 Throwable cause = failed.getCause();
                 if (cause instanceof GenerationModeMismatchException) {
