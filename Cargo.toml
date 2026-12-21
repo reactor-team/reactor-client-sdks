@@ -3,6 +3,7 @@ members = [
     "crates/reactor-protocol",
     "crates/reactor-core",
     "crates/reactor-ffi",
+    "crates/reactor-ffi-support",
     "crates/reactor-wasm",
     "crates/reactor-robot",
 ]
@@ -18,6 +19,7 @@ repository = "https://github.com/reactor-team/reactor-client-sdks"
 reactor-protocol = { path = "crates/reactor-protocol" }
 reactor-core     = { path = "crates/reactor-core" }
 reactor-wasm     = { path = "crates/reactor-wasm" }
+reactor-ffi-support = { path = "crates/reactor-ffi-support" }
 reactor-robot    = { path = "crates/reactor-robot" }
 # 0.34: the prebuilt release gains a libwebrtc for `aarch64-apple-tvos` and
 # one for `aarch64-apple-tvos-sim`, which the XCFramework's two tvOS slices

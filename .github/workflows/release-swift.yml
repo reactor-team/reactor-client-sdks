@@ -84,6 +84,7 @@ on:
       - "Package.swift"
       - "scripts/build-swift-xcframework.sh"
       - "crates/reactor-ffi/**"
+      - "crates/reactor-ffi-support/**"
       - ".github/workflows/release-swift.yml"
 
   workflow_dispatch:

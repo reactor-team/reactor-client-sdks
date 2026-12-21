@@ -12,11 +12,12 @@ use reactor_robot::{
     CameraFrame, CancelToken, FutureError, ReaderId, RunError, RunHandle, RunStats, SetError,
 };
 
-use crate::callbacks::CallbackGate;
-use crate::runtime;
+use reactor_ffi_support::callbacks::CallbackGate;
+use reactor_ffi_support::error::{fail, Failure};
+use reactor_ffi_support::runtime::runtime;
 
 use super::{
-    fail, invalid, required_str, Failure, ReactorRobot, UserData, REACTOR_PIXEL_FORMAT_RGB8,
+    invalid, required_str, ReactorRobot, UserData, REACTOR_PIXEL_FORMAT_RGB8,
     REACTOR_ROBOT_CANCELLED, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
     REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK, REACTOR_ROBOT_PENDING,
     REACTOR_ROBOT_UNKNOWN_CAMERA,

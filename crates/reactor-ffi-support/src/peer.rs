@@ -126,7 +126,7 @@ fn dc_chunking(max_message_size: u64) -> DcChunking {
 /// `reactor_create_with_adm`, or `REACTOR_WEBRTC_ADM=platform`. That is also what
 /// brings speaker playout back; under Synthetic, decoded audio arrives at `on_audio`
 /// for the host to play.
-pub(crate) fn default_adm_mode() -> AdmMode {
+pub fn default_adm_mode() -> AdmMode {
     adm_mode_from_env(std::env::var("REACTOR_WEBRTC_ADM").ok().as_deref())
 }
 
@@ -430,9 +430,29 @@ pub struct ReactorWebRtcPeerTransport {
 }
 
 impl ReactorWebRtcPeerTransport {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_adm_mode(event_tx: UnboundedSender<PeerEvent>, mode: AdmMode) -> Self {
         Self::with_max_message_size(event_tx, mode, DEFAULT_MAX_MESSAGE_SIZE)
+    }
+
+    /// The factory this transport builds its peer connections and tracks
+    /// with, for a test in another crate that drives a connection by hand.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn factory(&self) -> &PeerConnectionFactory {
+        &self.factory
+    }
+
+    /// Record `track` as the local audio track named `name`, as `prepare`
+    /// does, for a test in another crate that drives a connection by hand.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn insert_local_audio_track(&self, name: &str, track: AudioTrack) {
+        self.state
+            .lock()
+            .unwrap()
+            .local_tracks
+            .insert(name.into(), LocalTrack::Audio(track));
     }
 
     /// A transport whose chunked data channel declares and accepts messages of up
@@ -1063,10 +1083,6 @@ impl PeerTransport for ReactorWebRtcPeerTransport {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "audio_tests.rs"]
-mod audio_tests;
 
 /// The stage durations of a timing frame, from the sender's stamps.
 ///

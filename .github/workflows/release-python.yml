@@ -49,6 +49,7 @@ on:
     paths:
       - "sdks/python/**"
       - "crates/reactor-ffi/**"
+      - "crates/reactor-ffi-support/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release-python.yml"
