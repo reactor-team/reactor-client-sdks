@@ -293,8 +293,13 @@ impl Operator {
     /// or the transport fails. [`OperatorError::Join`] when the model refused
     /// the operator's role or answered it with something this SDK cannot
     /// read, as a model that is no robot policy does. Either way the operator
-    /// is disconnected again.
+    /// is disconnected again. [`OperatorError::Join`] with
+    /// [`JoinError::EmptyRole`] when [`OperatorConfig::role`] is empty, before
+    /// anything is sent; then nothing changes.
     pub async fn connect(&self) -> Result<(), OperatorError> {
+        // A role no model can grant fails here, before the session is asked
+        // for and before anything the operator holds changes.
+        join_role::validate_role(&self.config.role)?;
         // Episodes are numbered per session: a new one starts unheard of.
         self.frames.episodes.reset();
         *self.frames.handed.lock().unwrap() = (0, 0);

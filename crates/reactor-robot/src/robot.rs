@@ -1432,7 +1432,10 @@ impl Robot {
     /// another mode than [`RobotConfig::mode`], when the operating system
     /// cannot start a camera's send thread, or when the robot is already
     /// connected; then nothing changes: the session it holds, and the
-    /// episode running in it, stay as they were. [`RobotError::Join`] when the model refused the robot's
+    /// episode running in it, stay as they were. [`RobotError::Join`] with
+    /// [`JoinError::EmptyRole`] when [`RobotConfig::role`] is empty, before
+    /// anything is sent; then nothing changes either. [`RobotError::Join`]
+    /// when the model refused the robot's
     /// role, gave it without the right to step the policy, or answered it
     /// with something this SDK cannot read, as a model that is no robot
     /// policy does. [`RobotError::UnknownCamera`] when a camera asked for, or
@@ -1482,6 +1485,9 @@ impl Robot {
 
     /// One attempt at connecting; a failed one leaves the robot disconnected.
     async fn connect_once(&self) -> Result<(), RobotError> {
+        // A role no model can grant fails here, before the session is asked
+        // for and before anything the robot holds changes.
+        join_role::validate_role(&self.config.role)?;
         // Refused as the core refuses it, before anything of the session the
         // robot may still hold changes: its running episode above all.
         let status = self.reactor.status();

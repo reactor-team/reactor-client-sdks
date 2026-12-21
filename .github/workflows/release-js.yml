@@ -24,7 +24,11 @@ on:
     branches: [main]
     paths:
       - "sdks/js/**"
-      - "crates/**"
+      # The WebAssembly module and every workspace crate it is built from; see
+      # scripts/check-ci-crate-paths.py.
+      - "crates/reactor-protocol/**"
+      - "crates/reactor-core/**"
+      - "crates/reactor-wasm/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release-js.yml"

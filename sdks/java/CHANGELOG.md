@@ -9,6 +9,14 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The SDK speaks C ABI version 6 of `libreactor_ffi`, up from 5: the robot's
+  and the operator's functions moved out of that library into
+  `libreactor_robot`. The SDK binds none of them, but it refuses a library that
+  reports another version, so a `libreactor_ffi` loaded from another path must
+  be built from the same release.
+
 ## [1.6.0] - 2026-12-17
 
 ### Changed

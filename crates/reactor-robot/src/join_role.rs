@@ -157,6 +157,10 @@ impl Joined {
 /// Why a client could not take its role.
 #[derive(Debug, thiserror::Error)]
 pub enum JoinError {
+    /// The role to join as is the empty string. Checked before the client
+    /// connects, so nothing reaches the session.
+    #[error("the role must not be empty")]
+    EmptyRole,
     /// The model refused `join`, or the request failed: a model that is no
     /// robot policy has no `join` command, and one whose roles do not include
     /// the role asked for refuses it with `unknown_role`.
@@ -219,6 +223,23 @@ pub enum CommandError {
 /// # Errors
 ///
 /// See [`JoinError`].
+/// Refuses a role no model can grant: the empty string.
+///
+/// [`Robot::connect`](crate::Robot::connect) and
+/// [`Operator::connect`](crate::Operator::connect) call it before they
+/// connect, so a client configured with an empty role fails at once, and
+/// sends no `join` with an empty role to the model.
+///
+/// # Errors
+///
+/// [`JoinError::EmptyRole`] when `role` is empty.
+pub fn validate_role(role: &str) -> Result<(), JoinError> {
+    if role.is_empty() {
+        return Err(JoinError::EmptyRole);
+    }
+    Ok(())
+}
+
 pub(crate) async fn join(reactor: &Reactor, role: &str, steps: bool) -> Result<Joined, JoinError> {
     let reply = reactor
         .send_command(JOIN, json!({ "role": role }), None)
@@ -383,6 +404,14 @@ mod tests {
             json!({"role": role, "step": step, "commands": []}),
         )))
         .unwrap()
+    }
+
+    #[test]
+    fn only_the_empty_role_is_refused_before_joining() {
+        assert!(matches!(validate_role(""), Err(JoinError::EmptyRole)));
+        for role in [ROBOT_ROLE, OPERATOR_ROLE, "arm_left", " "] {
+            assert!(validate_role(role).is_ok(), "{role:?}");
+        }
     }
 
     #[test]

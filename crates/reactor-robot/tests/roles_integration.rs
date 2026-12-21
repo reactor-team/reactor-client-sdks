@@ -547,6 +547,41 @@ async fn an_operator_whose_role_steps_the_policy_is_refused_and_names_the_role()
     assert_eq!(operator.reactor().status(), ReactorStatus::Disconnected);
 }
 
+#[tokio::test]
+async fn a_robot_with_an_empty_role_is_refused_before_it_connects() {
+    let (robot, connection) = robot_as(JoinAnswer::Joined, "");
+    let error = within(robot.connect()).await.unwrap_err();
+    assert!(
+        matches!(error, RobotError::Join(JoinError::EmptyRole)),
+        "expected EmptyRole, got {error:?}"
+    );
+    // Refused for good: connect does not retry it.
+    assert!(!error.recoverable());
+    assert_eq!(robot.reactor().status(), ReactorStatus::Disconnected);
+    assert!(robot.joined().is_none());
+    assert!(
+        connection.commands().is_empty(),
+        "no join reaches the model"
+    );
+    assert!(connection.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_operator_with_an_empty_role_is_refused_before_it_connects() {
+    let (operator, connection) = operator_as(JoinAnswer::Joined, "");
+    let error = within(operator.connect()).await.unwrap_err();
+    assert!(
+        matches!(error, OperatorError::Join(JoinError::EmptyRole)),
+        "expected EmptyRole, got {error:?}"
+    );
+    assert_eq!(operator.reactor().status(), ReactorStatus::Disconnected);
+    assert!(operator.joined().is_none());
+    assert!(
+        connection.commands().is_empty(),
+        "no join reaches the model"
+    );
+}
+
 /// Ends the client's transport, as a network that drops does, and waits until
 /// its session is no longer ready.
 async fn lose_transport(client: &Reactor, connection: &Connection) {

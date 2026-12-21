@@ -27,7 +27,14 @@ on:
     branches: [main]
     paths:
       - "sdks/python/**"
-      - "crates/**"
+      # The wheel's two libraries and every workspace crate they are built
+      # from; see scripts/check-ci-crate-paths.py.
+      - "crates/reactor-protocol/**"
+      - "crates/reactor-core/**"
+      - "crates/reactor-ffi-support/**"
+      - "crates/reactor-ffi/**"
+      - "crates/reactor-robot/**"
+      - "crates/reactor-robot-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release-python.yml"

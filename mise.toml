@@ -837,6 +837,13 @@ run = "python3 scripts/check-abi-parity.py"
 description = "[Quality] Verify every SDK declares a class for every error.rs code"
 run = "python3 scripts/check-error-codes-parity.py"
 
+[tasks."lint:ci-paths"]
+description = "[Quality] Verify each workflow's crate path filters match the crates its SDK links"
+# A filter with crates/** runs every SDK's jobs for a robot-only change; one
+# that misses a crate skips the jobs of an SDK the change can break. The script
+# reads the dependency graph from the workspace's Cargo.toml files.
+run = "python3 scripts/check-ci-crate-paths.py"
+
 [tasks."lint:docs-regions"]
 description = "[Quality] Verify the docs region markers in the SDK examples are well formed"
 # The docs site copies code out of the examples by file and region name. A

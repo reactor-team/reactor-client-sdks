@@ -47,6 +47,12 @@ versioning follows [Semantic Versioning](https://semver.org/).
   `REACTOR_ROBOT_LIB` to load `libreactor_robot` from another path, as
   `REACTOR_FFI_LIB` does for `libreactor_ffi`. A local build makes it with
   `cargo build -p reactor-robot-lib --release`.
+- `libreactor_ffi` reports C ABI version 6 (`REACTOR_ABI_VERSION`), up from 5,
+  because the robot's and the operator's functions are no longer in it. The
+  SDK refuses a `libreactor_ffi` that reports another version, so a library
+  loaded with `REACTOR_FFI_LIB` must be built from the same release. A C
+  program that called those functions from `libreactor_ffi` must include
+  `reactor_robot.h` and link `libreactor_robot` instead.
 - `ViewFrame.capture_time_us` is `int | None`: `on_frame` gives None for a
   frame with no stamp. Frames inside `OperatorActions` always have one.
 

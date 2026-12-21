@@ -81,13 +81,18 @@ extern "C" {
  * A macro rather than only prose so a binding can make that comparison without
  * hard-coding a number of its own, which would be a third copy of it.
  *
- * Bump it when an existing declaration below changes: a parameter added or
- * removed, a type changed, a return value repurposed.  Do NOT bump it when a
- * function is added — a binding built against the older version calls everything
+ * Bump it when an existing declaration below changes or is removed: a parameter
+ * added or removed, a type changed, a return value repurposed, a function taken
+ * out.  Do NOT bump it when a function is added — a binding built against the older version calls everything
  * it knows about exactly as before, and refusing to run would strand it for no
  * reason.
  */
-#define REACTOR_ABI_VERSION 5
+/*
+ * 6: the robot's and the operator's functions (reactor_robot_*,
+ *    reactor_operator_*, reactor_capture_*, reactor_episode_run_*) moved out of
+ *    this library into libreactor_robot, declared in reactor_robot.h.
+ */
+#define REACTOR_ABI_VERSION 6
 
 uint32_t reactor_abi_version(void);
 

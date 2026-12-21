@@ -416,11 +416,15 @@ impl Completion {
 /// The version of the C ABI this library exposes, reported by
 /// [`reactor_abi_version`] and stated in prose at the top of `reactor_ffi.h`.
 ///
-/// Bump it when an existing declaration changes — a parameter added or removed, a
-/// type changed, a return value repurposed. Do **not** bump it when a function is
-/// added: a binding built against the older version calls every function it knows
-/// about exactly as before, so refusing to run would strand it for no reason.
-pub const ABI_VERSION: u32 = 5;
+/// Bump it when an existing declaration changes or is removed — a parameter added
+/// or removed, a type changed, a return value repurposed, a function taken out. Do
+/// **not** bump it when a function is added: a binding built against the older
+/// version calls every function it knows about exactly as before, so refusing to
+/// run would strand it for no reason.
+///
+/// 6: the robot's and the operator's functions moved out of this library into
+/// `libreactor_robot` (`reactor_robot.h`).
+pub const ABI_VERSION: u32 = 6;
 
 /// The ABI version, so a binding can refuse a library it was not built for.
 ///
