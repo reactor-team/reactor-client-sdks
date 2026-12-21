@@ -39,12 +39,15 @@ use reactor_robot_ffi::operator::{
 };
 use reactor_robot_ffi::robot::{
     REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
-    REACTOR_ROBOT_OK,
+    REACTOR_ROBOT_OK, REACTOR_ROBOT_PENDING,
 };
 use reactor_robot_ffi::{
-    reactor_operator_commands, reactor_operator_destroy, reactor_operator_on_frame,
-    reactor_operator_send_command, reactor_operator_watch, reactor_robot_free_string,
-    ReactorOperator,
+    reactor_operator_actions_free, reactor_operator_commands, reactor_operator_destroy,
+    reactor_operator_episode_ended, reactor_operator_episode_free, reactor_operator_episode_next,
+    reactor_operator_episodes, reactor_operator_episodes_close, reactor_operator_episodes_free,
+    reactor_operator_episodes_next, reactor_operator_on_frame, reactor_operator_send_command,
+    reactor_operator_watch, reactor_robot_free_string, ReactorOperator, ReactorOperatorEpisode,
+    ReactorOperatorEpisodes,
 };
 use serde_json::{json, Value};
 
@@ -520,5 +523,305 @@ fn a_null_operator_is_refused_by_on_frame() {
             ),
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
+    }
+}
+
+// ── The episode stream ───────────────────────────────────────────────────
+
+fn of_episode(step: u64, episode_id: u64) -> Value {
+    let mut message = actions(step);
+    message["data"]["episode_id"] = json!(episode_id);
+    message
+}
+
+fn started(episode_id: u64) -> Value {
+    json!({"type": "episode_started", "data": {"episode_id": episode_id, "task": "pick"}})
+}
+
+fn ended(episode_id: u64, result: &str) -> Value {
+    json!({"type": "episode_ended", "data": {"episode_id": episode_id, "result": result,
+        "steps": 4, "duration_ms": 80.0}})
+}
+
+unsafe extern "C" fn count_ready(user_data: *mut c_void) {
+    (*(user_data as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+}
+
+/// The next episode of `episodes`, waiting up to five seconds, with its start
+/// as JSON; `None` once the stream ended.
+unsafe fn next_episode(
+    episodes: *mut ReactorOperatorEpisodes,
+) -> Option<(*mut ReactorOperatorEpisode, Value)> {
+    let mut episode: *mut ReactorOperatorEpisode = std::ptr::null_mut();
+    let mut started: *mut c_char = std::ptr::null_mut();
+    let status = reactor_operator_episodes_next(
+        episodes,
+        5_000,
+        &mut episode,
+        &mut started,
+        std::ptr::null_mut(),
+    );
+    assert_eq!(status, REACTOR_ROBOT_OK);
+    if episode.is_null() {
+        assert!(started.is_null());
+        return None;
+    }
+    Some((episode, take_json(started)))
+}
+
+/// The steps of the actions `episode` holds, taking them without waiting,
+/// and whether it ended (`true`) or may still get more (`false`).
+unsafe fn take_steps(episode: *mut ReactorOperatorEpisode) -> (Vec<u64>, bool) {
+    let mut steps = Vec::new();
+    loop {
+        let mut actions: *mut ReactorOperatorActions = std::ptr::null_mut();
+        let mut error: *mut c_char = std::ptr::null_mut();
+        match reactor_operator_episode_next(episode, 0, &mut actions, &mut error) {
+            REACTOR_ROBOT_PENDING => {
+                reactor_robot_free_string(error);
+                return (steps, false);
+            }
+            REACTOR_ROBOT_OK if actions.is_null() => return (steps, true),
+            REACTOR_ROBOT_OK => {
+                steps.push((*actions).actions.step);
+                reactor_operator_actions_free(actions);
+            }
+            status => panic!("episode_next returned {status}"),
+        }
+    }
+}
+
+/// How `episode` ended, as JSON, or null.
+unsafe fn ended_json(episode: *mut ReactorOperatorEpisode) -> Value {
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        reactor_operator_episode_ended(episode, &mut out, std::ptr::null_mut()),
+        REACTOR_ROBOT_OK
+    );
+    if out.is_null() {
+        Value::Null
+    } else {
+        take_json(out)
+    }
+}
+
+#[test]
+fn the_episode_stream_groups_the_actions_of_each_episode_in_order_and_ends_with_the_operator() {
+    let (operator, connection) = joined();
+    let ready = Box::new(AtomicUsize::new(0));
+    let freed_ready = Box::new(AtomicUsize::new(0));
+    unsafe {
+        let mut episodes: *mut ReactorOperatorEpisodes = std::ptr::null_mut();
+        assert_eq!(
+            reactor_operator_episodes(
+                operator,
+                2,
+                Some(count_ready),
+                &*ready as *const AtomicUsize as *mut c_void,
+                &mut episodes,
+                std::ptr::null_mut()
+            ),
+            REACTOR_ROBOT_OK
+        );
+        // A second stream, freed before anything arrives: its ready callback
+        // is never called after free returned 0.
+        let mut freed: *mut ReactorOperatorEpisodes = std::ptr::null_mut();
+        assert_eq!(
+            reactor_operator_episodes(
+                operator,
+                8,
+                Some(count_ready),
+                &*freed_ready as *const AtomicUsize as *mut c_void,
+                &mut freed,
+                std::ptr::null_mut()
+            ),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(reactor_operator_episodes_free(freed), 0);
+        let after_free = freed_ready.load(Ordering::SeqCst);
+
+        connection.broadcast(of_episode(0, 1)); // no start heard: left out
+        connection.broadcast(started(1));
+        for step in 1..=4 {
+            connection.broadcast(of_episode(step, 1)); // holds 2: keeps 3 and 4
+        }
+        connection.broadcast(ended(1, "success"));
+        connection.broadcast(of_episode(5, 1)); // after its end: left out
+        connection.broadcast(started(2));
+        connection.broadcast(of_episode(6, 2));
+        connection.broadcast(started(3)); // closes 2, with no end
+
+        // The stream is fed in order: once episode 3 is handed over, all
+        // before it arrived.
+        let (first, first_start) = next_episode(episodes).expect("episode 1");
+        let (second, _) = next_episode(episodes).expect("episode 2");
+        let (third, _) = next_episode(episodes).expect("episode 3");
+        assert_eq!(
+            first_start,
+            json!({"type": "episode_started", "episode_id": 1, "task": "pick",
+                "seed": null, "metadata": {}})
+        );
+        assert_eq!(take_steps(first), (vec![3, 4], true));
+        assert_eq!(ended_json(first)["result"], json!("success"));
+        assert_eq!(take_steps(second), (vec![6], true));
+        assert_eq!(ended_json(second), Value::Null, "closed by the next start");
+        assert_eq!(take_steps(third), (vec![], false));
+        let mut nothing: *mut ReactorOperatorEpisode = std::ptr::null_mut();
+        let mut error: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            reactor_operator_episodes_next(
+                episodes,
+                0,
+                &mut nothing,
+                std::ptr::null_mut(),
+                &mut error
+            ),
+            REACTOR_ROBOT_PENDING
+        );
+        assert!(nothing.is_null());
+        reactor_robot_free_string(error);
+        assert!(ready.load(Ordering::SeqCst) > 0);
+        assert_eq!(freed_ready.load(Ordering::SeqCst), after_free);
+
+        // Destroying the operator closes episode 3 with no end, and ends the
+        // stream; both stay valid until freed.
+        assert_eq!(reactor_operator_destroy(operator), 0);
+        assert_eq!(take_steps(third), (vec![], true));
+        assert_eq!(ended_json(third), Value::Null);
+        assert!(next_episode(episodes).is_none());
+
+        for episode in [first, second, third] {
+            reactor_operator_episode_free(episode);
+        }
+        assert_eq!(reactor_operator_episodes_free(episodes), 0);
+    }
+}
+
+/// A stream of `operator`'s episodes holding up to `maxsize` actions each,
+/// with no ready callback.
+unsafe fn stream(operator: *mut ReactorOperator, maxsize: usize) -> *mut ReactorOperatorEpisodes {
+    let mut episodes: *mut ReactorOperatorEpisodes = std::ptr::null_mut();
+    assert_eq!(
+        reactor_operator_episodes(
+            operator,
+            maxsize,
+            None,
+            std::ptr::null_mut(),
+            &mut episodes,
+            std::ptr::null_mut()
+        ),
+        REACTOR_ROBOT_OK
+    );
+    episodes
+}
+
+#[test]
+fn closing_the_stream_drops_the_episodes_waiting_and_closes_the_one_running() {
+    let (operator, connection) = joined();
+    unsafe {
+        let episodes = stream(operator, 8);
+        // Made second, so fed second: once it hands an episode over, the
+        // first stream has it too.
+        let witness = stream(operator, 8);
+        connection.broadcast(started(1));
+        connection.broadcast(of_episode(0, 1));
+        connection.broadcast(started(2));
+        let (first, _) = next_episode(episodes).expect("episode 1");
+        for _ in 0..2 {
+            let (episode, _) = next_episode(witness).expect("episodes 1 and 2");
+            reactor_operator_episode_free(episode);
+        }
+
+        reactor_operator_episodes_close(episodes);
+        reactor_operator_episodes_close(episodes); // idempotent
+        connection.broadcast(of_episode(1, 2));
+        connection.broadcast(started(3));
+        let (third, _) = next_episode(witness).expect("episode 3");
+        reactor_operator_episode_free(third);
+
+        assert!(
+            next_episode(episodes).is_none(),
+            "episode 2 waited, and was dropped"
+        );
+        assert_eq!(take_steps(first), (vec![0], true));
+        reactor_operator_episode_free(first);
+        assert_eq!(reactor_operator_episodes_free(episodes), 0);
+        assert_eq!(reactor_operator_episodes_free(witness), 0);
+        assert_eq!(reactor_operator_destroy(operator), 0);
+    }
+}
+
+#[test]
+fn the_episode_stream_entry_points_refuse_null_arguments() {
+    let (operator, _connection) = joined();
+    unsafe {
+        let mut episodes: *mut ReactorOperatorEpisodes = std::ptr::null_mut();
+        let mut error: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            reactor_operator_episodes(
+                operator,
+                0,
+                None,
+                std::ptr::null_mut(),
+                &mut episodes,
+                &mut error
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(take_error(error).contains("maxsize"));
+        assert!(episodes.is_null());
+        assert_eq!(
+            reactor_operator_episodes(
+                std::ptr::null_mut(),
+                1,
+                None,
+                std::ptr::null_mut(),
+                &mut episodes,
+                std::ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_operator_episodes(
+                operator,
+                1,
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        let mut episode: *mut ReactorOperatorEpisode = std::ptr::null_mut();
+        assert_eq!(
+            reactor_operator_episodes_next(
+                std::ptr::null_mut(),
+                0,
+                &mut episode,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        let mut actions: *mut ReactorOperatorActions = std::ptr::null_mut();
+        assert_eq!(
+            reactor_operator_episode_next(
+                std::ptr::null_mut(),
+                0,
+                &mut actions,
+                std::ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        let mut json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            reactor_operator_episode_ended(std::ptr::null_mut(), &mut json, std::ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        reactor_operator_episodes_close(std::ptr::null_mut());
+        assert_eq!(reactor_operator_episodes_free(std::ptr::null_mut()), 0);
+        reactor_operator_episode_free(std::ptr::null_mut());
+        reactor_operator_actions_free(std::ptr::null_mut());
+        assert_eq!(reactor_operator_destroy(operator), 0);
     }
 }

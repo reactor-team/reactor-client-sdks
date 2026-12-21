@@ -52,8 +52,8 @@ use reactor_core::runtime::TokioPlatform;
 use reactor_core::state::ReactorStatus;
 use reactor_robot::{
     ActionRow, Actions, CancelToken, Capture, CaptureError, Clock, ConnectionEvent, EpisodeError,
-    EpisodeStart, EpisodeStep, ExecutedError, FutureError, Hold, Image, Mode, PendingError,
-    ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError, SendError,
+    EpisodeStart, EpisodeStep, EpisodeSummary, ExecutedError, FutureError, Hold, Image, Mode,
+    PendingError, ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError, SendError,
     DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
 };
 
@@ -65,9 +65,14 @@ use reactor_ffi_support::runtime::{runtime, spawn_tracked, TaskSet};
 use reactor_ffi_support::strings::c_string;
 
 mod actions;
+mod episodes;
 mod run;
 
 pub(crate) use actions::ActionsView;
+pub use episodes::{
+    reactor_episodes_run_free, reactor_episodes_run_wait, reactor_robot_episodes_run,
+    ReactorEpisodesRun, ReactorRobotBeforeEachFn,
+};
 use run::RunExit;
 pub use run::{
     reactor_robot_camera, reactor_robot_run_stats, reactor_robot_run_wait, reactor_robot_set,
@@ -1445,6 +1450,18 @@ struct EpisodeSummaryJson<'a> {
     reached_max_steps: bool,
 }
 
+impl<'a> EpisodeSummaryJson<'a> {
+    fn of(summary: &'a EpisodeSummary) -> Self {
+        Self {
+            episode_id: summary.episode.id,
+            result: &summary.result,
+            steps: summary.steps,
+            duration_ms: summary.duration_ms,
+            reached_max_steps: summary.reached_max_steps,
+        }
+    }
+}
+
 /// Prepare to run episode `episode_id` of `robot` until it ends, for at most
 /// `max_steps` steps when it is 0 or more, or with no limit of the robot's
 /// own when it is negative. Nothing is sent until
@@ -1513,14 +1530,8 @@ pub unsafe extern "C" fn reactor_episode_run_wait(
         let result = runtime()
             .block_on(run.robot.run_episode(run.episode_id, run.max_steps))
             .map_err(episode_failure)?;
-        let json = serde_json::to_string(&EpisodeSummaryJson {
-            episode_id: result.episode.id,
-            result: &result.result,
-            steps: result.steps,
-            duration_ms: result.duration_ms,
-            reached_max_steps: result.reached_max_steps,
-        })
-        .expect("an episode result serializes");
+        let json = serde_json::to_string(&EpisodeSummaryJson::of(&result))
+            .expect("an episode result serializes");
         *result_json_out = CString::new(json).expect("JSON has no NUL").into_raw();
         Ok(())
     })();

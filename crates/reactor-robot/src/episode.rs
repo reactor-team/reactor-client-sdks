@@ -309,6 +309,25 @@ pub enum EpisodeError {
     },
 }
 
+/// Why [`Robot::run_episodes`](crate::Robot::run_episodes) stopped before it
+/// ran every episode: the first error, after which no episode runs.
+#[derive(Debug, thiserror::Error)]
+pub enum RunEpisodesError<E> {
+    /// `before_each` failed for episode `index`, which never started.
+    #[error("before_each({index}) failed: {error}")]
+    BeforeEach {
+        /// The episode it was called for, from 0.
+        index: usize,
+        /// What it failed with.
+        error: E,
+    },
+    /// Starting or running an episode failed, as
+    /// [`Robot::start_episode`](crate::Robot::start_episode) or
+    /// [`Robot::run_episode`](crate::Robot::run_episode) fails.
+    #[error(transparent)]
+    Episode(#[from] EpisodeError),
+}
+
 /// How an episode a robot ran turned out: one per episode of
 /// [`Robot::run_episodes`](crate::Robot::run_episodes).
 #[derive(Debug, Clone, PartialEq)]

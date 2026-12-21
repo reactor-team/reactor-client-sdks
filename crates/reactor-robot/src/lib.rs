@@ -141,7 +141,8 @@ pub use clock_offset::{
 pub use config::{Mode, RobotConfig};
 pub use episode::{
     Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
-    EpisodeState, EpisodeSummary, EpisodeTracker, Spawner, EPISODE_ANNOUNCE_TIMEOUT,
+    EpisodeState, EpisodeSummary, EpisodeTracker, RunEpisodesError, Spawner,
+    EPISODE_ANNOUNCE_TIMEOUT,
 };
 pub use execute::{
     due_us, ActionRow, DoneCallback, Executor, Next, Offer, Playback, PlaybackStats, RowCallback,
@@ -152,9 +153,9 @@ pub use hold::{Hold, HoldCallback, HoldMonitor, HoldReason, Holds, DEFAULT_ACTIO
 pub use join::{FrameRing, JoinedActions, DEFAULT_FRAME_WINDOW_US, MAX_RING_FRAMES};
 pub use join_role::{CommandError, JoinError, Joined, OPERATOR_ROLE, ROBOT_ROLE};
 pub use operator::{
-    view_of, EpisodeCallback, FrameCallback, JoinedActionsCallback, Operator, OperatorConfig,
-    OperatorError, ViewFrame, ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE,
-    VIEW_SUFFIX,
+    view_of, EpisodeCallback, EpisodesWaker, FrameCallback, JoinedActionsCallback, Operator,
+    OperatorConfig, OperatorEpisode, OperatorEpisodes, OperatorError, Pulled, ViewFrame,
+    ACTIONS_DELIVERY_QUEUE, FRAME_DELIVERY_BYTES, FRAME_DELIVERY_QUEUE, VIEW_SUFFIX,
 };
 pub use pending::{PendingActions, PendingError};
 pub use reconnect::{

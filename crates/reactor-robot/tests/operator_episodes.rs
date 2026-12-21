@@ -14,6 +14,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
     Actions, CommandError, EpisodeEnd, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
-    JoinedActions, Operator, OperatorConfig, Robot, RobotConfig,
+    JoinedActions, Operator, OperatorConfig, Pulled, Robot, RobotConfig,
 };
 use serde_json::{json, Value};
 
@@ -566,5 +567,94 @@ async fn an_operator_ending_another_episode_than_the_one_running_ends_none() {
         .expect("episode 1 ran");
     assert_eq!(ended.id, 1);
     operator.disconnect().await;
+    robot.disconnect().await;
+}
+
+/// Takes the next item of a stream or an episode, waiting for it on a
+/// blocking thread: it arrives on the operator's actions thread.
+async fn pulled<T: Send + 'static>(
+    take: impl FnOnce(Option<Duration>) -> Pulled<T> + Send + 'static,
+) -> Pulled<T> {
+    tokio::task::spawn_blocking(move || take(Some(Duration::from_secs(5))))
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn episodes_hands_over_each_episode_with_its_actions_and_ends_when_the_operator_drops() {
+    let (model, robot, operator, _, seen) = connected().await;
+    // An episode that runs when the stream is made: the stream never hands it
+    // over, nor its actions.
+    robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    model.broadcast(actions(0, 1));
+    wait_for("the operator to hear episode 1", || {
+        seen.lock().unwrap().len() == 2
+    })
+    .await;
+    let stream = Arc::new(operator.episodes(NonZeroUsize::new(8).unwrap()));
+    model.broadcast(actions(1, 1));
+    operator.end_episode(&EpisodeEnd::new()).await.unwrap();
+    // Made between two episodes: it hears the next start as the first does.
+    let late = Arc::new(operator.episodes(NonZeroUsize::new(8).unwrap()));
+
+    robot
+        .start_episode(&EpisodeStart::new().with_task("pick the cube"))
+        .await
+        .unwrap();
+    model.broadcast(actions(2, 2));
+    model.broadcast(actions(3, 2));
+    operator
+        .end_episode(&EpisodeEnd::new().with_result(EpisodeResult::Success))
+        .await
+        .unwrap();
+    model.broadcast(actions(4, 2)); // after its end: left out
+    operator.start_episode(&EpisodeStart::new()).await.unwrap();
+    model.broadcast(actions(5, 3));
+
+    let s = Arc::clone(&stream);
+    let Pulled::Item(first) = pulled(move |t| s.next(t)).await else {
+        panic!("episode 1 is left out, 2 is handed over");
+    };
+    assert_eq!(first.episode().id, 2);
+    assert_eq!(first.episode().task.as_deref(), Some("pick the cube"));
+    let mut steps = Vec::new();
+    loop {
+        let e = first.clone();
+        match pulled(move |t| e.next(t)).await {
+            Pulled::Item(a) => steps.push(a.actions.step),
+            Pulled::Ended => break,
+            Pulled::Pending => panic!("episode 2 ended"),
+        }
+    }
+    assert_eq!(steps, [2, 3]);
+    assert_eq!(first.ended().map(|e| e.result).as_deref(), Some("success"));
+
+    let s = Arc::clone(&stream);
+    let Pulled::Item(second) = pulled(move |t| s.next(t)).await else {
+        panic!("episode 3 is handed over");
+    };
+    assert_eq!(second.episode().id, 3);
+    let e = second.clone();
+    assert_eq!(
+        pulled(move |t| e.next(t)).await.map(|a| a.actions.step),
+        Pulled::Item(5)
+    );
+    assert_eq!(
+        second.next(Some(Duration::ZERO)).map(|_| ()),
+        Pulled::Pending
+    );
+    let l = Arc::clone(&late);
+    let Pulled::Item(heard_late) = pulled(move |t| l.next(t)).await else {
+        panic!("the late stream hands over episode 2");
+    };
+    assert_eq!(heard_late.episode().id, 2);
+
+    // Dropping the operator closes episode 3 with no end, and ends the stream.
+    drop(operator);
+    let e = second.clone();
+    assert_eq!(pulled(move |t| e.next(t)).await.map(|_| ()), Pulled::Ended);
+    assert_eq!(second.ended(), None);
+    let s = Arc::clone(&stream);
+    assert_eq!(pulled(move |t| s.next(t)).await.map(|_| ()), Pulled::Ended);
     robot.disconnect().await;
 }

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import json
 import threading
 from pathlib import Path
 from typing import Any
@@ -772,6 +773,38 @@ class TestRunEpisodes:
         ]
         assert lib.runs == {}
         assert len(lib.freed_runs) == 3
+        # One run of the library's loop, released.
+        assert lib.episodes_runs == {}
+        assert len(lib.freed_episodes_runs) == 1
+
+    def test_run_episodes_hands_the_loop_its_task_count_and_max_steps(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        seen: list[tuple[Any, ...]] = []
+        wait = lib.reactor_episodes_run_wait
+
+        def record(run: Any, results_out: Any, error_out: Any) -> int:
+            start, count, max_steps, before_each = lib.episodes_runs[run.value]
+            seen.append((json.loads(start), count, max_steps, bool(before_each)))
+            return wait(run, results_out, error_out)
+
+        lib.reactor_episodes_run_wait = record  # type: ignore[method-assign]
+        robot.run_episodes(None, 2)
+        robot.run_episodes("pick", 1, max_steps=5)
+        assert seen == [({}, 2, -1, True), ({"task": "pick"}, 1, 5, True)]
+        assert robot.run_episodes("pick", 0) == []
+        assert len(seen) == 2, "no episode to run: the library is not called"
+
+    def test_the_first_library_error_stops_the_runs_with_its_status(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        called: list[int] = []
+        lib.episode_status = _ffi.ROBOT_NOT_CONNECTED
+        lib.error_message = b"the robot is not connected"
+        with pytest.raises(NotConnectedError, match="not connected"):
+            robot.run_episodes(None, 3, called.append)
+        assert called == [0]
+        assert lib.episodes_runs == {}
 
     def test_an_episode_runs_until_it_ends_with_no_limit_of_the_robots_own(
         self, robot: Robot, lib: FakeRobotLib
@@ -821,15 +854,30 @@ class TestRunEpisodes:
             if index == 1:
                 raise RuntimeError("the scene could not be reset")
 
-        with pytest.raises(RuntimeError, match="reset"):
+        with pytest.raises(RuntimeError, match="reset") as raised:
             robot.run_episodes(None, 3, before_each)
         assert [call for call, _ in lib.episode_calls] == ["start", "run"]
+        # The exception before_each raised, as it raised it.
+        assert type(raised.value) is RuntimeError
+        assert lib.episodes_runs == {}
+
+    def test_a_keyboard_interrupt_in_before_each_stops_the_runs_too(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        def before_each(index: int) -> None:
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            robot.run_episodes(None, 3, before_each)
+        assert lib.episode_calls == []
 
     def test_arguments_out_of_range_are_refused(self, robot: Robot, lib: FakeRobotLib) -> None:
         with pytest.raises(InvalidArgumentError, match="max_steps"):
             robot.start_episode().run(max_steps=-1)
         with pytest.raises(ValueError, match="count"):
             robot.run_episodes(None, -1)
+        with pytest.raises(InvalidArgumentError, match="max_steps"):
+            robot.run_episodes(None, 1, max_steps=-1)
         with pytest.raises(RuntimeError, match="not started by a Robot"):
             reactor_sdk.robot.Episode(id=1, task=None, seed=None, metadata={}).run()
 
@@ -966,6 +1014,23 @@ class TestRealLibrary:
     def test_the_library_exports_every_robot_function(self) -> None:
         assert _ffi.has_robot(_ffi.get_robot_lib())
         assert _ffi.has_robot_executed(_ffi.get_robot_lib())
+
+    def test_the_episode_loop_refuses_null_handles(self) -> None:
+        lib = _ffi.get_robot_lib()
+        assert _ffi.has_robot_episodes_runs(lib)
+
+        run, error = ctypes.c_void_p(), ctypes.c_void_p()
+        status = lib.reactor_robot_episodes_run(
+            None, None, 1, -1, None, None, ctypes.byref(run), ctypes.byref(error)
+        )
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_sdk.robot._robot._check(lib, status, error)
+        assert run.value is None
+        results = ctypes.c_void_p()
+        status = lib.reactor_episodes_run_wait(None, ctypes.byref(results), ctypes.byref(error))
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_sdk.robot._robot._check(lib, status, error)
+        lib.reactor_episodes_run_free(None)
 
     def test_the_clock_never_goes_back(self) -> None:
         readings = [reactor_sdk.robot.now_us() for _ in range(1000)]

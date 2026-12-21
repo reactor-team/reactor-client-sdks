@@ -63,7 +63,7 @@ use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFF
 use crate::config::{Mode, RobotConfig};
 use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeSummary,
-    Spawner,
+    RunEpisodesError, Spawner,
 };
 use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
@@ -1303,18 +1303,20 @@ impl Robot {
     ///
     /// # Errors
     ///
-    /// The first error of [`Robot::start_episode`] or
-    /// [`Robot::run_episode`]; the episodes after it are not run.
-    pub async fn run_episodes(
+    /// The first error of `before_each` ([`RunEpisodesError::BeforeEach`]),
+    /// [`Robot::start_episode`] or [`Robot::run_episode`]
+    /// ([`RunEpisodesError::Episode`]); the episodes after it are not run, and
+    /// the one whose `before_each` failed is never started.
+    pub async fn run_episodes<E>(
         &self,
         start: &EpisodeStart,
         count: usize,
-        mut before_each: impl FnMut(usize),
+        mut before_each: impl FnMut(usize) -> Result<(), E>,
         max_steps: Option<u64>,
-    ) -> Result<Vec<EpisodeSummary>, EpisodeError> {
+    ) -> Result<Vec<EpisodeSummary>, RunEpisodesError<E>> {
         let mut results = Vec::with_capacity(count);
         for index in 0..count {
-            before_each(index);
+            before_each(index).map_err(|error| RunEpisodesError::BeforeEach { index, error })?;
             let episode = self.start_episode(start).await?;
             results.push(self.run_episode(episode.id, max_steps).await?);
         }

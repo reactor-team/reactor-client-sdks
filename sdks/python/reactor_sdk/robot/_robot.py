@@ -1687,13 +1687,82 @@ class Robot:
         """
         if count < 0:
             raise ValueError(f"run_episodes(): count must be 0 or more, got {count}")
-        results: list[EpisodeSummary] = []
-        for index in range(count):
-            if before_each is not None:
-                before_each(index)
-            episode = self.start_episode(task=task)
-            results.append(self.run_episode(episode, max_steps))
-        return results
+        if count == 0:
+            return []
+        if not _ffi.has_robot_episodes_runs(self._lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                "run_episodes() needs a newer libreactor_robot than the one loaded",
+            )
+        if max_steps is not None and max_steps < 0:
+            raise InvalidArgumentError(
+                _ffi.ROBOT_INVALID_ARGUMENT, f"max_steps must be 0 or more, got {max_steps}"
+            )
+        # The loop runs in the library; before_each runs on this thread, inside
+        # the wait. What it raises stops the loop, and is raised here as is.
+        raised: list[BaseException] = []
+
+        def call(index: int, _error_out: Any, _user_data: Any) -> int:
+            try:
+                if before_each is not None:
+                    before_each(index)
+                return 0
+            except BaseException as error:
+                raised.append(error)
+                return 1
+
+        trampoline = _ffi.ROBOT_BEFORE_EACH_FN(call)
+        start = json.dumps({} if task is None else {"task": task}).encode()
+        lib = self._lib
+        run = ctypes.c_void_p()
+        error = ctypes.c_void_p()
+        with self._lock:
+            handle = self._require_handle("run_episodes()")
+            status = lib.reactor_robot_episodes_run(
+                ctypes.c_void_p(handle),
+                start,
+                count,
+                ctypes.c_int64(-1 if max_steps is None else max_steps),
+                trampoline,
+                None,
+                ctypes.byref(run),
+                ctypes.byref(error),
+            )
+        _check(lib, status, error)
+        # Waited on without the lock, as run_episode does: the run holds the
+        # robot on its own, and close() from another thread ends the wait.
+        results = ctypes.c_void_p()
+        try:
+            status = lib.reactor_episodes_run_wait(
+                ctypes.c_void_p(run.value), ctypes.byref(results), ctypes.byref(error)
+            )
+        finally:
+            lib.reactor_episodes_run_free(ctypes.c_void_p(run.value))
+        if raised:
+            if error.value:
+                lib.reactor_robot_free_string(error)
+            raise raised[0]
+        _check(lib, status, error)
+        try:
+            raw = json.loads(ctypes.string_at(results.value).decode())
+        finally:
+            lib.reactor_robot_free_string(results)
+        return [
+            EpisodeSummary(
+                episode=Episode(
+                    id=int(summary["episode_id"]),
+                    task=task,
+                    seed=None,
+                    metadata={},
+                    _robot=self,
+                ),
+                result=str(summary["result"]),
+                steps=int(summary["steps"]),
+                duration_ms=float(summary["duration_ms"]),
+                reached_max_steps=bool(summary["reached_max_steps"]),
+            )
+            for summary in raw
+        ]
 
     def end_episode(self, episode: Episode | int, *, aborted: bool = False) -> bool:
         """End `episode`, as aborted when the attempt was given up, if it

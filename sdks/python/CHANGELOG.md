@@ -55,6 +55,19 @@ versioning follows [Semantic Versioning](https://semver.org/).
   `reactor_robot.h` and link `libreactor_robot` instead.
 - `ViewFrame.capture_time_us` is `int | None`: `on_frame` gives None for a
   frame with no stamp. Frames inside `OperatorActions` always have one.
+- `Operator.episodes()` and `Robot.run_episodes()` run in `libreactor_robot`,
+  so every binding gets the same rules. `episodes()` takes the episodes and
+  their actions from the library's stream (`reactor_operator_episodes`),
+  which groups the actions of each episode, holds up to `maxsize` of them,
+  drops the oldest when full, and closes an episode at its end, at the next
+  start or when the stream or the operator closes. `run_episodes()` runs its
+  loop in the library (`reactor_robot_episodes_run`) and calls `before_each`
+  on the caller's thread; what `before_each` raises stops the loop and is
+  raised as before. The signatures and the results do not change. A negative
+  `max_steps` is now refused before the first `before_each`, not after the
+  first episode started; and `close()` from another thread between two
+  episodes raises `NotConnectedError`, as it already did during one, instead
+  of `RuntimeError`.
 
 ### Fixed
 

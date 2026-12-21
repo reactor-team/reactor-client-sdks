@@ -1426,3 +1426,331 @@ fn the_episode_callback_hears_each_boundary_another_client_sends_once() {
         assert_eq!(reactor_robot_destroy(robot), 0);
     }
 }
+
+// ── Episodes in a row ────────────────────────────────────────────────────
+
+use reactor_robot_ffi::{
+    reactor_episodes_run_free, reactor_episodes_run_wait, reactor_robot_episodes_run,
+    ReactorEpisodesRun,
+};
+
+/// What a C `before_each` does, and what it saw.
+struct Scene {
+    robot: *mut ReactorRobot,
+    transport: Arc<PolicyTransport>,
+    /// The index at which it stops the run, if any.
+    stop_at: Option<usize>,
+    /// Each index it was called with, and whether an episode ran then.
+    calls: Mutex<Vec<(usize, bool)>>,
+}
+
+unsafe extern "C" fn set_the_scene(
+    index: usize,
+    error_out: *mut *const c_char,
+    user_data: *mut c_void,
+) -> c_int {
+    let scene = &*(user_data as *const Scene);
+    let running = scene.transport.episodes.lock().unwrap().1;
+    scene.calls.lock().unwrap().push((index, running));
+    // A blocking call of this library from inside before_each: it runs out of
+    // the library's runtime, so this does not panic.
+    let mut ended = -1;
+    assert_eq!(
+        reactor_robot_end_episode(scene.robot, 99, 1, &mut ended, ptr::null_mut()),
+        REACTOR_ROBOT_OK
+    );
+    assert_eq!(ended, 0, "episode 99 never ran");
+    if scene.stop_at == Some(index) {
+        *error_out = c"the scene could not be reset".as_ptr();
+        return 3;
+    }
+    0
+}
+
+/// Plays a policy that sends two chunks for each episode as it starts.
+unsafe extern "C" fn play_episode(boundary_json: *const c_char, user_data: *mut c_void) {
+    let transport = &*(user_data as *const PolicyTransport);
+    let boundary: Value =
+        serde_json::from_str(CStr::from_ptr(boundary_json).to_str().unwrap()).unwrap();
+    if boundary["type"] == "episode_started" {
+        let id = boundary["episode_id"].as_u64().unwrap();
+        for step in [id * 10, id * 10 + 1] {
+            let mut message = actions(step);
+            message["data"]["episode_id"] = json!(id);
+            transport.broadcast(message);
+        }
+    }
+}
+
+/// Runs `count` episodes of `robot` in a row, with `scene` as `before_each`,
+/// and returns the status and the results or error message.
+unsafe fn run_episodes(robot: *mut ReactorRobot, count: usize, scene: &Scene) -> (c_int, String) {
+    let start = CString::new(r#"{"task": "pick the cube"}"#).unwrap();
+    let mut run: *mut ReactorEpisodesRun = ptr::null_mut();
+    assert_eq!(
+        reactor_robot_episodes_run(
+            robot,
+            start.as_ptr(),
+            count,
+            2,
+            Some(set_the_scene),
+            scene as *const Scene as *mut c_void,
+            &mut run,
+            ptr::null_mut()
+        ),
+        REACTOR_ROBOT_OK
+    );
+    let (mut results, mut error): (*mut c_char, *mut c_char) = (ptr::null_mut(), ptr::null_mut());
+    let status = reactor_episodes_run_wait(run, &mut results, &mut error);
+    reactor_episodes_run_free(run);
+    if status == REACTOR_ROBOT_OK {
+        assert!(error.is_null());
+        (status, take_message(results))
+    } else {
+        assert!(results.is_null());
+        (status, take_message(error))
+    }
+}
+
+/// A connected robot whose policy sends two chunks of each episode it
+/// starts, with an actions callback set, so each chunk counts as a step.
+fn playing() -> (*mut ReactorRobot, Arc<PolicyTransport>, Box<Seen>) {
+    let (robot, transport) = connected();
+    let seen = Box::new(Seen::default());
+    unsafe {
+        assert_eq!(
+            reactor_robot_on_actions(robot, Some(record), &*seen as *const Seen as *mut c_void),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_robot_on_episode(
+                robot,
+                Some(play_episode),
+                Arc::as_ptr(&transport) as *mut c_void
+            ),
+            REACTOR_ROBOT_OK
+        );
+    }
+    (robot, transport, seen)
+}
+
+fn sent_commands(transport: &PolicyTransport) -> Vec<String> {
+    transport
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m["type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn episodes_run_in_a_row_through_the_c_abi_with_the_scene_set_before_each() {
+    let (robot, transport, _seen) = playing();
+    let scene = Scene {
+        robot,
+        transport: Arc::clone(&transport),
+        stop_at: None,
+        calls: Mutex::default(),
+    };
+    let (status, results) = unsafe { run_episodes(robot, 3, &scene) };
+    assert_eq!(status, REACTOR_ROBOT_OK, "{results}");
+    let results: Vec<Value> = serde_json::from_str(&results).unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| (r["episode_id"].clone(), r["reached_max_steps"].clone()))
+            .collect::<Vec<_>>(),
+        [
+            (json!(1), json!(true)),
+            (json!(2), json!(true)),
+            (json!(3), json!(true))
+        ]
+    );
+    assert!(results
+        .iter()
+        .all(|r| r["result"].is_string() && r["steps"].is_u64()));
+    // Each scene is set while no episode runs, before its episode starts.
+    assert_eq!(
+        *scene.calls.lock().unwrap(),
+        [(0, false), (1, false), (2, false)]
+    );
+    assert_eq!(
+        sent_commands(&transport),
+        ["start_episode", "end_episode"].repeat(3)
+    );
+    assert_eq!(
+        transport.sent.lock().unwrap()[0],
+        json!({"type": "start_episode", "data": {"task": "pick the cube"}})
+    );
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+}
+
+#[test]
+fn a_before_each_that_returns_non_zero_stops_the_run_before_its_episode_starts() {
+    let (robot, transport, _seen) = playing();
+    let scene = Scene {
+        robot,
+        transport: Arc::clone(&transport),
+        stop_at: Some(1),
+        calls: Mutex::default(),
+    };
+    let (status, message) = unsafe { run_episodes(robot, 3, &scene) };
+    assert_eq!(status, REACTOR_ROBOT_CANCELLED);
+    assert_eq!(
+        message,
+        "before_each(1) stopped the run: the scene could not be reset"
+    );
+    assert_eq!(*scene.calls.lock().unwrap(), [(0, false), (1, false)]);
+    assert_eq!(sent_commands(&transport), ["start_episode", "end_episode"]);
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+}
+
+unsafe extern "C" fn stop_silently(_: usize, _: *mut *const c_char, _: *mut c_void) -> c_int {
+    -1
+}
+
+#[test]
+fn the_episodes_run_entry_points_refuse_what_they_cannot_take() {
+    let (robot, transport) = connected();
+    unsafe {
+        let mut run: *mut ReactorEpisodesRun = ptr::null_mut();
+        let mut error: *mut c_char = ptr::null_mut();
+        let bad = CString::new(r#"{"speed": 2}"#).unwrap();
+        assert_eq!(
+            reactor_robot_episodes_run(
+                robot,
+                bad.as_ptr(),
+                1,
+                -1,
+                None,
+                ptr::null_mut(),
+                &mut run,
+                &mut error
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert!(!take_message(error).is_empty());
+        assert!(run.is_null());
+        assert_eq!(
+            reactor_robot_episodes_run(
+                ptr::null_mut(),
+                ptr::null(),
+                1,
+                -1,
+                None,
+                ptr::null_mut(),
+                &mut run,
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_episodes_run(
+                robot,
+                ptr::null(),
+                1,
+                -1,
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        let mut results: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            reactor_episodes_run_wait(ptr::null_mut(), &mut results, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        reactor_episodes_run_free(ptr::null_mut());
+
+        // No message from before_each: the status it returned is named.
+        assert_eq!(
+            reactor_robot_episodes_run(
+                robot,
+                ptr::null(),
+                2,
+                -1,
+                Some(stop_silently),
+                ptr::null_mut(),
+                &mut run,
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_OK
+        );
+        let mut error: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            reactor_episodes_run_wait(run, &mut results, &mut error),
+            REACTOR_ROBOT_CANCELLED
+        );
+        assert_eq!(
+            take_message(error),
+            "before_each(0) stopped the run: it returned -1"
+        );
+        reactor_episodes_run_free(run);
+        assert!(transport.sent.lock().unwrap().is_empty());
+
+        // Zero episodes: nothing to run, an empty array.
+        assert_eq!(
+            reactor_robot_episodes_run(
+                robot,
+                ptr::null(),
+                0,
+                -1,
+                None,
+                ptr::null_mut(),
+                &mut run,
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_episodes_run_wait(run, &mut results, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(take_message(results), "[]");
+        reactor_episodes_run_free(run);
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
+fn a_destroyed_robot_calls_no_before_each_and_stops_the_run() {
+    let (robot, transport, _seen) = playing();
+    let scene = Scene {
+        robot,
+        transport: Arc::clone(&transport),
+        stop_at: None,
+        calls: Mutex::default(),
+    };
+    unsafe {
+        let mut run: *mut ReactorEpisodesRun = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_episodes_run(
+                robot,
+                ptr::null(),
+                2,
+                2,
+                Some(set_the_scene),
+                &scene as *const Scene as *mut c_void,
+                &mut run,
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_OK
+        );
+        // The run holds the robot on its own; destroy closes the robot's
+        // gate, so no before_each is called after.
+        assert_eq!(reactor_robot_destroy(robot), 0);
+        let (mut results, mut error): (*mut c_char, *mut c_char) =
+            (ptr::null_mut(), ptr::null_mut());
+        assert_eq!(
+            reactor_episodes_run_wait(run, &mut results, &mut error),
+            REACTOR_ROBOT_NOT_CONNECTED
+        );
+        assert!(take_message(error).contains("destroyed"));
+        reactor_episodes_run_free(run);
+    }
+    assert!(scene.calls.lock().unwrap().is_empty());
+    assert!(transport.sent.lock().unwrap().is_empty());
+}

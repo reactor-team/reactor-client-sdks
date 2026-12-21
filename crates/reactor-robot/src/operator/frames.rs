@@ -15,6 +15,7 @@ use reactor_core::protocol::session::TrackCapability;
 use reactor_core::state::ReactorStatus;
 
 use super::delivery::Delivery;
+use super::episodes::EpisodeStreams;
 use super::*;
 use crate::actions::{as_integer, PolicyMessage};
 use crate::join::{join, FrameRing, JoinedActions};
@@ -47,15 +48,25 @@ pub(super) enum PolicyEvent {
     Episode(EpisodeMessage),
 }
 
-/// The callbacks [`PolicyEvent`]s are handed to.
+/// The callbacks [`PolicyEvent`]s are handed to, and the episode streams
+/// they feed.
 #[derive(Default)]
 pub(super) struct PolicyCallbacks {
     pub(super) actions: SyncMutex<Option<JoinedActionsCallback>>,
     pub(super) episode: SyncMutex<Option<EpisodeCallback>>,
+    /// The streams of [`Operator::episodes`], fed here, in the order the
+    /// callbacks get the events.
+    pub(super) episodes: Arc<EpisodeStreams>,
 }
 
 impl PolicyCallbacks {
     fn call(&self, event: PolicyEvent) {
+        if self.episodes.any() {
+            match &event {
+                PolicyEvent::Actions(actions) => self.episodes.actions(actions),
+                PolicyEvent::Episode(boundary) => self.episodes.boundary(boundary),
+            }
+        }
         // Taken out of the lock, so the callback may set another.
         match event {
             PolicyEvent::Actions(actions) => {
