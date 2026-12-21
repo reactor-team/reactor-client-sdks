@@ -23,6 +23,10 @@ on:
     # parse the trigger at all (fails silently: this workflow never runs,
     # not even to no-op) and logs "Encountered an issue parsing workflow
     # trigger(s)" against a synthetic "BuildFailed" run instead.
+    #
+    # "Release Robot Python SDK" is not here on purpose: the endurance suites
+    # exercise the video SDKs (libreactor_ffi), and none covers
+    # reactor-robot-sdk.
     workflows:
       - "Release Python SDK"
       - 'Release C\+\+ SDK'
