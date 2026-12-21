@@ -3,7 +3,10 @@
 //! Every `actions` message names the stamp of the capture its step observed,
 //! `capture_time_us`. An operator that watches a camera's view receives that
 //! capture's frame on the view, with the stamp its frame metadata carries,
-//! usually before the actions. [`FrameRing`] keeps the recent
+//! before or after the actions: the video track is slower than the data
+//! channel, so with a fast policy the actions often come first, and the
+//! operator holds them until each view has shown that frame or a later one.
+//! [`FrameRing`] keeps the recent
 //! stamped frames of one view, and [`join`] looks the observation's stamp up
 //! in the ring of every watched camera:
 //!

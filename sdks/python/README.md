@@ -678,7 +678,11 @@ op.close()                                        # leaves; the session goes on
   `frames`, the frame of every watched camera with the capture's
   `capture_time_us`, looked up among that view's last two seconds of frames
   (`frame_window_ms` on `connect`), and `missing`, the watched cameras whose
-  frame was lost, never arrived or is too old.
+  frame was lost, never arrived or is too old. The frame often arrives after
+  the actions, as video is slower than the data channel: the operator holds
+  the actions until each watched view shows their frame, or a later one, which
+  means it never comes. Nothing waits on a clock. Up to 64 events are held:
+  past that, the oldest held actions go with their camera in `missing`.
 
 ```python
 async for a in op.actions():
