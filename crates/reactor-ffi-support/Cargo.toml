@@ -1,6 +1,6 @@
 [package]
 name        = "reactor-ffi-support"
-description = "Internal helpers shared by the Reactor C libraries: callback threading, HTTP client, WebRTC peer transport, async runtime"
+description = "Internal helpers shared by the Reactor C libraries: callback threading, HTTP client, WebRTC peer transport, per-library async runtime"
 version.workspace   = true
 edition.workspace   = true
 license.workspace   = true

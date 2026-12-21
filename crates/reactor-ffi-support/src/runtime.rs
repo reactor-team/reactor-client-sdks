@@ -1,12 +1,17 @@
-//! The process's async runtime, the logger it starts, and the background
-//! tasks a handle owns.
+//! Each linked C library's async runtime, the logger it starts, and the
+//! background tasks a handle owns.
+//!
+//! This crate is an `rlib`, so each C library that links it gets its own copy
+//! of everything here: its own `RUNTIME` and worker pool, its own logger
+//! setup, and its own tracked tasks. Two such libraries loaded into one
+//! process run two separate runtimes and share none of this state.
 
 use std::sync::{Arc, Mutex};
 
 static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
 
-/// The process-wide multi-threaded tokio runtime, built on first use. Building
-/// it also starts the logger; see [`init_logger`].
+/// The multi-threaded tokio runtime for this linked C library, built on first
+/// use. Building it also starts the logger; see [`init_logger`].
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         init_logger();
@@ -18,6 +23,10 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// Start `env_logger` (`RUST_LOG`), unless a logger is already set.
+///
+/// The `log` facade is linked into each C library too, so "already set" means
+/// set for this library: each library that links this crate sets up its own
+/// logger.
 pub fn init_logger() {
     let _ = env_logger::builder().try_init();
 }
