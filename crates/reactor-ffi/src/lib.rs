@@ -73,8 +73,9 @@ use self::callbacks::{CallbackGate, HostSender, HostThread, Overflow, Quiescence
 use self::http::ReqwestHttpClient;
 pub use self::operator::{
     reactor_operator_commands, reactor_operator_connect, reactor_operator_destroy,
-    reactor_operator_end_episode, reactor_operator_on_episode, reactor_operator_send_command,
-    reactor_operator_start_episode, reactor_operator_watch, ReactorOperator,
+    reactor_operator_end_episode, reactor_operator_on_episode, reactor_operator_on_frame,
+    reactor_operator_send_command, reactor_operator_start_episode, reactor_operator_watch,
+    ReactorOperator,
 };
 use self::peer::ReactorWebRtcPeerTransport;
 pub use self::robot::{
