@@ -159,7 +159,7 @@ fn ended_json(ended: &EpisodeEnded) -> serde_json::Value {
 
 /// `boundary` as JSON: for a start, `type` `episode_started`, `episode_id`,
 /// `task`, `seed` and `metadata`; for an end, as [`ended_json`].
-fn boundary_json(boundary: &EpisodeMessage) -> serde_json::Value {
+pub(crate) fn boundary_json(boundary: &EpisodeMessage) -> serde_json::Value {
     match boundary {
         EpisodeMessage::Started(episode) => serde_json::json!({
             "type": "episode_started",

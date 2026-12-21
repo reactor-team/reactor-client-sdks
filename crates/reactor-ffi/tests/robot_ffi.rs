@@ -1377,3 +1377,52 @@ fn the_playback_hold_and_connection_entry_points_refuse_null_arguments() {
         assert_eq!(reactor_robot_destroy(robot), 0);
     }
 }
+
+unsafe extern "C" fn heard_episode(boundary_json: *const c_char, user_data: *mut c_void) {
+    let heard = &*(user_data as *const Mutex<Vec<Value>>);
+    let text = CStr::from_ptr(boundary_json).to_str().unwrap();
+    heard
+        .lock()
+        .unwrap()
+        .push(serde_json::from_str(text).unwrap());
+}
+
+#[test]
+fn the_episode_callback_hears_each_boundary_another_client_sends_once() {
+    let (robot, transport) = connected();
+    let heard: Box<Mutex<Vec<Value>>> = Box::default();
+    let user_data = &*heard as *const Mutex<Vec<Value>> as *mut c_void;
+    unsafe {
+        assert_eq!(
+            reactor_robot_on_episode(robot, Some(heard_episode), user_data),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(
+            reactor_robot_on_episode(ptr::null_mut(), None, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+    }
+    let started = json!({"type": "episode_started", "data": {
+        "episode_id": 1, "task": "pick", "seed": 3, "metadata": {"scenario": "plate"},
+    }});
+    // Heard twice, as a sender hears its own start: handed once.
+    transport.broadcast(started.clone());
+    transport.broadcast(started);
+    transport.broadcast(json!({"type": "episode_ended", "data": {
+        "episode_id": 1, "result": "failure", "reason": "end_episode", "detail": "dropped",
+        "steps": 4, "duration_ms": 900.0,
+    }}));
+    wait_for("both boundaries", || heard.lock().unwrap().len() >= 2);
+    thread::sleep(Duration::from_millis(50));
+    let heard_now = heard.lock().unwrap().clone();
+    assert_eq!(heard_now.len(), 2, "{heard_now:?}");
+    assert_eq!(heard_now[0]["type"], "episode_started");
+    assert_eq!(heard_now[0]["metadata"]["scenario"], "plate");
+    assert_eq!(heard_now[0]["seed"], 3);
+    assert_eq!(heard_now[1]["type"], "episode_ended");
+    assert_eq!(heard_now[1]["result"], "failure");
+    assert_eq!(heard_now[1]["detail"], "dropped");
+    unsafe {
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}

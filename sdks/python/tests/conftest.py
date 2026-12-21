@@ -96,6 +96,7 @@ class FakeRobotLib:
         self.execute_callback: Any = None
         self.execute_calls = 0
         self.hold_callback: Any = None
+        self.episode_callback: Any = None
         self.connection_callback: Any = None
         self.session_id: bytes | None = b"sess_1"
         self.media = (0, 0)
@@ -227,6 +228,10 @@ class FakeRobotLib:
 
     def reactor_robot_on_hold(self, robot, callback, user_data) -> int:
         self.hold_callback = callback
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_on_episode(self, robot, callback, user_data) -> int:
+        self.episode_callback = callback
         return _ffi.ROBOT_OK
 
     def reactor_robot_on_connection(self, robot, callback, user_data) -> int:
@@ -464,6 +469,11 @@ class FakeRobotLib:
             self.hold_callback(ctypes.pointer(raw), None)
 
         self._on_thread(run)
+
+    def boundary(self, boundary: dict[str, Any]) -> None:
+        """Hand one episode boundary to the episode callback, from another
+        thread."""
+        self._on_thread(lambda: self.episode_callback(json.dumps(boundary).encode(), None))
 
     def connection(
         self, state: bytes, attempt: int, session_id: bytes | None, detail: bytes | None

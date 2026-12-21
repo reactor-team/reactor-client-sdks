@@ -18,6 +18,7 @@ use super::order::{Marks, PolicyResult, StepArrival, StepOrder, StepOutcome};
 use super::{Actions, PolicyMessage};
 use crate::episode::{EpisodeMessage, EpisodeState, EpisodeTracker};
 use crate::hold::{policy_disabled, HoldMonitor, HoldReason};
+use crate::operator::EpisodeCallback;
 use crate::pending::{PendingCaptures, PendingError};
 
 /// The callback actions are handed to.
@@ -48,6 +49,7 @@ pub type ActionsCallback = Arc<dyn Fn(Actions) + Send + Sync + 'static>;
 /// under the same rules.
 pub struct ActionsDelivery {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
+    episode_callback: Arc<Mutex<Option<EpisodeCallback>>>,
     player: Arc<Mutex<Player>>,
     stop_player: Arc<Mutex<Option<StopCallback>>>,
     newest_step: Arc<Mutex<Option<u64>>>,
@@ -148,12 +150,14 @@ impl ActionsDelivery {
         holds: Weak<HoldMonitor>,
     ) -> ActionsDelivery {
         let callback = Arc::new(Mutex::new(None));
+        let episode_callback = Arc::new(Mutex::new(None));
         let player = Arc::new(Mutex::new(Player::default()));
         let newest_step = Arc::new(Mutex::new(None));
         let episodes = Arc::new(EpisodeTracker::default());
         let pending = Arc::new(PendingCaptures::default());
         let slots = Slots {
             callback: Arc::clone(&callback),
+            episode_callback: Arc::clone(&episode_callback),
             player: Arc::clone(&player),
             stop_player: Arc::clone(&stop_player),
             newest_step: Arc::clone(&newest_step),
@@ -175,6 +179,7 @@ impl ActionsDelivery {
             .expect("failed to start the robot's actions thread");
         ActionsDelivery {
             callback,
+            episode_callback,
             player,
             stop_player,
             newest_step,
@@ -205,6 +210,13 @@ impl ActionsDelivery {
     /// while none is set are dropped.
     pub fn set(&self, callback: ActionsCallback) {
         *self.callback.lock().unwrap() = Some(callback);
+    }
+
+    /// Sets the callback that hears each episode boundary, on this thread and
+    /// in order with the actions, replacing the one set before. Boundaries
+    /// that arrive while none is set are not handed on later.
+    pub fn set_episode(&self, callback: EpisodeCallback) {
+        *self.episode_callback.lock().unwrap() = Some(callback);
     }
 
     /// Sets what plays the actions, replacing what was set before: handed
@@ -269,6 +281,7 @@ fn stop_player_now(stop: &Mutex<Option<StopCallback>>) {
 /// What the actions thread hands each chunk to.
 struct Slots {
     callback: Arc<Mutex<Option<ActionsCallback>>>,
+    episode_callback: Arc<Mutex<Option<EpisodeCallback>>>,
     player: Arc<Mutex<Player>>,
     stop_player: Arc<Mutex<Option<StopCallback>>>,
     /// The step of the newest chunk handed on.
@@ -398,6 +411,16 @@ fn deliver(
                     if episodes.state() == EpisodeState::Ended(ended.id) {
                         let detail = format!("episode {} ended as {}", ended.id, ended.result);
                         slots.hold(HoldReason::EpisodeEnded, Some(detail));
+                    }
+                }
+                if episodes.first_heard(&boundary) {
+                    // Taken out of the lock, so the callback may set another.
+                    let current = slots.episode_callback.lock().unwrap().clone();
+                    if let Some(callback) = current {
+                        let call = std::panic::AssertUnwindSafe(|| callback(boundary));
+                        if std::panic::catch_unwind(call).is_err() {
+                            log::error!("the episode callback panicked; delivery goes on");
+                        }
                     }
                 }
             }

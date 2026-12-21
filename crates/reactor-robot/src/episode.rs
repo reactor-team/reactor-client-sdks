@@ -512,6 +512,10 @@ struct Tracked {
     steps: u64,
     /// The episode a run claimed the close of at its step limit.
     limit_close: Option<u64>,
+    /// The newest episode whose start, and the newest whose end, was handed
+    /// to a callback: a client that starts an episode hears its
+    /// `episode_started` twice, as the reply and as the announcement.
+    handed: (u64, u64),
     watchers: Vec<UnboundedSender<()>>,
 }
 
@@ -616,7 +620,24 @@ impl EpisodeTracker {
         inner.ended = None;
         inner.steps = 0;
         inner.limit_close = None;
+        inner.handed = (0, 0);
         inner.wake();
+    }
+
+    /// Whether `boundary` was not handed to a callback yet, noting it as
+    /// handed: each start and each end is handed once, however many times it
+    /// is heard.
+    pub fn first_heard(&self, boundary: &EpisodeMessage) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let newest = match boundary {
+            EpisodeMessage::Started(_) => &mut inner.handed.0,
+            EpisodeMessage::Ended(_) => &mut inner.handed.1,
+        };
+        if boundary.id() <= *newest {
+            return false;
+        }
+        *newest = boundary.id();
+        true
     }
 
     /// Whether the robot may play a chunk computed in `episode_id`.

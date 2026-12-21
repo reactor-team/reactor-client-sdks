@@ -38,7 +38,8 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    Actions, CommandError, EpisodeError, EpisodeStart, Robot, RobotConfig, RobotError,
+    Actions, CommandError, EpisodeError, EpisodeMessage, EpisodeStart, Robot, RobotConfig,
+    RobotError,
 };
 use serde_json::{json, Value};
 
@@ -608,5 +609,80 @@ async fn the_chunks_of_an_episode_the_model_started_on_its_own_are_handed_on() {
     wait_for("the steps", || steps(&seen).len() == 2).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(steps(&seen), [(0, Some(1)), (2, None)]);
+    robot.disconnect().await;
+}
+
+/// The robot's actions and episode boundaries, in the order its callbacks
+/// heard them: `step N`, `started N` with the scenario its metadata names, or
+/// `ended N` with the result.
+fn log_policy(robot: &Robot) -> Arc<Mutex<Vec<String>>> {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&log);
+    robot.on_actions(move |a| sink.lock().unwrap().push(format!("step {}", a.step)));
+    let sink = Arc::clone(&log);
+    robot.on_episode(move |boundary| {
+        let line = match boundary {
+            EpisodeMessage::Started(episode) => format!(
+                "started {} {}",
+                episode.id,
+                episode
+                    .metadata
+                    .get("scenario")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+            ),
+            EpisodeMessage::Ended(ended) => format!("ended {} {}", ended.id, ended.result),
+        };
+        sink.lock().unwrap().push(line);
+    });
+    log
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_robot_hears_an_episode_another_client_starts_and_ends_in_order_with_its_chunks() {
+    let (robot, transport, _) = connected().await;
+    let log = log_policy(&robot);
+    // An operator starts episode 1 for a scenario, the policy steps in it,
+    // and the operator ends it.
+    transport.broadcast(json!({"type": "episode_started", "data": {
+        "episode_id": 1, "task": "pick", "seed": 7, "metadata": {"scenario": "slide"},
+    }}));
+    transport.broadcast(actions(0, 1));
+    transport.broadcast(actions(1, 1));
+    transport.broadcast(ended(1, "success"));
+    wait_for("the end", || log.lock().unwrap().len() >= 4).await;
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["started 1 slide", "step 0", "step 1", "ended 1 success"]
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_robot_hears_the_start_and_end_of_its_own_episode_once() {
+    let (robot, transport, _) = connected().await;
+    let log = log_policy(&robot);
+    let start = EpisodeStart::new()
+        .with_metadata(json!({"scenario": "plate"}).as_object().unwrap().clone());
+    let episode = robot.start_episode(&start).await.unwrap();
+    robot.end_episode(episode.id, true).await.unwrap();
+    // Everything sent before the marker of the next episode reached the thread.
+    transport.broadcast(json!({"type": "episode_started", "data": {
+        "episode_id": 2, "task": null, "seed": null, "metadata": {},
+    }}));
+    transport.broadcast(actions(9, 2));
+    wait_for("the marker", || {
+        log.lock().unwrap().last().map(String::as_str) == Some("step 9")
+    })
+    .await;
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "started 1 plate",
+            "ended 1 aborted",
+            "started 2 -",
+            "step 9"
+        ]
+    );
     robot.disconnect().await;
 }
