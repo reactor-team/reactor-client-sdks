@@ -33,11 +33,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use reactor_ffi::robot::{block_on, connect, ReactorRobot};
 use reactor_robot::replay::{self, Fault, Recording, ReplayReport, ScheduledSend};
 use reactor_robot::send::SendError;
 use reactor_robot::status::GET_ROBOT_STATUS;
 use reactor_robot::{RobotConfig, RobotStatus};
+use reactor_robot_ffi::robot::{block_on, connect, ReactorRobot};
 use serde_json::{json, Map, Value};
 
 const USAGE: &str = "\
@@ -316,7 +316,7 @@ fn run_export(args: ExportArgs) -> ExitCode {
     );
     failed(
         "this reactor-robot was built without export: \
-         cargo build -p reactor-ffi --release --features export",
+         cargo build -p reactor-robot-ffi --release --features export",
     )
 }
 

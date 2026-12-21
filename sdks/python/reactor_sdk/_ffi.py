@@ -1,9 +1,16 @@
-"""ctypes bindings to libreactor_ffi.
+"""ctypes bindings to libreactor_ffi and libreactor_robot.
 
 The shared library is located by (in priority order):
 1. ``REACTOR_FFI_LIB`` environment variable
 2. ``libreactor_ffi.dylib`` / ``libreactor_ffi.so`` next to this file
 3. ``<repo-root>/target/release/libreactor_ffi.<ext>``
+
+``reactor_sdk.robot`` uses a second library, libreactor_robot, with the
+``reactor_robot_*``, ``reactor_operator_*``, ``reactor_capture_*`` and
+``reactor_episode_run_*`` functions of reactor_robot.h. It is located the same
+way: ``REACTOR_ROBOT_LIB``, then ``libreactor_robot.<ext>`` next to this file,
+then ``<repo-root>/target/release``. Its strings are released with its own
+``reactor_robot_free_string``, never with ``reactor_free_string``.
 """
 
 from __future__ import annotations
@@ -322,6 +329,49 @@ def _load() -> ctypes.CDLL:
     _bind_encoded_step_frames(lib)
     _bind_step_result_data(lib)
     _bind_step_codecs(lib)
+    return lib
+
+
+def _robot_lib_names() -> list[str]:
+    if sys.platform == "darwin":
+        return ["libreactor_robot.dylib"]
+    if sys.platform == "win32":
+        return ["reactor_robot.dll"]
+    return ["libreactor_robot.so"]
+
+
+def _find_robot_lib() -> str:
+    """Where libreactor_robot is: as `_find_lib`, with ``REACTOR_ROBOT_LIB``."""
+    if path := os.environ.get("REACTOR_ROBOT_LIB"):
+        return path
+    names = _robot_lib_names()
+
+    here = Path(__file__).parent
+    for name in names:
+        candidate = here / name
+        if candidate.exists():
+            return str(candidate)
+
+    cursor = here
+    for _ in range(8):
+        release = cursor / "target" / "release" / names[0]
+        if release.exists():
+            return str(release)
+        cursor = cursor.parent
+
+    raise FileNotFoundError(
+        f"libreactor_robot not found.  Set REACTOR_ROBOT_LIB, copy the built "
+        f"library next to {__file__}, or build it with "
+        f"`cargo build -p reactor-robot-lib --release`"
+    )
+
+
+def _load_robot() -> ctypes.CDLL:
+    """Load libreactor_robot and bind the robot's and the operator's functions."""
+    lib = ctypes.CDLL(_find_robot_lib())
+    # Every string the library hands out for the caller to release.
+    lib.reactor_robot_free_string.restype = None
+    lib.reactor_robot_free_string.argtypes = [ctypes.c_void_p]
     _bind_robot(lib)
     _bind_operator(lib)
     return lib
@@ -388,7 +438,7 @@ ROBOT_EPISODE_RUN_FUNCTIONS = (
     "reactor_robot_run_wait",
 )
 
-#: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_ffi.h).
+#: The statuses the robot's functions return (REACTOR_ROBOT_* in reactor_robot.h).
 ROBOT_OK = 0
 ROBOT_INVALID_ARGUMENT = 1
 ROBOT_NOT_CONNECTED = 2
@@ -403,7 +453,7 @@ ROBOT_COMMAND_NOT_ALLOWED = 8
 PIXEL_FORMAT_RGB8 = 0
 
 #: What became of a capture sent with `reactor_robot_send_pending`
-#: (REACTOR_PENDING_* in reactor_ffi.h).
+#: (REACTOR_PENDING_* in reactor_robot.h).
 PENDING_ACTIONS = 0
 PENDING_SKIPPED = 1
 PENDING_FAILED = 2
@@ -446,7 +496,7 @@ def has_robot_on_episode(lib: object) -> bool:
 def _bind_robot(lib: ctypes.CDLL) -> None:
     if not has_robot(lib):
         return
-    # error_out receives a heap string to free with reactor_free_string, hence
+    # error_out receives a heap string to free with reactor_robot_free_string, hence
     # a pointer to c_void_p rather than to c_char_p, as reactor_unpublish_track.
     error_out = ctypes.POINTER(ctypes.c_void_p)
 
@@ -523,7 +573,7 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,  # callback (ROBOT_ON_CONNECTION_FN, NULL = stop delivery)
         ctypes.c_void_p,  # user_data
     ]
-    # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
+    # 0 = quiesced, -1 = a callback is still running (see reactor_robot.h).
     lib.reactor_robot_destroy.restype = ctypes.c_int
     lib.reactor_robot_destroy.argtypes = [ctypes.c_void_p]
     _bind_robot_accessors(lib)
@@ -549,7 +599,7 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
 def _bind_robot_accessors(lib: ctypes.CDLL) -> None:
     if not has_robot_accessors(lib):
         return
-    # A heap string to free with reactor_free_string, or NULL.
+    # A heap string to free with reactor_robot_free_string, or NULL.
     lib.reactor_robot_session_id.restype = ctypes.c_void_p
     lib.reactor_robot_session_id.argtypes = [ctypes.c_void_p]
     lib.reactor_robot_media_received.restype = ctypes.c_int
@@ -595,7 +645,7 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     lib.reactor_episode_run_wait.restype = ctypes.c_int
     lib.reactor_episode_run_wait.argtypes = [
         ctypes.c_void_p,  # run
-        ctypes.POINTER(ctypes.c_void_p),  # result_json_out (free with reactor_free_string)
+        ctypes.POINTER(ctypes.c_void_p),  # result_json_out (free with reactor_robot_free_string)
         error_out,
     ]
     lib.reactor_episode_run_free.restype = None
@@ -604,7 +654,7 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     lib.reactor_robot_episode_steps.argtypes = [
         ctypes.c_void_p,  # robot
         ctypes.c_uint64,  # episode_id
-        ctypes.POINTER(ctypes.c_void_p),  # steps_json_out (free with reactor_free_string)
+        ctypes.POINTER(ctypes.c_void_p),  # steps_json_out (free with reactor_robot_free_string)
         error_out,
     ]
     lib.reactor_robot_episode_record.restype = ctypes.c_int
@@ -612,7 +662,7 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,  # robot
         ctypes.c_uint64,  # episode_id
         ctypes.c_char_p,  # dir
-        ctypes.POINTER(ctypes.c_void_p),  # recording_json_out (free with reactor_free_string)
+        ctypes.POINTER(ctypes.c_void_p),  # recording_json_out (free with reactor_robot_free_string)
         error_out,
     ]
     lib.reactor_robot_camera.restype = ctypes.c_int
@@ -660,7 +710,7 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     lib.reactor_robot_run_stats.restype = ctypes.c_int
     lib.reactor_robot_run_stats.argtypes = [
         ctypes.c_void_p,  # robot
-        ctypes.POINTER(ctypes.c_void_p),  # stats_json_out (free with reactor_free_string)
+        ctypes.POINTER(ctypes.c_void_p),  # stats_json_out (free with reactor_robot_free_string)
         error_out,
     ]
     lib.reactor_robot_run_wait.restype = ctypes.c_int
@@ -690,7 +740,7 @@ def has_operator(lib: object) -> bool:
 def _bind_operator(lib: ctypes.CDLL) -> None:
     if not has_operator(lib):
         return
-    # Heap strings to free with reactor_free_string, as in _bind_robot.
+    # Heap strings to free with reactor_robot_free_string, as in _bind_robot.
     string_out = ctypes.POINTER(ctypes.c_void_p)
 
     lib.reactor_operator_connect.restype = ctypes.c_int
@@ -712,7 +762,7 @@ def _bind_operator(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,  # callback (OPERATOR_ON_ACTIONS_FN, NULL = stop delivery)
         ctypes.c_void_p,  # user_data
     ]
-    # 0 = quiesced, -1 = a callback is still running (see reactor_ffi.h).
+    # 0 = quiesced, -1 = a callback is still running (see reactor_robot.h).
     lib.reactor_operator_destroy.restype = ctypes.c_int
     lib.reactor_operator_destroy.argtypes = [ctypes.c_void_p]
     _bind_operator_episodes(lib)
@@ -1019,6 +1069,17 @@ def get_lib() -> ctypes.CDLL:
     if _lib is None:
         _lib = _load()
     return _lib
+
+
+_robot_lib: ctypes.CDLL | None = None
+
+
+def get_robot_lib() -> ctypes.CDLL:
+    """libreactor_robot, loaded on first use: what `reactor_sdk.robot` calls."""
+    global _robot_lib
+    if _robot_lib is None:
+        _robot_lib = _load_robot()
+    return _robot_lib
 
 
 # ---------------------------------------------------------------------------

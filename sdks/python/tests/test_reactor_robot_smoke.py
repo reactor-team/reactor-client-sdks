@@ -1,4 +1,4 @@
-"""`reactor_sdk.robot` against a faked `libreactor_ffi`.
+"""`reactor_sdk.robot` against a faked `libreactor_robot`.
 
 The fake, in `conftest.py`, implements the robot's C ABI over plain Python
 data: it copies frames and state as the library does, and delivers actions
@@ -717,9 +717,9 @@ class TestEpisodes:
         robot = Robot("robot-echo", local=True).connect().result(5)
         assert robot.session_id == "sess_1"
         assert robot.media_received.video_frames == 0
-        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+        with pytest.raises(RobotError, match="newer libreactor_robot"):
             robot.start_episode()
-        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+        with pytest.raises(RobotError, match="newer libreactor_robot"):
             robot.end_episode(1)
         robot.close()
 
@@ -891,14 +891,14 @@ class TestEpisodeResults:
 
 def _library_available() -> bool:
     try:
-        return Path(_ffi._find_lib()).is_file()
+        return Path(_ffi._find_robot_lib()).is_file()
     except FileNotFoundError:
         return False
 
 
 needs_library = pytest.mark.skipif(
     not _library_available(),
-    reason="libreactor_ffi not built; run `cargo build -p reactor-ffi --release`",
+    reason="libreactor_robot not built; run `cargo build -p reactor-robot-lib --release`",
 )
 
 
@@ -958,14 +958,14 @@ class TestExecuted:
     ) -> None:
         monkeypatch.setattr(_ffi, "has_robot_executed", lambda _lib: False)
 
-        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+        with pytest.raises(RobotError, match="newer libreactor_robot"):
             robot.executed(1)
 
 
 class TestRealLibrary:
     def test_the_library_exports_every_robot_function(self) -> None:
-        assert _ffi.has_robot(_ffi.get_lib())
-        assert _ffi.has_robot_executed(_ffi.get_lib())
+        assert _ffi.has_robot(_ffi.get_robot_lib())
+        assert _ffi.has_robot_executed(_ffi.get_robot_lib())
 
     def test_the_clock_never_goes_back(self) -> None:
         readings = [reactor_sdk.robot.now_us() for _ in range(1000)]
@@ -974,7 +974,7 @@ class TestRealLibrary:
         assert readings[0] >= 0
 
     def test_a_config_the_library_refuses_is_an_invalid_argument(self) -> None:
-        lib = _ffi.get_lib()
+        lib = _ffi.get_robot_lib()
         handle, error = ctypes.c_void_p(), ctypes.c_void_p()
 
         status = lib.reactor_robot_connect(
@@ -985,7 +985,7 @@ class TestRealLibrary:
         assert handle.value is None
 
     def test_null_handles_are_answered_not_crashed_on(self) -> None:
-        lib = _ffi.get_lib()
+        lib = _ffi.get_robot_lib()
 
         robot, error = ctypes.c_void_p(), ctypes.c_void_p()
         status = lib.reactor_robot_connect_wait(

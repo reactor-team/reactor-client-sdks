@@ -49,15 +49,17 @@ export CXX=clang++
 # Rust defaults to static libc for musl. A ctypes-loaded cdylib must instead
 # share the Python process's libc. lld links the bundled C++ archives.
 export RUSTFLAGS="-C target-feature=-crt-static -C linker=clang -C link-arg=-fuse-ld=lld"
-cargo build --locked -p reactor-ffi --release --target "$TARGET"
+# Two libraries: libreactor_ffi, and libreactor_robot for reactor_sdk.robot.
+cargo build --locked -p reactor-ffi -p reactor-robot-lib --release --target "$TARGET"
 LIB="/io/target/$TARGET/release/libreactor_ffi.so"
+ROBOT_LIB="/io/target/$TARGET/release/libreactor_robot.so"
 
 PYTHON=/opt/python/cp310-cp310/bin/python
 "$PYTHON" -m pip install --quiet --upgrade "pip>=26.2.2" "uv>=0.13.4" auditwheel
 cd /io/sdks/python
 # Let auditwheel inspect the ELF and earn the musllinux tag.
 unset REACTOR_WHEEL_PLATFORM_TAG
-REACTOR_FFI_LIB="$LIB" "$PYTHON" -m uv build --wheel --out-dir /io/dist-unrepaired
+REACTOR_FFI_LIB="$LIB" REACTOR_ROBOT_LIB="$ROBOT_LIB" "$PYTHON" -m uv build --wheel --out-dir /io/dist-unrepaired
 "$PYTHON" -m auditwheel show /io/dist-unrepaired/*.whl
 "$PYTHON" -m auditwheel repair --plat "$POLICY" --wheel-dir /io/dist \
     /io/dist-unrepaired/*.whl

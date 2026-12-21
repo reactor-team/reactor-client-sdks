@@ -9,13 +9,13 @@ repository.workspace = true
 [features]
 # `reactor-robot export`: an episode's step results as a LeRobot dataset
 # (Parquet, one MP4 per camera) or an MCAP file. Off by default, so neither
-# library reaches libreactor_ffi or the wheels; the command-line tool turns it
-# on through reactor-ffi's own `export` feature.
+# library reaches libreactor_robot or the wheels; the command-line tool turns it
+# on through reactor-robot-ffi's own `export` feature.
 export = ["dep:parquet", "dep:mcap"]
 # `sources::realsense`: an Intel RealSense camera's color stream, through
 # librealsense 2.50 or newer, linked as `realsense2`. Off by default, so a
 # build without librealsense installed keeps working; nothing turns it on for
-# libreactor_ffi or the wheels.
+# libreactor_robot or the wheels.
 realsense = []
 
 [dependencies]

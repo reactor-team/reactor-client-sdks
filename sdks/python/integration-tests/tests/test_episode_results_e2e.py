@@ -27,7 +27,7 @@ recorded right after it ends.
 
 The binary comes from `REACTOR_ROBOT_CLI`, or from `target/release` or
 `target/debug` at the repository root, built with its `export` feature:
-`cargo build -p reactor-ffi --release --features export`.
+`cargo build -p reactor-robot-ffi --release --features export`.
 """
 
 from __future__ import annotations
@@ -70,7 +70,8 @@ def _cli() -> Path:
         if path.is_file():
             return path
     pytest.fail(
-        "no reactor-robot binary: run `cargo build -p reactor-ffi --release --features export` "
+        "no reactor-robot binary: run "
+        "`cargo build -p reactor-robot-ffi --release --features export` "
         "or set REACTOR_ROBOT_CLI"
     )
 

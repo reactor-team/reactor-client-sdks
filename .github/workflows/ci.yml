@@ -226,7 +226,7 @@ jobs:
           MISE_REVIEW_TEST_BINARY: mise
         run: python3 .github/scripts/test-mise-review-bootstrap.py
       - run: hk validate
-      - name: ABI parity (lib.rs / reactor_ffi.h / _ffi.py / sdks/cpp / sdks/swift)
+      - name: ABI parity (lib.rs / reactor_ffi.h / reactor_robot.h / _ffi.py / sdks/cpp / sdks/swift)
         run: mise run lint:abi
       - name: Error-code parity (error.rs / errors.ts / errors.py / errors.hpp)
         run: mise run lint:error-codes
@@ -373,6 +373,9 @@ jobs:
       # they are the only check that _ffi.py's argtypes match the compiled ABI.
       - name: Build libreactor_ffi for the ctypes contract tests
         run: mise run build:ffi
+      # And libreactor_robot, which reactor_sdk.robot loads beside it.
+      - name: Build libreactor_robot for the robot ctypes tests
+        run: mise run build:robot
       - run: mise run test:python
 
   python-integration-tests:

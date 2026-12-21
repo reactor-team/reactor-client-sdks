@@ -118,10 +118,11 @@ description = "[Quality] Clippy with warnings denied"
 # clang++ is generally too old to parse. macOS uses the platform libc++ and needs
 # nothing. On Linux, set CXX to a recent clang++ — see the CI workflow.
 #
-# reactor-ffi's `export` feature (the command-line tool's `export`, with the
-# Parquet and MCAP writers) is on here and in test:rust, so its code is linted
-# and tested although the library builds for the SDKs leave it off.
-run = "cargo clippy --workspace --all-targets --features reactor-ffi/export -- -D warnings"
+# reactor-robot-ffi's `export` feature (the reactor-robot command-line tool's
+# `export`, with the Parquet and MCAP writers) is on here and in test:rust, so
+# its code is linted and tested although the library builds for the SDKs leave
+# it off.
+run = "cargo clippy --workspace --all-targets --features reactor-robot-ffi/export -- -D warnings"
 
 [tasks."check:wasm"]
 description = "[Build] cargo check reactor-wasm for the browser target"
@@ -144,7 +145,7 @@ wasm-pack build crates/reactor-wasm   --target web   --out-dir pkg   --out-name 
 [tasks."test:rust"]
 description = "[Testing] Rust workspace tests via nextest + doctests"
 run = [
-    "cargo nextest run --workspace --features reactor-ffi/export --no-tests=pass",
+    "cargo nextest run --workspace --features reactor-robot-ffi/export --no-tests=pass",
     "cargo test --workspace --doc",
 ]
 
@@ -179,13 +180,14 @@ dir = "sdks/python"
 run = "uv run --group dev --locked mypy"
 
 [tasks."build:wheel"]
-description = "[Build] Build the Python SDK wheel with libreactor_ffi bundled"
+description = "[Build] Build the Python SDK wheel with libreactor_ffi and libreactor_robot bundled"
 dir = "sdks/python"
-# Needs a release build of the FFI to bundle; without one hatch_build.py falls back
-# to a pure wheel and says so. Override the binary with REACTOR_FFI_LIB, or the
-# platform tag with REACTOR_WHEEL_PLATFORM_TAG.
+# Needs release builds of both C libraries to bundle; without them hatch_build.py
+# falls back to a pure wheel and says so. Override the binaries with
+# REACTOR_FFI_LIB and REACTOR_ROBOT_LIB, or the platform tag with
+# REACTOR_WHEEL_PLATFORM_TAG.
 run = [
-    "cargo build -p reactor-ffi --release",
+    "cargo build -p reactor-ffi -p reactor-robot-lib --release",
     "uv build --wheel --out-dir dist",
 ]
 
@@ -217,8 +219,10 @@ run = [
     # this suite is nothing but live-session calls, so it needs a real build
     # rather than skipping quietly. Same command build:wheel uses, and same
     # reasoning as test:js:integration-tests's explicit sequential steps below.
-    # With `export`, for the reactor-robot tool test_episode_results_e2e runs.
-    "cargo build -p reactor-ffi --release --features export",
+    # libreactor_robot for reactor_sdk.robot, and the reactor-robot tool with
+    # `export`, which test_episode_results_e2e runs.
+    "cargo build -p reactor-ffi -p reactor-robot-lib --release",
+    "cargo build -p reactor-robot-ffi --release --features export",
     # No --reruns here: retrying a transient failure (the live model's shared
     # session-creation quota, its capacity pool, a session/SDP poll timing
     # out) is scripts/retry.sh's job now, wrapping just this line — not a
@@ -369,6 +373,12 @@ description = "[Build] Build libreactor_ffi in release mode (what the C++ SDK li
 # resolve the symbols the resulting .so needs. Two compilers, two tasks, so
 # neither run has to guess which is which.
 run = "cargo build -p reactor-ffi --release"
+
+[tasks."build:robot"]
+description = "[Build] Build libreactor_robot in release mode (what reactor_sdk.robot loads)"
+# The Robot SDK's C library, apart from libreactor_ffi. Same toolchain needs as
+# `build:ffi`: it links its own copy of libwebrtc.
+run = "cargo build -p reactor-robot-lib --release"
 
 [tasks."build:cpp"]
 description = "[Build] Configure + build the C++ SDK and its examples (needs build:ffi first)"

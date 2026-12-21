@@ -37,6 +37,16 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `reactor_sdk.robot` uses a second native library, `libreactor_robot`. The
+  robot's and the operator's functions (`reactor_robot_*`,
+  `reactor_operator_*`, `reactor_capture_*` and `reactor_episode_run_*`) moved
+  there from `libreactor_ffi`, with the same names and signatures. The wheel
+  carries both libraries, so an installed SDK needs no change. Strings that
+  `libreactor_robot` returns are released with its own
+  `reactor_robot_free_string`, not with `reactor_free_string`. Set
+  `REACTOR_ROBOT_LIB` to load `libreactor_robot` from another path, as
+  `REACTOR_FFI_LIB` does for `libreactor_ffi`. A local build makes it with
+  `cargo build -p reactor-robot-lib --release`.
 - `ViewFrame.capture_time_us` is `int | None`: `on_frame` gives None for a
   frame with no stamp. Frames inside `OperatorActions` always have one.
 

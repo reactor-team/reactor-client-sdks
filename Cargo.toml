@@ -6,6 +6,8 @@ members = [
     "crates/reactor-ffi-support",
     "crates/reactor-wasm",
     "crates/reactor-robot",
+    "crates/reactor-robot-ffi",
+    "crates/reactor-robot-ffi/lib",
 ]
 resolver = "2"
 

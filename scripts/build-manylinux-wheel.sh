@@ -59,10 +59,12 @@ fi
 # ── Native library ───────────────────────────────────────────────────────────
 # reactor-webrtc-sys downloads the prebuilt libwebrtc for this triple itself, into
 # OUT_DIR under /io/target — inside the mount, so nothing crosses the host boundary.
-echo "::group::Build libreactor_ffi"
-cargo build -p reactor-ffi --release
+# Two libraries: libreactor_ffi, and libreactor_robot for reactor_sdk.robot.
+echo "::group::Build libreactor_ffi and libreactor_robot"
+cargo build -p reactor-ffi -p reactor-robot-lib --release
 LIB=/io/target/release/libreactor_ffi.so
-ls -lh "${LIB}"
+ROBOT_LIB=/io/target/release/libreactor_robot.so
+ls -lh "${LIB}" "${ROBOT_LIB}"
 echo "::endgroup::"
 
 # ── Wheel ────────────────────────────────────────────────────────────────────
@@ -75,7 +77,7 @@ cd /io/sdks/python
 # Deliberately no REACTOR_WHEEL_PLATFORM_TAG: hatchling tags this `linux_<arch>`,
 # and auditwheel below replaces that with the policy the binary has actually earned.
 # auditwheel is the authority on that, not this script.
-REACTOR_FFI_LIB="${LIB}" "${PYTHON}" -m uv build --wheel --out-dir /io/dist-unrepaired
+REACTOR_FFI_LIB="${LIB}" REACTOR_ROBOT_LIB="${ROBOT_LIB}" "${PYTHON}" -m uv build --wheel --out-dir /io/dist-unrepaired
 ls -lh /io/dist-unrepaired
 echo "::endgroup::"
 

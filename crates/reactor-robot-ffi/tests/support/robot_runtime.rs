@@ -36,21 +36,22 @@ pub use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 pub use reactor_core::reactor::ReactorDeps;
 pub use reactor_core::runtime::TokioPlatform;
 pub use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
-pub use reactor_ffi::robot::{
+pub use reactor_robot::{Mode, ReconnectConfig, RobotConfig};
+pub use reactor_robot_ffi::robot::{
     connect_with_deps, connect_with_media, MediaReceived, Registration, REACTOR_PENDING_ACTIONS,
     REACTOR_PENDING_DISCONNECTED, REACTOR_PENDING_FAILED, REACTOR_PENDING_OTHER_EPISODE,
     REACTOR_PENDING_SKIPPED, REACTOR_PIXEL_FORMAT_RGB8, REACTOR_ROBOT_CANCELLED,
     REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED,
     REACTOR_ROBOT_OK, REACTOR_ROBOT_PENDING, REACTOR_ROBOT_UNKNOWN_CAMERA,
 };
-pub use reactor_ffi::{
+pub use reactor_robot_ffi::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
     reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
-    reactor_free_string, reactor_robot_camera, reactor_robot_capture_begin,
-    reactor_robot_clock_now_us, reactor_robot_connect, reactor_robot_connect_cancel,
-    reactor_robot_connect_free, reactor_robot_connect_wait, reactor_robot_destroy,
-    reactor_robot_end_episode, reactor_robot_episode_record, reactor_robot_episode_run,
-    reactor_robot_episode_steps, reactor_robot_execute, reactor_robot_media_received,
+    reactor_robot_camera, reactor_robot_capture_begin, reactor_robot_clock_now_us,
+    reactor_robot_connect, reactor_robot_connect_cancel, reactor_robot_connect_free,
+    reactor_robot_connect_wait, reactor_robot_destroy, reactor_robot_end_episode,
+    reactor_robot_episode_record, reactor_robot_episode_run, reactor_robot_episode_steps,
+    reactor_robot_execute, reactor_robot_free_string, reactor_robot_media_received,
     reactor_robot_on_actions, reactor_robot_on_connection, reactor_robot_on_episode,
     reactor_robot_on_hold, reactor_robot_run_stats, reactor_robot_run_wait, reactor_robot_send,
     reactor_robot_send_pending, reactor_robot_session_id, reactor_robot_set,
@@ -60,7 +61,6 @@ pub use reactor_ffi::{
     ReactorRobotActionRow, ReactorRobotActions, ReactorRobotConnect, ReactorRobotConnectionEvent,
     ReactorRobotFrame, ReactorRobotHold,
 };
-pub use reactor_robot::{Mode, ReconnectConfig, RobotConfig};
 pub use serde_json::{json, Value};
 
 pub const API_URL: &str = "http://localhost:8080";
@@ -532,6 +532,6 @@ pub fn wait_for(what: &str, done: impl Fn() -> bool) {
 pub unsafe fn take_message(error: *mut c_char) -> String {
     assert!(!error.is_null(), "a failed call stores a message");
     let message = CStr::from_ptr(error).to_str().unwrap().to_owned();
-    reactor_free_string(error);
+    reactor_robot_free_string(error);
     message
 }

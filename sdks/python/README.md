@@ -597,7 +597,7 @@ ep.record("episodes/0001")
 ```
 
 ```sh
-cargo build -p reactor-ffi --release --features export
+cargo build -p reactor-robot-ffi --release --features export
 target/release/reactor-robot export episodes/0001 --format lerobot --out dataset
 target/release/reactor-robot export episodes/0001 --format mcap --out episode.mcap
 ```
@@ -816,6 +816,11 @@ next to the installed package (where the wheels put it), then `target/release/`
 in an enclosing checkout. On a platform with no wheel, `cargo build -p
 reactor-ffi --release` and an install from source is the whole story, and
 `REACTOR_FFI_LIB` points the installed SDK at a local build.
+
+`reactor_sdk.robot` uses a second library, `libreactor_robot`, which the same
+wheels carry beside `libreactor_ffi`. It is resolved the same way, with
+`REACTOR_ROBOT_LIB` first; build it with `cargo build -p reactor-robot-lib
+--release`.
 
 Rebuild it after pulling changes under `crates/`: a signature that moved in the
 FFI but not in your build fails at the call rather than at load, so it looks like

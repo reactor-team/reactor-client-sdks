@@ -442,7 +442,7 @@ fn run_stats_json(stats: &RunStats, running: bool) -> serde_json::Value {
 
 /// Store what the robot's newest loop did in `*stats_json_out`, a JSON
 /// object the caller releases with
-/// [`reactor_free_string`](crate::reactor_free_string), or the JSON `null`
+/// [`reactor_robot_free_string`](crate::reactor_robot_free_string), or the JSON `null`
 /// before the robot ever ran: `running` (whether its loop has yet to leave
 /// its last tick: a run asked to stop runs until it has), `hz`,
 /// `ticks`, `missed_ticks` (skipped as the loop fell behind), `sent`,

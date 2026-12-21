@@ -1,6 +1,6 @@
 """The robot: a connection to a policy model, its captures, and its actions.
 
-Everything here is a thin layer over the robot's C ABI in libreactor_ffi,
+Everything here is a thin layer over the robot's C ABI in libreactor_robot,
 reached through the same ctypes bindings as `reactor_sdk`. The library is
 loaded on first use, not on import.
 """
@@ -1049,7 +1049,7 @@ class Robot:
 
         Raises:
             RuntimeError: The robot is already connected, or the loaded
-                libreactor_ffi has no robot functions.
+                libreactor_robot has no robot functions.
         """
         lib = _lib()
         with self._lock:
@@ -1272,7 +1272,7 @@ class Robot:
         try:
             return ctypes.string_at(ptr).decode("utf-8")
         finally:
-            lib.reactor_free_string(ctypes.c_void_p(ptr))
+            lib.reactor_robot_free_string(ctypes.c_void_p(ptr))
 
     @property
     def media_received(self) -> MediaReceived:
@@ -1298,14 +1298,14 @@ class Robot:
         if not _ffi.has_robot_accessors(self._lib):
             raise RobotError(
                 _ffi.ROBOT_INVALID_ARGUMENT,
-                f"{name} needs a newer libreactor_ffi than the one loaded",
+                f"{name} needs a newer libreactor_robot than the one loaded",
             )
 
     def _require_episodes(self, name: str) -> None:
         if not _ffi.has_robot_episodes(self._lib):
             raise RobotError(
                 _ffi.ROBOT_INVALID_ARGUMENT,
-                f"{name} needs a newer libreactor_ffi than the one loaded",
+                f"{name} needs a newer libreactor_robot than the one loaded",
             )
 
     def capture(self) -> Capture:
@@ -1543,7 +1543,7 @@ class Robot:
         if not _ffi.has_robot_episode_runs(self._lib):
             raise RobotError(
                 _ffi.ROBOT_INVALID_ARGUMENT,
-                "run_episode() needs a newer libreactor_ffi than the one loaded",
+                "run_episode() needs a newer libreactor_robot than the one loaded",
             )
         if max_steps is not None and max_steps < 0:
             raise InvalidArgumentError(
@@ -1571,7 +1571,7 @@ class Robot:
         try:
             raw = json.loads(ctypes.string_at(result.value).decode())
         finally:
-            lib.reactor_free_string(result)
+            lib.reactor_robot_free_string(result)
         return EpisodeSummary(
             episode=episode,
             result=str(raw["result"]),
@@ -1614,7 +1614,7 @@ class Robot:
         try:
             raw = json.loads(ctypes.string_at(steps.value).decode())
         finally:
-            lib.reactor_free_string(steps)
+            lib.reactor_robot_free_string(steps)
         return [EpisodeStep._from_json(step) for step in raw]
 
     def record_episode(self, episode: Episode | int, path: str | Path) -> EpisodeRecording:
@@ -1653,7 +1653,7 @@ class Robot:
         try:
             raw = json.loads(ctypes.string_at(recording.value).decode())
         finally:
-            lib.reactor_free_string(recording)
+            lib.reactor_robot_free_string(recording)
         return EpisodeRecording(
             path=Path(raw["path"]),
             session_id=str(raw["session_id"]),
@@ -1810,7 +1810,7 @@ class Robot:
         if not _ffi.has_robot_executed(lib):
             raise RobotError(
                 _ffi.ROBOT_INVALID_ARGUMENT,
-                "executed() needs a newer libreactor_ffi than the one loaded",
+                "executed() needs a newer libreactor_robot than the one loaded",
             )
         step = ctypes.c_uint64()
         error = ctypes.c_void_p()
@@ -1977,14 +1977,14 @@ class Robot:
 
         Raises:
             TypeError: `callback` is neither callable nor None.
-            RuntimeError: The loaded libreactor_ffi has no episode callback.
+            RuntimeError: The loaded libreactor_robot has no episode callback.
         """
         if callback is _UNSET:
             return lambda fn: self.on_episode(fn, loop=loop)
-        if not _ffi.has_robot_on_episode(_ffi.get_lib()):
+        if not _ffi.has_robot_on_episode(_ffi.get_robot_lib()):
             raise RuntimeError(
-                "on_episode(): the loaded libreactor_ffi has no robot episode callback; "
-                "rebuild it with `cargo build -p reactor-ffi --release`"
+                "on_episode(): the loaded libreactor_robot has no robot episode callback; "
+                "rebuild it with `cargo build -p reactor-robot-lib --release`"
             )
         if callback is None:
             self._episode_route = None
@@ -2311,7 +2311,7 @@ class Robot:
         try:
             raw = json.loads(ctypes.string_at(out.value).decode())
         finally:
-            lib.reactor_free_string(out)
+            lib.reactor_robot_free_string(out)
         return None if raw is None else RunStats._from_json(raw)
 
     def run(self, hz: float | None = None) -> RunStats | None:

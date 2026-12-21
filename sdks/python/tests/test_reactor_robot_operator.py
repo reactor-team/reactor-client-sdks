@@ -1,4 +1,4 @@
-"""`reactor_sdk.robot.Operator` against a faked `libreactor_ffi`.
+"""`reactor_sdk.robot.Operator` against a faked `libreactor_robot`.
 
 The fake implements the operator's C ABI over plain Python data, resolving
 names to watch as the library does: a camera's name to its view, any other
@@ -42,7 +42,7 @@ def _value(arg: Any) -> Any:
 
 
 class FakeOperatorLib:
-    """The operator half of the C ABI, plus `reactor_free_string`."""
+    """The operator half of the C ABI, plus `reactor_robot_free_string`."""
 
     CAMERAS = ("scene", "wrist")
     OUTPUTS = ("main_video", "scene_view", "wrist_view")
@@ -228,7 +228,7 @@ class FakeOperatorLib:
         self._string(error_out, self.error_message)
         return status
 
-    def reactor_free_string(self, ptr: Any) -> None:
+    def reactor_robot_free_string(self, ptr: Any) -> None:
         self.freed_strings.append(_value(ptr))
 
     def reactor_operator_connect(
@@ -265,7 +265,7 @@ class FakeOperatorLib:
 @pytest.fixture
 def lib(monkeypatch: pytest.MonkeyPatch) -> FakeOperatorLib:
     fake = FakeOperatorLib()
-    monkeypatch.setattr(_ffi, "get_lib", lambda: fake)
+    monkeypatch.setattr(_ffi, "get_robot_lib", lambda: fake)
     return fake
 
 
@@ -306,7 +306,7 @@ class TestConnect:
     def test_a_library_without_the_operator_functions_is_refused(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(_ffi, "get_lib", lambda: object())
+        monkeypatch.setattr(_ffi, "get_robot_lib", lambda: object())
 
         with pytest.raises(RuntimeError, match="no operator functions"):
             Operator.connect("sess_1", local=True)
@@ -904,27 +904,27 @@ class TestEpisodes:
 
 def _library_available() -> bool:
     try:
-        return Path(_ffi._find_lib()).is_file()
+        return Path(_ffi._find_robot_lib()).is_file()
     except FileNotFoundError:
         return False
 
 
 needs_library = pytest.mark.skipif(
     not _library_available(),
-    reason="libreactor_ffi not built; run `cargo build -p reactor-ffi --release`",
+    reason="libreactor_robot not built; run `cargo build -p reactor-robot-lib --release`",
 )
 
 
 @needs_library
 class TestRealLibrary:
     def test_the_library_exports_every_operator_function(self) -> None:
-        assert _ffi.has_operator(_ffi.get_lib())
-        assert _ffi.has_operator_episodes(_ffi.get_lib())
-        assert _ffi.has_operator_commands(_ffi.get_lib())
-        assert _ffi.has_operator_frames(_ffi.get_lib())
+        assert _ffi.has_operator(_ffi.get_robot_lib())
+        assert _ffi.has_operator_episodes(_ffi.get_robot_lib())
+        assert _ffi.has_operator_commands(_ffi.get_robot_lib())
+        assert _ffi.has_operator_frames(_ffi.get_robot_lib())
 
     def test_an_end_with_an_unknown_result_is_an_invalid_argument(self) -> None:
-        lib = _ffi.get_lib()
+        lib = _ffi.get_robot_lib()
         error = ctypes.c_void_p()
 
         assert lib.reactor_operator_on_episode(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
@@ -933,7 +933,7 @@ class TestRealLibrary:
             reactor_sdk.robot._robot._check(lib, status, error)
 
     def test_a_config_without_a_session_is_an_invalid_argument(self) -> None:
-        lib = _ffi.get_lib()
+        lib = _ffi.get_robot_lib()
         handle, error = ctypes.c_void_p(), ctypes.c_void_p()
 
         status = lib.reactor_operator_connect(
@@ -944,7 +944,7 @@ class TestRealLibrary:
         assert handle.value is None
 
     def test_null_handles_are_answered_not_crashed_on(self) -> None:
-        lib = _ffi.get_lib()
+        lib = _ffi.get_robot_lib()
 
         assert lib.reactor_operator_destroy(None) == 0
         assert lib.reactor_operator_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT

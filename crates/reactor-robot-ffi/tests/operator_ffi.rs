@@ -32,20 +32,20 @@ use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
-use reactor_ffi::operator::{
+use reactor_robot::OperatorConfig;
+use reactor_robot_ffi::operator::{
     connect_operator_with_deps, reactor_operator_on_actions, ReactorOperatorActions,
     ReactorViewFrame,
 };
-use reactor_ffi::robot::{
+use reactor_robot_ffi::robot::{
     REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
     REACTOR_ROBOT_OK,
 };
-use reactor_ffi::{
-    reactor_free_string, reactor_operator_commands, reactor_operator_destroy,
-    reactor_operator_on_frame, reactor_operator_send_command, reactor_operator_watch,
+use reactor_robot_ffi::{
+    reactor_operator_commands, reactor_operator_destroy, reactor_operator_on_frame,
+    reactor_operator_send_command, reactor_operator_watch, reactor_robot_free_string,
     ReactorOperator,
 };
-use reactor_robot::OperatorConfig;
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -320,7 +320,7 @@ fn destroy_waits_for_the_callback_in_flight_and_none_runs_after() {
 unsafe fn take_json(out: *mut c_char) -> Value {
     assert!(!out.is_null(), "the library stored no string");
     let text = CStr::from_ptr(out).to_str().unwrap().to_string();
-    reactor_free_string(out);
+    reactor_robot_free_string(out);
     serde_json::from_str(&text).expect("JSON")
 }
 
@@ -328,7 +328,7 @@ unsafe fn take_json(out: *mut c_char) -> Value {
 unsafe fn take_error(out: *mut c_char) -> String {
     assert!(!out.is_null(), "the library stored no error");
     let text = CStr::from_ptr(out).to_str().unwrap().to_string();
-    reactor_free_string(out);
+    reactor_robot_free_string(out);
     text
 }
 
@@ -454,7 +454,7 @@ unsafe fn watch(operator: *mut ReactorOperator, names: &str) {
     let status =
         reactor_operator_watch(operator, names.as_ptr(), &mut watched, std::ptr::null_mut());
     assert_eq!(status, REACTOR_ROBOT_OK);
-    reactor_free_string(watched);
+    reactor_robot_free_string(watched);
 }
 
 #[test]

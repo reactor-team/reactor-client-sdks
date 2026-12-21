@@ -18,11 +18,12 @@ mise run test:python:integration-tests
 ```
 
 Or directly — useful for iterating on one test without paying the full task's
-build step each time. `reactor_sdk` talks to `libreactor_ffi` through ctypes, so
-the native library has to actually be built first, from the repo root:
+build step each time. `reactor_sdk` talks to `libreactor_ffi` through ctypes, and
+`reactor_sdk.robot` to `libreactor_robot`, so the native libraries have to
+actually be built first, from the repo root:
 
 ```sh
-cargo build -p reactor-ffi --release
+cargo build -p reactor-ffi -p reactor-robot-lib --release
 ```
 
 Then, from `sdks/python`:
@@ -123,11 +124,11 @@ model's step results, records them, and exports them with `reactor-robot
 export` as a LeRobot dataset and as an MCAP file, against the same variant with
 explicit episodes, which must save step results and its observations
 (`save_observations`). The tool is built with its `export` feature: `cargo
-build -p reactor-ffi --release --features export`, or point `REACTOR_ROBOT_CLI`
-at the binary.
+build -p reactor-robot-ffi --release --features export`, or point
+`REACTOR_ROBOT_CLI` at the binary.
 
 `test_robot_replay_e2e.py` runs the `reactor-robot replay` command-line tool,
-built with `libreactor_ffi` (`cargo build -p reactor-ffi --release`, or point
+built from `reactor-robot-ffi` (`cargo build -p reactor-robot-ffi --release`, or point
 `REACTOR_ROBOT_CLI` at the binary). It replays a recording of three cameras,
 `scene`, `wrist_left` and `wrist_right`, plus a state, with a late camera, lost
 frames, a cut link and stamps that go back injected, and checks that the model's

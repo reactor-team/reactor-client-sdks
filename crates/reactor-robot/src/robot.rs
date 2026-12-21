@@ -5,7 +5,8 @@
 //! none of the model's outputs, so the runtime, which starts every output
 //! paused, never spends bandwidth on media the robot would throw away.
 //!
-//! A robot joins its session as [`ROBOT_ROLE`], and sends only the commands
+//! A robot joins its session as [`RobotConfig::role`], [`ROBOT_ROLE`](crate::ROBOT_ROLE) by
+//! default, a role that must step the policy, and sends only the commands
 //! the model's `joined` lists for that role ([`join_role`](crate::join_role)).
 //!
 //! Once connected, a robot measures the offset between its clock and the
@@ -68,7 +69,7 @@ use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::hold::{Hold, HoldMonitor};
-use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
+use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined};
 use crate::pending::{PendingActions, PendingCaptures};
 use crate::reconnect::{ConnectionDelivery, ConnectionEvent, ConnectionState, Link};
 use crate::registry::{set_command, set_data, CameraMismatch, Registry, SetError};
@@ -114,7 +115,7 @@ pub enum RobotError {
     /// field the model does not have, or the model refused it.
     #[error(transparent)]
     Set(#[from] SetError),
-    /// The robot could not join its session as [`ROBOT_ROLE`].
+    /// The robot could not join its session as [`RobotConfig::role`].
     #[error(transparent)]
     Join(#[from] JoinError),
     /// The connect was cancelled, its outcome was already taken, or a wait
@@ -1387,7 +1388,7 @@ impl Robot {
     }
 
     /// Starts a session of the model, waits until it is ready, joins it as
-    /// [`ROBOT_ROLE`], and publishes the cameras; returns a [`RobotFuture`]
+    /// [`RobotConfig::role`], and publishes the cameras; returns a [`RobotFuture`]
     /// to await, or to block on with [`RobotFuture::result`].
     ///
     /// The future holds the robot on its own, so it may move to another
@@ -1584,7 +1585,7 @@ impl Robot {
     /// this sends, or sent by [`Robot::set`] after it, never before. None is
     /// left out, and the model ends with the newest value.
     async fn join_and_publish(&self) -> Result<(Joined, Vec<String>), RobotError> {
-        let joined = join(&self.reactor, ROBOT_ROLE).await?;
+        let joined = join(&self.reactor, &self.config.role, true).await?;
         self.stepper.set_history(joined.history, joined.period_us);
         let tracks = self.reactor.tracks();
         let (checked, fields, turn) = {

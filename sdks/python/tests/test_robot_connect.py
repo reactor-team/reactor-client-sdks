@@ -1,5 +1,5 @@
 """`Robot.connect` and the robot as a context manager, against the faked
-`libreactor_ffi` in `conftest.py`."""
+`libreactor_robot` in `conftest.py`."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ class TestConnect:
     def test_a_library_without_the_robot_functions_is_refused(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(_ffi, "get_lib", lambda: object())
+        monkeypatch.setattr(_ffi, "get_robot_lib", lambda: object())
 
         with pytest.raises(RuntimeError, match="no robot functions"):
             Robot("robot-echo", local=True).connect()
@@ -305,7 +305,7 @@ class TestContextManager:
         with robot.capture() as capture:
             capture.state({"joints": [0.0]})
         robot.send(capture)
-        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+        with pytest.raises(RobotError, match="newer libreactor_robot"):
             _ = robot.session_id
         robot.close()
 
@@ -320,7 +320,7 @@ class TestContextManager:
         robot = Robot("robot-echo", local=True).connect().result(5)
         assert robot.session_id == "sess_1"
         episode = robot.start_episode()
-        with pytest.raises(RobotError, match="newer libreactor_ffi"):
+        with pytest.raises(RobotError, match="newer libreactor_robot"):
             robot.run_episode(episode)
         assert robot.end_episode(episode) is True
         robot.close()

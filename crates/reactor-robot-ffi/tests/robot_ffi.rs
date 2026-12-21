@@ -566,7 +566,7 @@ fn an_episodes_step_results_are_read_and_recorded_through_the_c_abi() {
             REACTOR_ROBOT_OK
         );
         let steps: Value = serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
-        reactor_free_string(json);
+        reactor_robot_free_string(json);
         assert_eq!(steps.as_array().unwrap().len(), 1);
         assert_eq!(steps[0]["chunk"], json!([[0.5]]));
         assert_eq!(steps[0]["files"][0]["name"], "step.json");
@@ -579,7 +579,7 @@ fn an_episodes_step_results_are_read_and_recorded_through_the_c_abi() {
         );
         let recording: Value =
             serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
-        reactor_free_string(json);
+        reactor_robot_free_string(json);
         // The id the robot minted for its local session, not the transport's.
         let session_id = recording["session_id"].as_str().unwrap();
         assert_ne!(session_id, "sess_1");
@@ -603,7 +603,7 @@ fn an_episodes_step_results_are_read_and_recorded_through_the_c_abi() {
             REACTOR_ROBOT_OK
         );
         assert_eq!(CStr::from_ptr(json).to_str().unwrap(), "[]");
-        reactor_free_string(json);
+        reactor_robot_free_string(json);
         assert_eq!(
             reactor_robot_episode_steps(ptr::null_mut(), 1, &mut json, ptr::null_mut()),
             REACTOR_ROBOT_INVALID_ARGUMENT
@@ -765,7 +765,7 @@ fn the_session_id_and_the_media_received_are_read_through_the_c_abi() {
     unsafe {
         let id = reactor_robot_session_id(robot);
         assert_eq!(CStr::from_ptr(id).to_str().unwrap(), "sess_1");
-        reactor_free_string(id);
+        reactor_robot_free_string(id);
 
         let (mut video, mut audio) = (u64::MAX, u64::MAX);
         let status = reactor_robot_media_received(robot, &mut video, &mut audio);
@@ -899,7 +899,7 @@ fn a_pending_connect_hands_out_its_robot_once() {
         reactor_robot_connect_free(connect);
         let session = reactor_robot_session_id(robot);
         assert!(!session.is_null());
-        reactor_free_string(session);
+        reactor_robot_free_string(session);
         assert_eq!(reactor_robot_destroy(robot), 0);
     }
 }
@@ -1168,7 +1168,7 @@ fn send_pending_refuses_what_send_refuses_and_then_never_calls_back() {
             ),
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
-        reactor_free_string(error);
+        reactor_robot_free_string(error);
 
         // Sent, then the robot is destroyed: nothing calls back after that.
         let stamp = send_pending(robot, outcomes);
@@ -1328,7 +1328,7 @@ fn a_robot_that_loses_its_connection_holds_reconnects_and_plays_on_through_the_c
     unsafe {
         let id = reactor_robot_session_id(robot);
         assert_eq!(text(id).as_deref(), Some("sess_1"));
-        reactor_free_string(id);
+        reactor_robot_free_string(id);
     }
 
     // The next chunk ends the hold and plays.

@@ -32,7 +32,7 @@ for the model's statuses, one a second, to land inside it at least three
 times.
 
 The binary comes from `REACTOR_ROBOT_CLI`, or from `target/release` or
-`target/debug` at the repository root; `cargo build -p reactor-ffi --release`
+`target/debug` at the repository root; `cargo build -p reactor-robot-ffi --release`
 builds it.
 """
 
@@ -82,7 +82,7 @@ def _cli() -> Path:
         if path.is_file():
             return path
     pytest.fail(
-        "no reactor-robot binary: run `cargo build -p reactor-ffi --release` "
+        "no reactor-robot binary: run `cargo build -p reactor-robot-ffi --release` "
         "or set REACTOR_ROBOT_CLI"
     )
 

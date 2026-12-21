@@ -12,10 +12,14 @@
 //! ```
 //!
 //! A [`Robot`](crate::Robot) joins as [`ROBOT_ROLE`] and an
-//! [`Operator`](crate::Operator) as [`OPERATOR_ROLE`], each as soon as it is
-//! connected. Each then sends only the commands its `joined` listed: any other
-//! is refused before it leaves, with [`CommandError::NotAllowed`], rather than
-//! by the model.
+//! [`Operator`](crate::Operator) as [`OPERATOR_ROLE`] by default, each as soon
+//! as it is connected; [`RobotConfig::role`](crate::RobotConfig::role) and
+//! [`OperatorConfig::role`](crate::OperatorConfig::role) name another role of
+//! the model's. What tells the two apart is `joined.step`, not the role's
+//! name: a robot's role must step the policy, and an operator's must not.
+//! Each then sends only the commands its `joined` listed: any other is refused
+//! before it leaves, with [`CommandError::NotAllowed`], rather than by the
+//! model.
 
 use reactor_core::error::CoreError;
 use std::sync::Mutex;
@@ -169,10 +173,17 @@ pub enum JoinError {
         /// The role the model gave.
         got: String,
     },
-    /// The model let the client join as [`ROBOT_ROLE`] but not step the
-    /// policy: `joined` said `step: false`, so no capture would ever drive it.
-    #[error("joined as {role:?}, but may not step the policy")]
+    /// A robot joined, but its role may not step the policy: `joined` said
+    /// `step: false`, so no capture would ever drive it.
+    #[error("joined as {role:?}, but role {role:?} may not step the policy, and a robot must")]
     CannotStep {
+        /// The role the model gave.
+        role: String,
+    },
+    /// An operator joined, but its role steps the policy: `joined` said
+    /// `step: true`, which is the robot's part, not an operator's.
+    #[error("joined as {role:?}, but role {role:?} steps the policy, and an operator must not")]
+    MustNotStep {
         /// The role the model gave.
         role: String,
     },
@@ -202,24 +213,36 @@ pub enum CommandError {
 
 /// Sends `join` as `role` on `reactor`'s session and reads the answer.
 ///
+/// `steps` is what the client needs of the role: `true` for a robot, whose
+/// role must step the policy, `false` for an operator, whose role must not.
+///
 /// # Errors
 ///
 /// See [`JoinError`].
-pub(crate) async fn join(reactor: &Reactor, role: &str) -> Result<Joined, JoinError> {
+pub(crate) async fn join(reactor: &Reactor, role: &str, steps: bool) -> Result<Joined, JoinError> {
     let reply = reactor
         .send_command(JOIN, json!({ "role": role }), None)
         .await?;
-    let joined = Joined::parse(reply.as_ref())?;
+    check(Joined::parse(reply.as_ref())?, role, steps)
+}
+
+/// Accepts `joined` as the answer to a `join` as `role` by a client that
+/// steps the policy (`steps`) or does not.
+///
+/// The check is on `joined.step`, never on the role's name: a model may name
+/// its roles as it likes.
+fn check(joined: Joined, role: &str, steps: bool) -> Result<Joined, JoinError> {
     if joined.role != role {
         return Err(JoinError::WrongRole {
             wanted: role.to_string(),
             got: joined.role,
         });
     }
-    if role == ROBOT_ROLE && !joined.step {
-        return Err(JoinError::CannotStep { role: joined.role });
+    match (steps, joined.step) {
+        (true, false) => Err(JoinError::CannotStep { role: joined.role }),
+        (false, true) => Err(JoinError::MustNotStep { role: joined.role }),
+        _ => Ok(joined),
     }
-    Ok(joined)
 }
 
 /// The `joined` a client holds in `cached`, while `reactor`'s session is
@@ -353,5 +376,71 @@ mod tests {
                 "{case:?}"
             );
         }
+    }
+
+    fn joined(role: &str, step: bool) -> Joined {
+        Joined::parse(Some(&reply(
+            json!({"role": role, "step": step, "commands": []}),
+        )))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_robot_takes_any_role_that_steps_the_policy() {
+        assert!(check(joined(ROBOT_ROLE, true), ROBOT_ROLE, true).is_ok());
+        let custom = check(joined("arm_left", true), "arm_left", true).unwrap();
+        assert_eq!((custom.role.as_str(), custom.step), ("arm_left", true));
+    }
+
+    #[test]
+    fn an_operator_takes_any_role_that_does_not_step_the_policy() {
+        assert!(check(joined(OPERATOR_ROLE, false), OPERATOR_ROLE, false).is_ok());
+        let custom = check(joined("viewer", false), "viewer", false).unwrap();
+        assert_eq!((custom.role.as_str(), custom.step), ("viewer", false));
+    }
+
+    #[test]
+    fn a_robot_refuses_a_role_that_may_not_step_and_names_it() {
+        // The role's name does not count: "robot" that may not step is refused,
+        // as is a custom one.
+        for role in [ROBOT_ROLE, "arm_left"] {
+            let error = check(joined(role, false), role, true).unwrap_err();
+            assert!(
+                matches!(&error, JoinError::CannotStep { role: r } if r == role),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(role) && message.contains("may not step"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_refuses_a_role_that_steps_and_names_it() {
+        // An operator that asks for "robot" and gets a role that steps is
+        // refused for the step, not for the name.
+        for role in [OPERATOR_ROLE, "teleop", ROBOT_ROLE] {
+            let error = check(joined(role, true), role, false).unwrap_err();
+            assert!(
+                matches!(&error, JoinError::MustNotStep { role: r } if r == role),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(role) && message.contains("steps the policy"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_role_than_the_one_asked_for_is_refused_first() {
+        let error = check(joined("operator", true), "arm_left", true).unwrap_err();
+        assert!(
+            matches!(&error, JoinError::WrongRole { wanted, got } if wanted == "arm_left" && got == "operator"),
+            "{error:?}"
+        );
     }
 }
