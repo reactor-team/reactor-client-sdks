@@ -9,6 +9,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The package description and new `keywords` say what the SDK is for (real-time
+  AI video, world models, WebRTC), so it can be found by searching npm. The
+  README gains a table of what you can build, with the model and typed package
+  for each.
+
 ## [3.5.0]
 
 ### Added

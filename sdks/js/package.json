@@ -1,7 +1,23 @@
 {
   "name": "@reactor-team/js-sdk",
   "version": "3.5.0",
-  "description": "Connect your JavaScript/TypeScript app to a live Reactor model in the browser.",
+  "description": "Real-time AI video in the browser: connect a JavaScript, TypeScript or React app to live, steerable video and world models on Reactor over WebRTC.",
+  "keywords": [
+    "reactor",
+    "real-time video",
+    "realtime",
+    "ai video",
+    "video generation",
+    "generative video",
+    "world model",
+    "interactive video",
+    "video-to-video",
+    "avatar",
+    "streaming",
+    "webrtc",
+    "react",
+    "sdk"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
