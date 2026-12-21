@@ -17,6 +17,21 @@ everything else running in a browser context — Electron, a game engine's webvi
 
 Full reference and guides live at **[docs.reactor.inc](https://docs.reactor.inc)**.
 
+## What you can build
+
+Reactor hosts real-time video and world models; this SDK connects to any of them.
+Each model also has a typed package (`@reactor-models/<model>`) built on this SDK.
+
+| You want to build | Model | Typed package |
+| --- | --- | --- |
+| A world you walk around with the keyboard | [HappyOyster](https://docs.reactor.inc/model-api-reference/happy-oyster/overview), [LingBot World 2](https://docs.reactor.inc/model-api-reference/lingbot-world-2/overview) | `@reactor-models/happy-oyster`, `@reactor-models/lingbot-world-2` |
+| A live video stream steered by text prompts | [Helios](https://docs.reactor.inc/model-api-reference/helios/overview), [Visko Orbis](https://docs.reactor.inc/model-api-reference/visko-orbis-stable/overview) | `@reactor-models/helios`, `@reactor-models/visko-orbis-stable` |
+| A webcam feed restyled live | [SANA-Streaming](https://docs.reactor.inc/model-api-reference/sana-streaming/overview), [X2](https://docs.reactor.inc/model-api-reference/x2/overview) | `@reactor-models/sana-streaming`, `@reactor-models/x2` |
+| A talking avatar from one photo | [Vidu S2-Avatar](https://docs.reactor.inc/model-api-reference/vidu-s2-avatar/overview) | use this SDK with `reactor/vidu-s2-avatar` |
+| Video clips with sound, played back to back | [FastH3](https://docs.reactor.inc/model-api-reference/fast-h3/overview), [FastH3-Omni](https://docs.reactor.inc/model-api-reference/fast-h3-omni/overview) | `@reactor-models/fast-h3`, `@reactor-models/fast-h3-omni` |
+
+The full, current list is the [model catalog](https://docs.reactor.inc/model-api-reference/overview).
+
 ## Install
 
 ```bash
