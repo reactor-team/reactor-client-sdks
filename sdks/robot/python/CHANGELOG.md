@@ -1,0 +1,115 @@
+# Changelog
+
+All notable changes to `reactor-robot-sdk` (import `reactor_robot`) are
+documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/);
+versioning follows [Semantic Versioning](https://semver.org/). The package is
+experimental: before 1.0, a minor release may change its API.
+
+## [Unreleased]
+
+## [0.1.0]
+
+### Added
+
+- **The robot SDK is its own package.** `reactor-robot-sdk`, imported as
+  `reactor_robot`, holds what was `reactor_sdk.robot` in `reactor-sdk` 1.17.0,
+  with its own version and its own wheel, which carries `libreactor_robot`
+  only. It does not depend on `reactor-sdk`. `reactor-sdk[robot]` installs it,
+  and `reactor_sdk.robot` re-exports it.
+- `Participant.connect(session_id, token, role=...)` joins a robot's session as
+  any role the model declares that does not step the policy. The role is
+  required. A participant watches outputs (`watch`, `on_frame`), receives the
+  joined actions (`on_actions`, `actions()`) and sends the commands the
+  model's `joined` lists for its role (`commands`, `send_command`); any other
+  command raises `CommandNotAllowedError` and nothing is sent. A role that
+  steps is refused at connect. `Operator` is a `Participant` that joins as
+  `operator` by default and adds the episode commands and the episode stream.
+- `Robot(..., role=...)` and `Operator.connect(..., role=...)` join as another
+  role than `robot` and `operator`. A robot's role must step the policy, an
+  operator's must not, whatever its name; the connect fails otherwise.
+- `reactor_robot.AuthError`, `fetch_jwt`, `DEFAULT_API_URL` and
+  `LOCAL_API_URL`: the package's own copies of `reactor_sdk`'s.
+
+### Changed
+
+- Exchanging `api_key` for a token raises `reactor_robot.AuthError`, not
+  `reactor_sdk.AuthError`, and the package logs to the `reactor_robot` logger,
+  not `reactor_sdk.robot`.
+- `from reactor_robot import *` no longer fails: `__all__` named
+  `EpisodeSummary` without importing it.
+
+### Moved from reactor-sdk
+
+The robot changes made in `reactor-sdk` after 1.17.0 and not released there.
+
+#### Added
+
+- `reactor_robot.Robot.on_episode(callback)` hears each episode boundary
+  of the session, whoever started or ended the episode: an `Episode` when one
+  starts, with its task, seed and metadata, and an `EpisodeEnded` when one
+  ends. Before, a robot knew only the episodes it started itself, so it could
+  not set the scene for an episode an operator or an evaluation script
+  started. Each boundary is heard once, in order with the actions. The native
+  library adds `reactor_robot_on_episode`. Experimental, as the rest of
+  `reactor_robot`.
+- `reactor_robot.Operator.send_command(command, data)` sends the model's
+  commands from the operator's own connection, and returns the model's reply,
+  or None when it answered with no message. `Operator.commands` lists the
+  commands the model's `joined` gives the operator's role, without `join`. A command the role
+  may not send raises the new `CommandNotAllowedError`, and nothing is sent.
+  With these, an operator sets a policy's inputs (`set_<field>`), calls its
+  events and pauses it (`set_policy_enabled`) without a second `Reactor`
+  connection. Experimental, as the rest of `reactor_robot`.
+- `reactor_robot.Operator.on_frame(callback)` hands over every frame of
+  the watched outputs as it arrives: the camera's name and a `ViewFrame` with
+  the capture stamp its metadata carries, to show the live cameras. It holds
+  only the newest frame of each track that the callback has not had, so a slow
+  callback sees fewer frames, not older ones. Before, an operator got a
+  camera's frames only inside the actions, one per step. Experimental, as the
+  rest of `reactor_robot`.
+
+#### Changed
+
+- `reactor_robot` uses a second native library, `libreactor_robot`. The
+  robot's and the operator's functions (`reactor_robot_*`,
+  `reactor_operator_*`, `reactor_capture_*` and `reactor_episode_run_*`) moved
+  there from `libreactor_ffi`, with the same names and signatures. The wheel
+  carries both libraries, so an installed SDK needs no change. (Since 0.1.0,
+  the `reactor-robot-sdk` wheel carries `libreactor_robot` alone.) Strings that
+  `libreactor_robot` returns are released with its own
+  `reactor_robot_free_string`, not with `reactor_free_string`. Set
+  `REACTOR_ROBOT_LIB` to load `libreactor_robot` from another path, as
+  `REACTOR_FFI_LIB` does for `libreactor_ffi`. A local build makes it with
+  `cargo build -p reactor-robot-lib --release`.
+- `ViewFrame.capture_time_us` is `int | None`: `on_frame` gives None for a
+  frame with no stamp. Frames inside `OperatorActions` always have one.
+- `Operator.episodes()` and `Robot.run_episodes()` run in `libreactor_robot`,
+  so every binding gets the same rules. `episodes()` takes the episodes and
+  their actions from the library's stream (`reactor_operator_episodes`),
+  which groups the actions of each episode, holds up to `maxsize` of them,
+  drops the oldest when full, and closes an episode at its end, at the next
+  start or when the stream or the operator closes. The stream also holds up
+  to `maxsize` episodes not yet taken: when one more starts, the oldest one
+  not taken, which has always ended already, is discarded with its actions.
+  `run_episodes()` runs its loop in the library (`reactor_robot_episodes_run`)
+  and calls `before_each` on the caller's thread; what `before_each` raises
+  stops the loop and is raised as before. The signatures and the results do not change. A negative
+  `max_steps` is now refused before the first `before_each`, not after the
+  first episode started; and `close()` from another thread between two
+  episodes raises `NotConnectedError`, as it already did during one, instead
+  of `RuntimeError`.
+
+#### Fixed
+
+- An `Operator` joins a step's actions to the frame of their capture also when
+  the frame arrives after the actions, as it does with a policy that answers
+  in a few milliseconds: the video is slower than the data channel. Before,
+  such actions came with the camera in `missing`, step after step. Now the
+  operator holds actions until each watched view has shown their frame, or a
+  later one, which means the frame never comes; what the model sent after
+  them waits behind them, in order. No timeout: a view no longer watched, a
+  disconnect or a lost session hand over what waits at once. Up to 64 events
+  are held: past that, the oldest held actions go with their camera in
+  `missing`, so a view that stops showing frames holds no more.

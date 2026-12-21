@@ -18,6 +18,10 @@ dependencies = []
 # Speaker and Microphone in reactor_sdk.devices. Optional because the SDK opens no
 # audio device of its own: only an application that wants one needs PortAudio.
 audio = ["sounddevice>=0.4.6"]
+# The Robot SDK, its own package (sdks/robot/python), re-exported here as
+# reactor_sdk.robot. Pinned to its minor version: it is experimental, and a minor
+# release may change its API before 1.0.
+robot = ["reactor-robot-sdk>=0.1,<0.2"]
 
 [project.urls]
 Repository = "https://github.com/reactor-team/reactor-client-sdks"
@@ -45,11 +49,17 @@ dev = [
     "av>=14",
 ]
 
+# Where uv finds the `robot` extra in this checkout, so uv.lock resolves before
+# reactor-robot-sdk is on PyPI, and an install with the extra here gets this
+# checkout's. Only uv reads it: the wheel's metadata keeps the plain requirement.
+[tool.uv.sources]
+reactor-robot-sdk = { path = "../robot/python", editable = true }
+
 [tool.hatch.build.targets.wheel]
-# reactor_sdk.robot, the robot SDK, is a subpackage and ships with it.
+# reactor_sdk.robot is only a re-export of reactor_robot, from the `robot` extra.
 packages = ["reactor_sdk"]
 
-# Bundles libreactor_ffi and libreactor_robot and turns the wheel into a platform wheel. See
+# Bundles libreactor_ffi and turns the wheel into a platform wheel. See
 # hatch_build.py; without a library present it falls back to a pure wheel, so an
 # editable install in a checkout still works.
 [tool.hatch.build.targets.wheel.hooks.custom]

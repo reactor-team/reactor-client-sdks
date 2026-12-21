@@ -57,9 +57,6 @@ on:
       - "sdks/python/**"
       - "crates/reactor-ffi/**"
       - "crates/reactor-ffi-support/**"
-      # libreactor_robot, the wheel's second library, and the crate it wraps.
-      - "crates/reactor-robot-ffi/**"
-      - "crates/reactor-robot/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release-python.yml"
@@ -209,7 +206,6 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             lib: libreactor_ffi.dylib
-            robot_lib: libreactor_robot.dylib
             # Rust's default floor for this target.
             wheel_tag: macosx_11_0_arm64
 
@@ -217,7 +213,6 @@ jobs:
             os: macos-15-intel
             target: x86_64-apple-darwin
             lib: libreactor_ffi.dylib
-            robot_lib: libreactor_robot.dylib
             # libwebrtc's x86_64 build requires 13.0, and the tag has to say so:
             # understating it lets pip install a wheel that then fails to load.
             wheel_tag: macosx_13_0_x86_64
@@ -227,7 +222,6 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             lib: reactor_ffi.dll
-            robot_lib: reactor_robot.dll
             wheel_tag: win_amd64
             # libwebrtc.lib is built /MT, so Rust must match or the link fails
             # with LNK2038.
@@ -279,13 +273,12 @@ jobs:
         if: matrix.macos_deployment_target != ''
         run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
 
-      # Two libraries: libreactor_ffi, and libreactor_robot for reactor_sdk.robot.
-      - name: Build libreactor_ffi and libreactor_robot
+      - name: Build libreactor_ffi
         if: matrix.container_image == ''
         shell: bash
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build -p reactor-ffi -p reactor-robot-lib --release --target ${{ matrix.target }}
+        run: cargo build -p reactor-ffi --release --target ${{ matrix.target }}
 
       - name: Build the wheel
         if: matrix.container_image == ''
@@ -293,11 +286,10 @@ jobs:
         env:
           # Absolute, because hatchling runs from sdks/python.
           REACTOR_FFI_LIB: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.lib }}
-          REACTOR_ROBOT_LIB: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.robot_lib }}
           REACTOR_WHEEL_PLATFORM_TAG: ${{ matrix.wheel_tag }}
         run: |
           set -euo pipefail
-          ls -lh "$REACTOR_FFI_LIB" "$REACTOR_ROBOT_LIB"
+          ls -lh "$REACTOR_FFI_LIB"
 
           # uv in a throwaway venv rather than through mise. This workflow needs one
           # tool, and asking mise for it cost both of these platforms: mise.lock
@@ -368,15 +360,7 @@ jobs:
           lib = _ffi.get_lib()
           assert lib.reactor_status(None) == b'disconnected'
           assert lib.reactor_destroy(None) == 0
-
-          # The second library, libreactor_robot, in the same process.
-          robot_library = pathlib.Path(_ffi._find_robot_lib())
-          print('robot library:', robot_library)
-          assert robot_library.is_relative_to(site), f'{robot_library} is not from the installed wheel ({site})'
-          robot = _ffi.get_robot_lib()
-          assert robot.reactor_robot_clock_now_us() >= 0
-          robot.reactor_robot_free_string(None)
-          print('wheel imports and calls into its bundled libraries ok')
+          print('wheel imports and calls into its bundled library ok')
           "
 
       # The suite, against the installed wheel, on each platform.
@@ -458,34 +442,12 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
-      # The robot tests run against local runtimes serving
-      # integration-tests/robot-echo, one per variant, as in ci.yml: no
-      # platform model serves the robot policy to the CI key. The rest of the
-      # suite runs against the platform. LOCAL_RUNTIMES=0: no local echo
-      # runtime, since nothing here connects to one.
-      - name: Start the local robot runtimes
-        env:
-          LOCAL_RUNTIMES: "0"
-          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
-        run: mise run integration:runtime:start
+      # The robot SDK's suite is the reactor-robot-sdk package's, with the
+      # robot-echo runtimes; this one runs against the platform only.
       - name: Integration tests (real FFI client, real model)
         env:
           INTEGRATION_TESTS_REACTOR_API_KEY: ${{ secrets.INTEGRATION_TESTS_REACTOR_API_KEY }}
-          # The robot tests only: integration-tests/robot-echo's variants.
-          REACTOR_ROBOT_LOCAL: "true"
-          REACTOR_ROBOT_API_URL: http://localhost:18082
-          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
-          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
-          REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
-          REACTOR_ROBOT_EXECUTED_API_URL: http://localhost:18086
         run: mise run test:python:integration-tests
-      - name: Upload the local robot runtimes' logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-release-robot-runtime-logs
-          path: integration-tests/.runtime/logs/
-          if-no-files-found: ignore
 
   # ── 2. GitHub release ───────────────────────────────────────────────────────
   release:
@@ -548,7 +510,7 @@ jobs:
           pip install reactor-sdk==${VERSION}
           \`\`\`
 
-          Each wheel bundles \`libreactor_ffi\` and \`libreactor_robot\` for its platform and is tagged
+          Each wheel bundles \`libreactor_ffi\` for its platform and is tagged
           \`py3-none-<platform>\`: the SDK reaches the native library through ctypes and
           links no libpython, so one wheel per platform covers every supported
           interpreter (3.10+).
