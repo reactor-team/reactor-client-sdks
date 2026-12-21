@@ -69,6 +69,11 @@ fn timeout(timeout_ms: i64) -> Option<Duration> {
 ///   the episode that arrive after its end.
 /// * Each episode holds up to `maxsize` actions not taken yet, and drops the
 ///   oldest when one more arrives.
+/// * The stream holds up to `maxsize` episodes not taken yet. When one more
+///   starts, the oldest episode not taken yet is discarded, with its actions.
+///   Only the newest episode can still be running, so a discarded episode has
+///   always closed: at its end, or at the next start. The episode running and
+///   the episodes already taken are never discarded.
 /// * An episode closes at its end, with how it ended; at the next start, with
 ///   no end; or when the stream closes ([`reactor_operator_episodes_close`])
 ///   or the operator is destroyed, with no end. Closing the stream detaches
@@ -205,7 +210,9 @@ pub unsafe extern "C" fn reactor_operator_episodes_next(
 /// Stop receiving episodes: the stream detaches, the episodes not taken yet
 /// are dropped, and the episode running closes with no end, so it receives no
 /// more actions; those it holds can still be taken. Idempotent; null is
-/// accepted. The ready callback is called once more.
+/// accepted. The ready callback is called once more, by the first close only:
+/// closing a closed stream calls it no more, so a ready callback may close its
+/// own stream.
 ///
 /// # Safety
 ///
@@ -225,8 +232,10 @@ pub unsafe extern "C" fn reactor_operator_episodes_close(episodes: *mut ReactorO
 /// only then may the host release what it refers to. Returns -1 when it is
 /// still running and could not be waited for, because the host is wedged
 /// inside it or because this was called from inside it; the stream is still
-/// released, but the callback must be kept alive. Null is accepted and
-/// returns 0.
+/// released, but the callback must be kept alive. The ready callback is
+/// never called again once this is called, not even by its own close, so a
+/// ready callback may free its own stream; that call returns -1. Null is
+/// accepted and returns 0.
 ///
 /// # Safety
 ///
@@ -240,8 +249,10 @@ pub unsafe extern "C" fn reactor_operator_episodes_free(
         return 0;
     }
     let episodes = Box::from_raw(episodes);
-    episodes.episodes.close();
+    // Retired before the close, so the close's wake-up cannot call the
+    // callback again: not even when this free runs inside it.
     let quiescence = episodes.gate.retire();
+    episodes.episodes.close();
     drop(episodes);
     match quiescence {
         Quiescence::Complete => 0,

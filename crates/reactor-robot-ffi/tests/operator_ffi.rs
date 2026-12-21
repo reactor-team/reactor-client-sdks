@@ -615,7 +615,7 @@ fn the_episode_stream_groups_the_actions_of_each_episode_in_order_and_ends_with_
         assert_eq!(
             reactor_operator_episodes(
                 operator,
-                2,
+                3,
                 Some(count_ready),
                 &*ready as *const AtomicUsize as *mut c_void,
                 &mut episodes,
@@ -642,8 +642,8 @@ fn the_episode_stream_groups_the_actions_of_each_episode_in_order_and_ends_with_
 
         connection.broadcast(of_episode(0, 1)); // no start heard: left out
         connection.broadcast(started(1));
-        for step in 1..=4 {
-            connection.broadcast(of_episode(step, 1)); // holds 2: keeps 3 and 4
+        for step in 0..=4 {
+            connection.broadcast(of_episode(step, 1)); // holds 3: keeps 2, 3 and 4
         }
         connection.broadcast(ended(1, "success"));
         connection.broadcast(of_episode(5, 1)); // after its end: left out
@@ -661,7 +661,7 @@ fn the_episode_stream_groups_the_actions_of_each_episode_in_order_and_ends_with_
             json!({"type": "episode_started", "episode_id": 1, "task": "pick",
                 "seed": null, "metadata": {}})
         );
-        assert_eq!(take_steps(first), (vec![3, 4], true));
+        assert_eq!(take_steps(first), (vec![2, 3, 4], true));
         assert_eq!(ended_json(first)["result"], json!("success"));
         assert_eq!(take_steps(second), (vec![6], true));
         assert_eq!(ended_json(second), Value::Null, "closed by the next start");
@@ -694,6 +694,122 @@ fn the_episode_stream_groups_the_actions_of_each_episode_in_order_and_ends_with_
             reactor_operator_episode_free(episode);
         }
         assert_eq!(reactor_operator_episodes_free(episodes), 0);
+    }
+}
+
+/// What a ready callback that closes or frees its own stream saw.
+#[derive(Default)]
+struct Reentry {
+    /// The stream, until the callback frees it.
+    episodes: std::sync::atomic::AtomicPtr<ReactorOperatorEpisodes>,
+    /// Free (`true`) rather than close.
+    free: bool,
+    calls: AtomicUsize,
+    depth: AtomicUsize,
+    deepest: AtomicUsize,
+    /// What free returned inside the callback, plus one; 0 before.
+    freed: std::sync::atomic::AtomicI32,
+    /// Set as the outermost call returns.
+    done: AtomicBool,
+}
+
+unsafe extern "C" fn close_or_free_from_ready(user_data: *mut c_void) {
+    let seen = &*(user_data as *const Reentry);
+    seen.calls.fetch_add(1, Ordering::SeqCst);
+    let depth = seen.depth.fetch_add(1, Ordering::SeqCst) + 1;
+    seen.deepest.fetch_max(depth, Ordering::SeqCst);
+    // A recursion would never end: stop it here, and let the asserts fail.
+    if depth < 8 {
+        if seen.free {
+            let episodes = seen.episodes.swap(std::ptr::null_mut(), Ordering::SeqCst);
+            if !episodes.is_null() {
+                let status = reactor_operator_episodes_free(episodes);
+                seen.freed.store(status + 1, Ordering::SeqCst);
+            }
+        } else {
+            // Unconditionally, on every call.
+            reactor_operator_episodes_close(seen.episodes.load(Ordering::SeqCst));
+        }
+    }
+    if seen.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
+        seen.done.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A stream of `operator` whose ready callback closes it (`free: false`) or
+/// frees it (`free: true`) the first time something arrives.
+unsafe fn reentrant_stream(
+    operator: *mut ReactorOperator,
+    connection: &RuntimeConnection,
+    free: bool,
+) -> Box<Reentry> {
+    let seen = Box::new(Reentry {
+        free,
+        ..Default::default()
+    });
+    let mut episodes: *mut ReactorOperatorEpisodes = std::ptr::null_mut();
+    assert_eq!(
+        reactor_operator_episodes(
+            operator,
+            8,
+            Some(close_or_free_from_ready),
+            &*seen as *const Reentry as *mut c_void,
+            &mut episodes,
+            std::ptr::null_mut()
+        ),
+        REACTOR_ROBOT_OK
+    );
+    seen.episodes.store(episodes, Ordering::SeqCst);
+    connection.broadcast(started(1));
+    wait_for("the ready callback to return", || {
+        seen.done.load(Ordering::SeqCst)
+    });
+    seen
+}
+
+#[test]
+fn closing_the_stream_from_inside_ready_calls_ready_once_more_and_no_more() {
+    let (operator, connection) = joined();
+    unsafe {
+        let seen = reentrant_stream(operator, &connection, false);
+        // The start of 1 called it, and its own close once more, inside it;
+        // the close inside that call changed nothing, so woke nobody.
+        assert_eq!(seen.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(seen.deepest.load(Ordering::SeqCst), 2);
+        let episodes = seen.episodes.load(Ordering::SeqCst);
+        assert!(
+            next_episode(episodes).is_none(),
+            "closed: episode 1 dropped"
+        );
+        connection.broadcast(started(2));
+        assert_eq!(reactor_operator_episodes_free(episodes), 0);
+        assert_eq!(
+            seen.calls.load(Ordering::SeqCst),
+            2,
+            "a closed stream hears nothing"
+        );
+        assert_eq!(reactor_operator_destroy(operator), 0);
+    }
+}
+
+#[test]
+fn freeing_the_stream_from_inside_ready_returns_minus_one_and_never_calls_ready_again() {
+    let (operator, connection) = joined();
+    unsafe {
+        let seen = reentrant_stream(operator, &connection, true);
+        assert_eq!(
+            seen.freed.load(Ordering::SeqCst) - 1,
+            -1,
+            "the callback was running: it could not be waited for"
+        );
+        // The gate was retired before the close, so the close's wake-up did
+        // not call it again.
+        assert_eq!(seen.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.deepest.load(Ordering::SeqCst), 1);
+        connection.broadcast(started(2));
+        connection.broadcast(of_episode(0, 2));
+        assert_eq!(reactor_operator_destroy(operator), 0);
+        assert_eq!(seen.calls.load(Ordering::SeqCst), 1);
     }
 }
 

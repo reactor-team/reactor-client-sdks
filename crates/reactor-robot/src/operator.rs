@@ -540,7 +540,11 @@ impl Operator {
     /// [`OperatorEpisode::ended`]. Actions of no episode whose start the
     /// stream heard, such as those of an episode that ran when it was made,
     /// are left out. Each episode holds up to `maxsize` actions not taken
-    /// yet, and drops the oldest when one more arrives. The stream ends once
+    /// yet, and drops the oldest when one more arrives. The stream holds up
+    /// to `maxsize` episodes not taken yet: when one more starts, the oldest
+    /// not taken is discarded with its actions. That one has always closed
+    /// already; the episode running and the episodes taken are never
+    /// discarded. The stream ends once
     /// the operator is dropped, and [`OperatorEpisodes::close`] ends it
     /// earlier.
     ///

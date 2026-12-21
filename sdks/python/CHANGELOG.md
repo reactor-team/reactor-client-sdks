@@ -60,10 +60,12 @@ versioning follows [Semantic Versioning](https://semver.org/).
   their actions from the library's stream (`reactor_operator_episodes`),
   which groups the actions of each episode, holds up to `maxsize` of them,
   drops the oldest when full, and closes an episode at its end, at the next
-  start or when the stream or the operator closes. `run_episodes()` runs its
-  loop in the library (`reactor_robot_episodes_run`) and calls `before_each`
-  on the caller's thread; what `before_each` raises stops the loop and is
-  raised as before. The signatures and the results do not change. A negative
+  start or when the stream or the operator closes. The stream also holds up
+  to `maxsize` episodes not yet taken: when one more starts, the oldest one
+  not taken, which has always ended already, is discarded with its actions.
+  `run_episodes()` runs its loop in the library (`reactor_robot_episodes_run`)
+  and calls `before_each` on the caller's thread; what `before_each` raises
+  stops the loop and is raised as before. The signatures and the results do not change. A negative
   `max_steps` is now refused before the first `before_each`, not after the
   first episode started; and `close()` from another thread between two
   episodes raises `NotConnectedError`, as it already did during one, instead

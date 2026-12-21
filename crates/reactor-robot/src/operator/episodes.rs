@@ -64,6 +64,12 @@ pub type EpisodesWaker = Arc<dyn Fn() + Send + Sync + 'static>;
 ///   the episode that arrive after its end.
 /// * Each episode holds up to `maxsize` actions not taken yet, and drops the
 ///   oldest when one more arrives.
+/// * The stream holds up to `maxsize` episodes not taken yet, too. When one
+///   more starts, the oldest episode not taken yet is discarded with its
+///   actions. Only the newest episode can still be running, so a discarded
+///   episode is always one that closed: at its end, or at the start of the
+///   next. The episode running and the episodes already taken are never
+///   discarded.
 /// * An episode closes at its end, with the [`EpisodeEnded`]; at the next
 ///   start, with no end; or when the stream or the operator closes, with no
 ///   end. Closing the stream detaches it: it hears nothing more.
@@ -236,6 +242,14 @@ impl StreamShared {
                     }),
                 };
                 state.current = Some(started.clone());
+                // Bounded as an episode's actions are: the oldest episode not
+                // taken yet makes room. It closed already, as the episode
+                // running is the one just closed above or none.
+                while state.started.len() >= self.maxsize {
+                    if let Some(oldest) = state.started.pop_front() {
+                        oldest.shared.discard();
+                    }
+                }
                 state.started.push_back(started);
                 self.ready.notify_all();
                 true
@@ -269,11 +283,18 @@ impl StreamShared {
     /// Closes the stream: the episode running closes with no end. With
     /// `drop_started`, the episodes not taken yet are dropped too; otherwise
     /// they are still handed out.
+    ///
+    /// Closing a stream that is closed already wakes nobody: nothing changed
+    /// that a take may give. So a waker that closes the stream is called at
+    /// most once more, not once per close.
     fn close(&self, drop_started: bool) {
         {
             let mut state = self.state.lock().unwrap();
             if drop_started {
                 state.started.clear();
+            }
+            if state.closed {
+                return;
             }
             if let Some(current) = state.current.take() {
                 current.shared.end(None);
@@ -305,6 +326,15 @@ impl EpisodeShared {
         }
         self.ready.notify_all();
         true
+    }
+
+    /// Closes the episode, if it is not, and releases the actions it holds:
+    /// nobody will take them, as nobody took the episode.
+    fn discard(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.actions.clear();
+        state.closed = true;
+        self.ready.notify_all();
     }
 
     /// Closes the episode, with `ended` when its end was heard.
@@ -575,6 +605,81 @@ mod tests {
         assert_eq!(
             drain_open(&stream),
             [(1, vec![3, 4], Some("success".into()))]
+        );
+    }
+
+    #[test]
+    fn the_stream_holds_maxsize_episodes_not_taken_and_discards_the_oldest() {
+        let streams = streams();
+        let stream = streams.open(maxsize(2), None);
+        streams.boundary(&started(1));
+        streams.actions(&actions(0, 1));
+        streams.boundary(&ended(1, "success"));
+        streams.boundary(&started(2));
+        streams.actions(&actions(1, 2));
+        let Pulled::Item(taken) = stream.next(NOW) else {
+            panic!("episode 2 was handed over");
+        };
+        assert_eq!(taken.episode().id, 1, "the oldest first");
+        // Episode 2 waits, closed at the start of 3; 3 is running, then
+        // closed at the start of 4, which discards 2: the oldest not taken.
+        streams.boundary(&started(3));
+        streams.actions(&actions(2, 3));
+        streams.boundary(&started(4));
+        streams.actions(&actions(3, 4));
+        // 3 waits; 5 discards it, and 4 waits with 5, which runs.
+        streams.boundary(&started(5));
+        streams.actions(&actions(4, 5));
+
+        // The episode taken before is untouched by the discards.
+        assert_eq!(taken.next(NOW).map_step(), Some(0));
+        assert_eq!(taken.next(NOW), Pulled::Ended);
+        assert_eq!(
+            drain_open(&stream),
+            [(4, vec![3], None), (5, vec![4], None)],
+            "4, closed by the start of 5, and 5, still running"
+        );
+    }
+
+    #[test]
+    fn a_discarded_episode_is_closed_and_releases_its_actions() {
+        let streams = streams();
+        let stream = streams.open(maxsize(1), None);
+        streams.boundary(&started(1));
+        streams.actions(&actions(0, 1));
+        // Peek at episode 1 without taking it from the stream.
+        let first = stream.shared.state.lock().unwrap().started[0].clone();
+        streams.boundary(&started(2));
+        assert!(first.closed());
+        assert_eq!(first.next(NOW), Pulled::Ended, "its actions were released");
+        let Pulled::Item(second) = stream.next(NOW) else {
+            panic!("episode 2 is the one left");
+        };
+        assert_eq!(second.episode().id, 2);
+        assert!(!second.closed(), "the episode running is never discarded");
+        assert!(stream.next(NOW).is_pending());
+    }
+
+    #[test]
+    fn closing_a_closed_stream_wakes_nobody() {
+        let streams = streams();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
+        let stream = streams.open(
+            maxsize(8),
+            Some(Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        stream.close();
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        stream.close();
+        streams.close_all();
+        drop(stream);
+        assert_eq!(
+            woken.load(Ordering::SeqCst),
+            1,
+            "only the first close changed anything"
         );
     }
 

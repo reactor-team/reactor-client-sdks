@@ -945,6 +945,11 @@ int reactor_operator_send_command(ReactorOperator *op, const char *command, cons
  *     episode that arrive after its end.
  *   - Each episode holds up to maxsize actions not taken yet, and drops the
  *     oldest when one more arrives.
+ *   - The stream holds up to maxsize episodes not taken yet.  When one more
+ *     starts, the oldest episode not taken yet is discarded, with its
+ *     actions.  Only the newest episode can still be running, so a discarded
+ *     episode has always closed: at its end, or at the next start.  The
+ *     episode running and the episodes already taken are never discarded.
  *   - An episode closes at its end, with how it ended; at the next start,
  *     with no end; or when the stream closes or the operator is destroyed,
  *     with no end.  Closing the stream detaches it.
@@ -1007,8 +1012,9 @@ int reactor_operator_episodes_next(
 /*
  * Stop receiving episodes: the stream detaches, the episodes not taken yet
  * are dropped, and the episode running closes with no end; the actions it
- * holds can still be taken.  The ready callback is called once more.
- * Idempotent; NULL is accepted.
+ * holds can still be taken.  The ready callback is called once more, by the
+ * first close only: closing a closed stream calls it no more, so a ready
+ * callback may close its own stream.  Idempotent; NULL is accepted.
  */
 void reactor_operator_episodes_close(ReactorOperatorEpisodes *episodes);
 
@@ -1017,7 +1023,9 @@ void reactor_operator_episodes_close(ReactorOperatorEpisodes *episodes);
  * it.  Episodes taken from it stay valid and must still be freed.
  * 0: the ready callback is not running and will never start, so release its
  * context.  -1: it is still running (wedged, or this was called from inside
- * it); keep the context alive.  NULL returns 0.
+ * it); keep the context alive.  The ready callback is never called again
+ * once this is called, not even from its own close, so a ready callback may
+ * free its own stream; that call returns -1.  NULL returns 0.
  */
 int reactor_operator_episodes_free(ReactorOperatorEpisodes *episodes);
 

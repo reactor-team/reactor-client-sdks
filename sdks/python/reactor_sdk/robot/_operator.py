@@ -619,7 +619,12 @@ class Operator:
         start this iterator heard, such as those of an episode that ran when
         it was made, are left out. Each episode holds up to `maxsize` actions
         not yet taken, and drops the oldest when one more arrives. The
-        iterator ends once the operator is closed, and `aclose()` stops it
+        iterator holds up to `maxsize` episodes not yet taken, too: when one
+        more starts, the oldest episode not yet taken is discarded with its
+        actions. Only the newest episode can still be running, so a discarded
+        episode has always ended or been closed by the next start; the
+        episode running and the episodes already taken are never discarded.
+        The iterator ends once the operator is closed, and `aclose()` stops it
         earlier.
 
         Raises:
