@@ -1,0 +1,632 @@
+# Build and release the Robot Python SDK's platform wheels: reactor-robot-sdk
+# (import reactor_robot), from sdks/robot/python, with libreactor_robot.
+#
+# The same design as release-python.yml, which releases reactor-sdk: read that
+# file's comments for the reasons behind each part. This file states only what
+# is different.
+#
+# Triggered by a push to main that changes the version in
+# sdks/robot/python/pyproject.toml. The version is the release switch: to ship,
+# bump the version and merge. Everything else on main builds only.
+#
+# The wheels go out as GitHub release assets (tag robot-python-v<version>) and
+# then to PyPI. A bump that reaches main is a public release.
+#
+# Seven platforms, the same as reactor-sdk's: linux-x64, linux-arm64,
+# linux-musl-x64, linux-musl-arm64, mac-arm64, mac-x64 and win-x64. Linux builds
+# in the PyPA containers with scripts/build-manylinux-wheel.sh and
+# scripts/build-musllinux-wheel.sh, with REACTOR_WHEEL_PACKAGE=robot. macOS and
+# Windows build `reactor-robot-lib` on the runner and give it to hatch_build.py
+# through REACTOR_ROBOT_LIB.
+#
+# Pull requests that touch the robot packaging or the library build the wheels
+# and upload them as artifacts. They release nothing. workflow_dispatch does the
+# same, unless it runs on main with dry_run off: then it releases the version
+# main holds, as a bump would.
+#
+# ── First release (0.1.0) ──────────────────────────────────────────────────────
+#
+# The version is already 0.1.0 when this file reaches main, so no push changes
+# it and no push releases it. Release 0.1.0 with a manual run: Actions → "Release
+# Robot Python SDK" → Run workflow, branch main, dry_run off.
+#
+# Before that run, register the trusted publisher on PyPI. The project does not
+# exist yet, so it is a "pending publisher", at
+# https://pypi.org/manage/account/publishing/:
+#
+#   PyPI project name:  reactor-robot-sdk
+#   Owner:              reactor-team
+#   Repository name:    reactor-client-sdks
+#   Workflow name:      release-robot-python.yml
+#   Environment name:   pypi
+#
+# The `pypi` environment is the one release-python.yml uses, with its
+# PUBLISH_TO_PYPI variable. No new environment, variable or secret is necessary.
+#
+# To try the upload first, run the workflow with dry_run off and testpypi on. It
+# uploads to TestPyPI and makes no GitHub release. That needs a pending
+# publisher with the same five values on https://test.pypi.org (a separate
+# account and site from pypi.org).
+name: Release Robot Python SDK
+
+on:
+  push:
+    branches: [main]
+    # Narrow, also for push: a push only releases when the version in
+    # sdks/robot/python/pyproject.toml changes, and that file is in
+    # sdks/robot/python/**. The other paths only build. They are the crates
+    # libreactor_robot links, the scripts that build and test its wheels, the
+    # robot-echo runtimes the integration tests run against, and this file.
+    paths:
+      - "sdks/robot/python/**"
+      - "crates/reactor-robot/**"
+      - "crates/reactor-robot-ffi/**"
+      - "crates/reactor-ffi-support/**"
+      - "crates/reactor-core/**"
+      - "crates/reactor-protocol/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "integration-tests/robot-echo/**"
+      - ".github/workflows/release-robot-python.yml"
+      - "scripts/build-manylinux-wheel.sh"
+      - "scripts/build-musllinux-wheel.sh"
+      - "scripts/test-musllinux-wheel.sh"
+
+  # Pull requests build the wheels and upload them as artifacts. The release and
+  # publish jobs do not run for them. See release-python.yml for why this
+  # trigger exists and why its paths are narrow.
+  pull_request:
+    paths:
+      - "sdks/robot/python/**"
+      - "crates/reactor-robot/**"
+      - "crates/reactor-robot-ffi/**"
+      - "crates/reactor-ffi-support/**"
+      - "crates/reactor-core/**"
+      - "crates/reactor-protocol/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "integration-tests/robot-echo/**"
+      - ".github/workflows/release-robot-python.yml"
+      - "scripts/build-manylinux-wheel.sh"
+      - "scripts/build-musllinux-wheel.sh"
+      - "scripts/test-musllinux-wheel.sh"
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build the wheels but do not create a release (off, on main: release the version main holds)"
+        type: boolean
+        default: true
+      testpypi:
+        description: "With dry_run off on main: upload to TestPyPI only, with no GitHub release"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-robot-python-${{ github.ref }}
+  # Supersede an outdated pull-request build, but never interrupt a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ── 0. Is this push a release? ──────────────────────────────────────────────
+  detect-version:
+    name: Detect version bump
+    runs-on: ubuntu-latest
+    outputs:
+      bumped: ${{ steps.diff.outputs.bumped }}
+      version: ${{ steps.diff.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Diff the robot SDK version against the previous commit on main
+        id: diff
+        run: |
+          set -euo pipefail
+
+          version_at() {
+            git show "$1:sdks/robot/python/pyproject.toml" 2>/dev/null \
+              | awk '/^\[project\]/{f=1;next} /^\[/{f=0} f' \
+              | grep -m1 '^version' \
+              | sed -E 's/version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/'
+          }
+
+          NEW_VER=$(version_at "${{ github.sha }}")
+          if [ -z "$NEW_VER" ]; then
+            echo "::error::Could not read the version from sdks/robot/python/pyproject.toml"
+            exit 1
+          fi
+          echo "version=${NEW_VER}" >> "$GITHUB_OUTPUT"
+
+          # A manual run on main with dry_run off releases the version main
+          # holds. This is how 0.1.0 is released (see the header), and how a
+          # release whose run failed before it published is done again. An
+          # existing GitHub release keeps its tag and its assets, and PyPI
+          # skips a version it has, so a run for a version that is already
+          # out changes nothing. Different wheels need a new version.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
+            && [ "${{ inputs.dry_run }}" = "false" ] \
+            && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            if [ "${{ inputs.testpypi }}" = "true" ]; then
+              echo "::notice::Manual release of ${NEW_VER} to TestPyPI"
+            else
+              echo "::notice::Manual release of ${NEW_VER}"
+            fi
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Pull requests and other manual runs build but never release. Only
+          # a push to main that changes the version releases.
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "::notice::${{ github.event_name }}: building ${NEW_VER}, not releasing."
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "::warning::No previous commit to diff against (new branch or force-push), not releasing."
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          OLD_VER=$(version_at "$BEFORE")
+          if [ "$OLD_VER" != "$NEW_VER" ]; then
+            echo "::notice::Version bump: ${OLD_VER:-<none>} -> ${NEW_VER}"
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Version unchanged at ${NEW_VER}, building only."
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The release notes send users to CHANGELOG.md, so a version without an
+      # entry there does not release. As in release-python.yml.
+      - name: Verify CHANGELOG.md documents this version
+        if: steps.diff.outputs.bumped == 'true'
+        env:
+          VERSION: ${{ steps.diff.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! grep -qF "## [${VERSION}]" sdks/robot/python/CHANGELOG.md; then
+            echo "::error::sdks/robot/python/CHANGELOG.md has no '## [${VERSION}]' section. Move the [Unreleased] entries under one (Keep a Changelog format) before releasing."
+            exit 1
+          fi
+
+  # ── 1. One wheel per platform ───────────────────────────────────────────────
+  #
+  # py3-none-<platform>, as reactor-sdk's: ctypes links no libpython, so only
+  # the platform tag varies. hatch_build.py bundles libreactor_robot and tags
+  # the wheel.
+  build-wheels:
+    name: Wheel · ${{ matrix.platform }}
+    needs: detect-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The container scripts own the whole Linux build, so these entries
+          # need no target, lib or tag. See release-python.yml for the images.
+          - platform: linux-x64
+            os: ubuntu-latest
+            container_image: quay.io/pypa/manylinux_2_34_x86_64
+            manylinux_plat: manylinux_2_34_x86_64
+
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            container_image: quay.io/pypa/manylinux_2_34_aarch64
+            manylinux_plat: manylinux_2_34_aarch64
+
+          - platform: linux-musl-x64
+            os: ubuntu-24.04
+            container_image: quay.io/pypa/musllinux_1_2_x86_64
+            musl: true
+
+          - platform: linux-musl-arm64
+            os: ubuntu-24.04-arm
+            container_image: quay.io/pypa/musllinux_1_2_aarch64
+            musl: true
+
+          - platform: mac-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            lib: libreactor_robot.dylib
+            wheel_tag: macosx_11_0_arm64
+
+          - platform: mac-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            lib: libreactor_robot.dylib
+            # libwebrtc's x86_64 build requires 13.0, and the tag must say so.
+            wheel_tag: macosx_13_0_x86_64
+            macos_deployment_target: "13.0"
+
+          - platform: win-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib: reactor_robot.dll
+            wheel_tag: win_amd64
+            # libwebrtc.lib is built /MT, so Rust must match (LNK2038).
+            rustflags: "-C target-feature=+crt-static"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # ── Linux: everything happens in the container ──────────────────────────
+      - name: Build wheel in ${{ matrix.container_image }}
+        if: matrix.container_image != '' && !matrix.musl
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD":/io -w /io \
+            -e MANYLINUX_PLAT="${{ matrix.manylinux_plat }}" \
+            -e REACTOR_WHEEL_PACKAGE=robot \
+            "${{ matrix.container_image }}" \
+            bash /io/scripts/build-manylinux-wheel.sh
+
+      - name: Build musllinux wheel
+        if: matrix.musl
+        run: |
+          docker run --rm -v "$PWD:/io" -w /io \
+            -e REACTOR_WEBRTC_TAG=webrtc-7907-a5ddff60-p13 \
+            -e REACTOR_WHEEL_PACKAGE=robot \
+            "${{ matrix.container_image }}" \
+            bash /io/scripts/build-musllinux-wheel.sh
+
+      # The musl wheel's smoke test and its test suite, in a clean Alpine.
+      - name: Test musllinux wheel in clean Alpine
+        if: matrix.musl
+        run: |
+          docker run --rm -v "$PWD:/io:ro" -w /tmp \
+            -e REACTOR_WHEEL_PACKAGE=robot \
+            python:3.10-alpine3.22 sh /io/scripts/test-musllinux-wheel.sh
+
+      # ── macOS and Windows: build on the runner ──────────────────────────────
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        if: matrix.container_image == ''
+        with:
+          target: ${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Set macOS deployment target
+        if: matrix.macos_deployment_target != ''
+        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}" >> "$GITHUB_ENV"
+
+      - name: Build libreactor_robot
+        if: matrix.container_image == ''
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build -p reactor-robot-lib --release --target ${{ matrix.target }}
+
+      - name: Build the wheel
+        if: matrix.container_image == ''
+        shell: bash
+        env:
+          # Absolute, because hatchling runs from sdks/robot/python.
+          REACTOR_ROBOT_LIB: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.lib }}
+          REACTOR_WHEEL_PLATFORM_TAG: ${{ matrix.wheel_tag }}
+        run: |
+          set -euo pipefail
+          ls -lh "$REACTOR_ROBOT_LIB"
+
+          # uv in a throwaway venv rather than through mise, for the reasons
+          # release-python.yml gives (mise.lock has no windows-x64 URLs).
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            HOST_PY=python
+            VENV_PY="$GITHUB_WORKSPACE/buildenv/Scripts/python.exe"
+          else
+            HOST_PY=python3
+            VENV_PY="$GITHUB_WORKSPACE/buildenv/bin/python"
+          fi
+          "$HOST_PY" -m venv buildenv
+          "$VENV_PY" -m pip install --quiet --upgrade "pip>=26.2.2" "uv>=0.13.4"
+
+          cd sdks/robot/python
+          "$VENV_PY" -m uv build --wheel --out-dir "$GITHUB_WORKSPACE/dist"
+          ls -lh "$GITHUB_WORKSPACE/dist"
+
+      # Install and import on the platform that built it, in a fresh venv with
+      # plain pip. This catches a library that is in the wheel but does not
+      # load, before it becomes a release asset.
+      - name: Smoke-test the wheel
+        if: ${{ !matrix.musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            HOST_PY=python
+          else
+            HOST_PY=python3
+          fi
+          "$HOST_PY" -m venv smoke
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="smoke/Scripts/python.exe"
+          else
+            PY="smoke/bin/python"
+          fi
+          "$GITHUB_WORKSPACE/$PY" -m pip install --quiet --upgrade "pip>=26.2.2"
+          "$GITHUB_WORKSPACE/$PY" -m pip install --no-index "$GITHUB_WORKSPACE"/dist/*.whl
+          # From a directory with no `reactor_robot/` and no target/ above it,
+          # so the import and the library both come from the installed wheel.
+          cd "$(mktemp -d)"
+          "$GITHUB_WORKSPACE/$PY" -c "
+          import pathlib, sysconfig
+          import reactor_robot
+          from reactor_robot import _ffi
+
+          print('version:', reactor_robot.__version__)
+          library = pathlib.Path(_ffi._find_robot_lib()).resolve()
+          print('library:', library)
+
+          # The library must be the one inside the wheel, not a build in the
+          # checkout.
+          site = pathlib.Path(sysconfig.get_paths()['purelib']).resolve()
+          assert library.is_relative_to(site), f'{library} is not from the installed wheel ({site})'
+
+          lib = _ffi.get_robot_lib()
+          assert lib.reactor_robot_clock_now_us() >= 0
+          lib.reactor_robot_free_string(None)
+          assert _ffi.has_operator(lib)
+          print('wheel imports and calls into its bundled libreactor_robot ok')
+          "
+
+      # The operator suite against the installed wheel: its tests at the end
+      # run against the real library and check that _ffi.py's bindings match
+      # the compiled ABI on each platform. The musl wheels run the same file
+      # in scripts/test-musllinux-wheel.sh.
+      - name: Run the test suite against the wheel
+        if: ${{ !matrix.musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="$GITHUB_WORKSPACE/smoke/Scripts/python.exe"
+          else
+            PY="$GITHUB_WORKSPACE/smoke/bin/python"
+          fi
+          # numpy: test_reactor_robot_smoke.py builds its frames with it.
+          "$PY" -m pip install --quiet pytest pytest-asyncio numpy
+
+          # From the repository root, so `reactor_robot` resolves to the
+          # installed package. pytest finds its configuration in
+          # sdks/robot/python/pyproject.toml. TestRealLibrary calls the
+          # bundled library through most of its bindings (connect, capture,
+          # callbacks, media, episodes, episode runs). macOS and Windows
+          # get no robot-echo integration run, so this is where a ctypes
+          # signature that is wrong on one platform shows.
+          "$PY" -m pytest -v \
+            sdks/robot/python/tests/test_reactor_robot_operator.py \
+            sdks/robot/python/tests/test_reactor_robot_smoke.py::TestRealLibrary
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: robot-wheel-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 14 || 30 }}
+
+  # ── 1b. Integration tests ────────────────────────────────────────────────────
+  #
+  # The robot suite against the robot-echo runtimes, as ci.yml's
+  # robot-python-integration-tests job runs it: real libreactor_robot, real
+  # WebRTC, local runtimes, no secret. One Linux run, as for reactor-sdk.
+  robot-python-integration-tests:
+    name: Robot Python SDK integration tests (real FFI, robot-echo)
+    needs: detect-version
+    # Skipped on pull_request: ci.yml runs the same suite on the same commit,
+    # and nothing publishes off a pull request.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-on-failure: true
+      - name: Read mise pin
+        shell: bash
+        run: bash .github/scripts/mise-pin.sh >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v4
+        with:
+          version: ${{ env.MISE_VERSION }}
+          sha256: ${{ env.MISE_SHA256 }}
+      - name: Install clang for the libwebrtc C++ glue
+        uses: ./.github/actions/setup-libwebrtc-cxx
+      # One runtime per variant of integration-tests/robot-echo, and one echo
+      # runtime (18080) for test_two_libraries_e2e, which connects a
+      # reactor_sdk client beside a robot in one process.
+      - name: Start the local runtimes
+        env:
+          LOCAL_RUNTIMES: "1"
+          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
+        run: mise run integration:runtime:start
+      - name: Integration tests (real libreactor_robot and libreactor_ffi, robot-echo and echo)
+        env:
+          REACTOR_LOCAL: "true"
+          # The echo model, for test_two_libraries_e2e's reactor_sdk client.
+          REACTOR_API_URL: http://localhost:18080
+          REACTOR_ROBOT_API_URL: http://localhost:18082
+          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
+          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
+          REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
+          REACTOR_ROBOT_EXECUTED_API_URL: http://localhost:18086
+        run: mise run test:robot-python:integration-tests
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-robot-python-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
+
+  # ── 2. GitHub release ───────────────────────────────────────────────────────
+  #
+  # Not for a TestPyPI run: a test upload makes no tag and no release.
+  release:
+    name: Publish GitHub release
+    needs: [detect-version, build-wheels, robot-python-integration-tests]
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.detect-version.outputs.bumped == 'true' &&
+      needs.robot-python-integration-tests.result == 'success' &&
+      inputs.testpypi != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.assets.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: robot-wheel-*
+          merge-multiple: true
+          path: dist/
+
+      - name: Collect assets
+        id: assets
+        run: |
+          set -euo pipefail
+          cd dist
+          # robot-python-v, not python-v: reactor-sdk's releases use python-v,
+          # and the two packages have their own versions.
+          echo "tag=robot-python-v${{ needs.detect-version.outputs.version }}" >> "$GITHUB_OUTPUT"
+          sha256sum ./*.whl | tee SHA256SUMS
+          ls -lh
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.assets.outputs.tag }}
+          VERSION: ${{ needs.detect-version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # A published version is immutable: PyPI never takes its wheels
+          # again, so the GitHub assets and the tag stay as they are too.
+          # Different wheels need a new version.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::notice::Release $TAG already exists; leaving its tag and assets unchanged"
+            exit 0
+          fi
+
+          # --target: the tag names the commit this run built and tested.
+          # Without it, gh tags the head of the default branch, which can
+          # have moved on while the wheels and the integration tests ran.
+          # The notes leave out `reactor-sdk[robot]` until a reactor-sdk
+          # release declares that extra; add it back then.
+          gh release create "$TAG" dist/* \
+            --target "${GITHUB_SHA}" \
+            --title "Robot Python SDK ${VERSION}" \
+            --notes "$(cat <<EOF
+          \`reactor-robot-sdk\` ${VERSION}: platform wheels for the Robot Python SDK
+          (\`import reactor_robot\`).
+
+          \`\`\`
+          pip install reactor-robot-sdk==${VERSION}
+          \`\`\`
+
+          Each wheel bundles \`libreactor_robot\` for its platform, and only that
+          library: it does not depend on \`reactor-sdk\` or carry \`libreactor_ffi\`.
+          The wheels are tagged \`py3-none-<platform>\`: the SDK reaches the native
+          library through ctypes and links no libpython, so one wheel per platform
+          covers every supported interpreter (3.10+).
+
+          Linux needs glibc 2.34+ or musl 1.2+ (x86_64, aarch64), macOS 11+ on arm64 and
+          13+ on x86_64, and Windows x86_64. There is no sdist.
+
+          See \`sdks/robot/python/CHANGELOG.md\` for what changed.
+
+          To install one of the attached wheels directly:
+
+          \`\`\`
+          pip install https://github.com/${{ github.repository }}/releases/download/${TAG}/<wheel>
+          \`\`\`
+
+          Checksums are in \`SHA256SUMS\`.
+          EOF
+          )"
+
+  # ── 3. PyPI ─────────────────────────────────────────────────────────────────
+  #
+  # Trusted publishing (OIDC), with no API token: the `pypi` environment below,
+  # which release-python.yml also uses, and the publisher the header names. Add
+  # no token.
+  #
+  # PUBLISH_TO_PYPI on the `pypi` environment is the kill switch, shared with
+  # reactor-sdk. Set it to anything but `true` and the GitHub releases go out
+  # while PyPI is skipped. PyPI never lets a version be replaced, only yanked.
+  #
+  # It is read in a step rather than in the `if` below, and that is load-bearing:
+  # the variable lives on the `pypi` environment, and a job-level condition is
+  # evaluated before the environment is resolved — the condition is what decides
+  # whether the job starts at all. Read there it is always empty, so the switch
+  # looked permanently off and reactor-sdk 1.0.0 shipped its GitHub release
+  # without ever reaching PyPI. Steps run after the environment is in place, so
+  # they see it.
+  #
+  # A TestPyPI run (testpypi on) has no GitHub release to wait for, so the `if`
+  # accepts a skipped `release` for it, and states the other jobs' success
+  # itself, because !cancelled() replaces the implicit success() check. The
+  # TestPyPI upload is a step of its own, "Publish to TestPyPI", so that
+  # notify-slack-on-release.yml, which looks for the "Publish" step, does not
+  # announce it.
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [detect-version, build-wheels, robot-python-integration-tests, release]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.detect-version.outputs.bumped == 'true' &&
+      needs.build-wheels.result == 'success' &&
+      needs.robot-python-integration-tests.result == 'success' &&
+      (needs.release.result == 'success' ||
+        (inputs.testpypi == true && needs.release.result == 'skipped'))
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # OIDC trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: robot-wheel-*
+          merge-multiple: true
+          path: dist/
+
+      - name: List wheels
+        run: ls -lh dist/
+
+      # Two reasons not to upload, both decided here: the kill switch, which
+      # only exists once the environment is resolved (see the note on the job),
+      # and a version the index already has, which it refuses to take again.
+      - name: Check the kill switch, and whether this version is already published
+        id: check
+        env:
+          PUBLISH_TO_PYPI: ${{ vars.PUBLISH_TO_PYPI }}
+          VERSION: ${{ needs.detect-version.outputs.version }}
+          INDEX: ${{ inputs.testpypi == true && 'https://test.pypi.org' || 'https://pypi.org' }}
+        run: |
+          if [ "$PUBLISH_TO_PYPI" != "true" ]; then
+            echo "::notice::PUBLISH_TO_PYPI is ${PUBLISH_TO_PYPI:-unset}, not 'true', not publishing"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if curl -sf -o /dev/null "${INDEX}/pypi/reactor-robot-sdk/${VERSION}/json"; then
+            echo "::notice::reactor-robot-sdk ${VERSION} is already on ${INDEX}, skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish
+        if: steps.check.outputs.skip != 'true' && inputs.testpypi != true
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+      - name: Publish to TestPyPI
+        if: steps.check.outputs.skip != 'true' && inputs.testpypi == true
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
