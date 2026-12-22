@@ -745,6 +745,7 @@ dev = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "reactor-sdk" },
 ]
 
 [package.metadata]
@@ -755,6 +756,30 @@ dev = [
     { name = "hatchling" },
     { name = "mypy", specifier = ">=2.4" },
     { name = "numpy" },
+    { name = "pytest", specifier = ">=8.0" },
+    { name = "pytest-asyncio", specifier = ">=0.24" },
+    { name = "reactor-sdk", editable = "../../python" },
+]
+
+[[package]]
+name = "reactor-sdk"
+version = "1.17.0"
+source = { editable = "../../python" }
+
+[package.metadata]
+requires-dist = [
+    { name = "reactor-robot-sdk", marker = "extra == 'robot'", editable = "." },
+    { name = "sounddevice", marker = "extra == 'audio'", specifier = ">=0.4.6" },
+]
+provides-extras = ["audio", "robot"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "av", specifier = ">=14" },
+    { name = "hatchling" },
+    { name = "mypy", specifier = ">=2.4" },
+    { name = "numpy" },
+    { name = "psutil", specifier = ">=6.0" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
 ]

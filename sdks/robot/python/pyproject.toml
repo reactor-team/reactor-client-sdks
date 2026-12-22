@@ -26,6 +26,9 @@ build-backend = "hatchling.build"
 # frames the tests capture. mypy type-checks reactor_robot in
 # `lint:robot-python`. PyAV (FFmpeg, bundled in its wheels) decodes the videos
 # the robot export writes in the integration tests, independently of the SDK.
+# reactor-sdk, from this checkout, is for the integration test that runs a
+# generic client and a robot in one process (test_two_libraries_e2e.py); the
+# package itself does not depend on it.
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
@@ -33,7 +36,13 @@ dev = [
     "numpy",
     "mypy>=2.4",
     "av>=14",
+    "reactor-sdk",
 ]
+
+# Where uv finds reactor-sdk for the dev group: this checkout's. Only uv reads
+# it, and the dev group is not in the wheel's metadata.
+[tool.uv.sources]
+reactor-sdk = { path = "../../python", editable = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["reactor_robot"]

@@ -75,9 +75,8 @@ The robot changes made in `reactor-sdk` after 1.17.0 and not released there.
 - `reactor_robot` uses a second native library, `libreactor_robot`. The
   robot's and the operator's functions (`reactor_robot_*`,
   `reactor_operator_*`, `reactor_capture_*` and `reactor_episode_run_*`) moved
-  there from `libreactor_ffi`, with the same names and signatures. The wheel
-  carries both libraries, so an installed SDK needs no change. (Since 0.1.0,
-  the `reactor-robot-sdk` wheel carries `libreactor_robot` alone.) Strings that
+  there from `libreactor_ffi`, with the same names and signatures. The
+  `reactor-robot-sdk` wheel carries `libreactor_robot` only. Strings that
   `libreactor_robot` returns are released with its own
   `reactor_robot_free_string`, not with `reactor_free_string`. Set
   `REACTOR_ROBOT_LIB` to load `libreactor_robot` from another path, as

@@ -1,10 +1,11 @@
 """`reactor_sdk.robot`: the re-export of `reactor_robot`, or an ImportError
 that says how to install it.
 
-The robot SDK is the `reactor-robot-sdk` package, which this package's dev
-environment does not install, so both cases are simulated in `sys.modules`:
-a stand-in `reactor_robot` module for the installed case, and None, which
-makes `import reactor_robot` raise ImportError, for the missing one.
+The robot SDK is the `reactor-robot-sdk` package. `mise run test:python`
+installs it from this checkout (`--extra robot`, which `[tool.uv.sources]`
+points at sdks/robot/python), so the real re-export is tested against the real
+package. The missing and broken cases are simulated in `sys.modules`: None
+makes `import reactor_robot` raise ImportError.
 """
 
 from __future__ import annotations
@@ -23,6 +24,27 @@ def _import_shim(monkeypatch: pytest.MonkeyPatch, reactor_robot: object) -> type
         return importlib.import_module("reactor_sdk.robot")
     finally:
         # Never leave the stand-in's re-export behind for another test.
+        sys.modules.pop("reactor_sdk.robot", None)
+
+
+def test_it_re_exports_every_name_of_the_real_reactor_robot() -> None:
+    """The documented migration path, against the package itself: every public
+    name of `reactor_robot`, and nothing else, is the same object through the
+    shim. Native loading is lazy, so no libreactor_robot is needed."""
+    try:
+        import reactor_robot
+    except ModuleNotFoundError as error:
+        if error.name != "reactor_robot":
+            raise
+        pytest.skip("reactor-robot-sdk is not installed (mise run test:python installs it)")
+
+    sys.modules.pop("reactor_sdk.robot", None)
+    try:
+        shim = importlib.import_module("reactor_sdk.robot")
+        assert list(shim.__all__) == list(reactor_robot.__all__)
+        for name in reactor_robot.__all__:
+            assert getattr(shim, name) is getattr(reactor_robot, name), name
+    finally:
         sys.modules.pop("reactor_sdk.robot", None)
 
 

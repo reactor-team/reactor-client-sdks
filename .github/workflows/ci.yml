@@ -136,22 +136,30 @@ jobs:
               # Read by reactor-core's stats tests, which check its codec list
               # and metric names against the native reporter.
               - 'sdks/js/src/internal/stats.ts'
-            # reactor_sdk loads libreactor_ffi, and reactor_sdk.robot loads
-            # libreactor_robot beside it.
+            # reactor_sdk loads libreactor_ffi. reactor_sdk.robot re-exports
+            # reactor_robot, whose native library it never loads in these jobs.
             python:
+              - *shared
+              - *cargo
+              - *native
+              - *integration
+              - 'sdks/python/**'
+              # sdks/python/uv.lock resolves the `robot` extra from it, and
+              # test_robot_shim.py imports the real reactor_robot.
+              - 'sdks/robot/python/pyproject.toml'
+              - 'sdks/robot/python/reactor_robot/**'
+            # reactor_robot loads libreactor_robot. Its tests also load
+            # libreactor_ffi and reactor_sdk in the same process, to check
+            # that the two libraries coexist, so reactor-ffi is here too.
+            robot_python:
               - *shared
               - *cargo
               - *native
               - *robot
               - *integration
-              - 'sdks/python/**'
-              # sdks/python/uv.lock resolves the `robot` extra from it.
-              - 'sdks/robot/python/pyproject.toml'
-            robot_python:
-              - *shared
-              - *core
-              - *integration
               - 'sdks/robot/python/**'
+              - 'sdks/python/reactor_sdk/**'
+              - 'sdks/python/pyproject.toml'
             js:
               - *shared
               - *cargo
@@ -515,16 +523,19 @@ jobs:
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
       # One runtime per variant of integration-tests/robot-echo, the robot
-      # policy the suite runs against; no echo runtime (LOCAL_RUNTIMES=0),
-      # which nothing here connects to. No secret, no Reactor environment.
-      - name: Start the local robot runtimes
+      # policy the suite runs against, and one echo runtime (18080) for
+      # test_two_libraries_e2e, which connects a reactor_sdk client beside a
+      # robot in one process. No secret, no Reactor environment.
+      - name: Start the local runtimes
         env:
-          LOCAL_RUNTIMES: "0"
+          LOCAL_RUNTIMES: "1"
           ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
         run: mise run integration:runtime:start
-      - name: Integration tests (real libreactor_robot, robot-echo)
+      - name: Integration tests (real libreactor_robot and libreactor_ffi, robot-echo and echo)
         env:
           REACTOR_LOCAL: "true"
+          # The echo model, for test_two_libraries_e2e's reactor_sdk client.
+          REACTOR_API_URL: http://localhost:18080
           # The robot policy's variants: integration-tests/robot-echo.
           REACTOR_ROBOT_API_URL: http://localhost:18082
           REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083

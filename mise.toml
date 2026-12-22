@@ -196,7 +196,9 @@ description = "[Testing] Python SDK tests via pytest"
 dir = "sdks/python"
 # --locked: resolve strictly from the committed uv.lock, matching MISE_LOCKED=1.
 # Tests needing the compiled dylib skip themselves when it is absent.
-run = "uv run --group dev --locked pytest"
+# --extra robot installs reactor-robot-sdk from this checkout (see
+# [tool.uv.sources]), so test_robot_shim.py imports the real reactor_robot.
+run = "uv run --group dev --extra robot --locked pytest"
 
 [tasks."integration:runtime:start"]
 description = "[Testing] Start the local runtimes the SDK integration suites connect to directly (background; see integration-tests/README.md)"
@@ -282,11 +284,14 @@ dir = "sdks/robot/python"
 # Not a dependency of `test`: it needs the robot-echo runtimes started with
 # `ROBOT_RUNTIMES=... mise run integration:runtime:start` and the
 # REACTOR_ROBOT_*_API_URL variables, as ci.yml's robot-python-integration-tests
-# job sets them. Builds what the suite loads and runs: libreactor_robot, and the
-# reactor-robot tool with `export` (test_episode_results_e2e,
-# test_robot_replay_e2e). Retries as test:python:integration-tests does.
+# job sets them, and, for test_two_libraries_e2e, the echo runtime on
+# REACTOR_API_URL (18080, which integration:runtime:start starts by default).
+# Builds what the suite loads and runs: libreactor_robot, libreactor_ffi for
+# the reactor_sdk client of test_two_libraries_e2e, and the reactor-robot tool
+# with `export` (test_episode_results_e2e, test_robot_replay_e2e). Retries as
+# test:python:integration-tests does.
 run = [
-    "cargo build -p reactor-robot-lib --release",
+    "cargo build -p reactor-robot-lib -p reactor-ffi --release",
     "cargo build -p reactor-robot-ffi --release --features export",
     "$REPO_ROOT/scripts/retry.sh uv run --group dev --locked pytest integration-tests/tests -v",
 ]

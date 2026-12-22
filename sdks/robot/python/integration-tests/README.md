@@ -8,13 +8,15 @@ this is where the whole path runs end to end.
 
 ## Running it
 
-From the repo root, start one runtime per variant, run the suite, and stop
-them:
+From the repo root, start one runtime per variant, and the echo runtime on
+18080 (which `integration:runtime:start` starts by default) for
+`test_two_libraries_e2e.py`, run the suite, and stop them:
 
 ```sh
 ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086" \
   mise run integration:runtime:start
 REACTOR_LOCAL=true \
+  REACTOR_API_URL=http://localhost:18080 \
   REACTOR_ROBOT_API_URL=http://localhost:18082 \
   REACTOR_ROBOT_CAMERAS_API_URL=http://localhost:18083 \
   REACTOR_ROBOT_EPISODES_API_URL=http://localhost:18084 \
@@ -24,9 +26,9 @@ REACTOR_LOCAL=true \
 mise run integration:runtime:stop
 ```
 
-The task builds `libreactor_robot` and the `reactor-robot` command-line tool
-first. To iterate on one test, build them once
-(`cargo build -p reactor-robot-lib --release` and
+The task builds `libreactor_robot`, `libreactor_ffi` and the `reactor-robot`
+command-line tool first. To iterate on one test, build them once
+(`cargo build -p reactor-robot-lib -p reactor-ffi --release` and
 `cargo build -p reactor-robot-ffi --release --features export`), then, from
 `sdks/robot/python`:
 
@@ -41,6 +43,12 @@ robot tests on local runtimes while the key is set, as the release workflow
 does.
 
 ## What it tests
+
+`test_two_libraries_e2e.py` connects a `reactor_sdk.Reactor` (the echo model,
+`REACTOR_API_URL`) and a `reactor_robot.Robot` (robot-echo) at once, in one
+process, and checks that frames flow on the first and actions on the second:
+the two native libraries, each with its own runtime and libwebrtc, work side
+by side. reactor-sdk comes from this checkout through the dev group.
 
 `test_robot_streamed_e2e.py` drives `reactor_robot.Robot` instead, against
 the reference robot policy, `reactor/robot-echo` by default; point it at

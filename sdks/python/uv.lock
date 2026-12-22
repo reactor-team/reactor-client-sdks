@@ -889,6 +889,7 @@ dev = [
     { name = "numpy" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
+    { name = "reactor-sdk", editable = "." },
 ]
 
 [[package]]
