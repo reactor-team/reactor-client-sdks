@@ -111,7 +111,7 @@ on its own after a loss, with `on_connection`::
     robot.on_hold(lambda hold: arm.stop())
     robot.on_connection(lambda event: print(event.state, event.attempt))
 
-Built on libreactor_ffi, shipped in the ``reactor-sdk`` wheel.
+Built on libreactor_robot, shipped in the ``reactor-sdk`` wheel.
 """
 
 from ._actions import ActionRow, Actions

@@ -110,11 +110,11 @@ _ERRORS: dict[int, type[RobotError]] = {
 
 
 def _lib() -> Any:
-    lib = _ffi.get_lib()
+    lib = _ffi.get_robot_lib()
     if not _ffi.has_robot(lib):
         raise RuntimeError(
-            "the loaded libreactor_ffi has no robot functions; rebuild it with "
-            "`cargo build -p reactor-ffi --release`"
+            "the loaded libreactor_robot has no robot functions; rebuild it with "
+            "`cargo build -p reactor-robot-lib --release`"
         )
     return lib
 
@@ -125,7 +125,7 @@ def _check(lib: Any, status: int, error: ctypes.c_void_p) -> None:
     message = ""
     if error.value:
         message = ctypes.string_at(error.value).decode("utf-8", "replace")
-        lib.reactor_free_string(error)
+        lib.reactor_robot_free_string(error)
     if status == _ffi.ROBOT_OK:
         return
     raise _ERRORS.get(status, RobotError)(status, message or f"robot call failed ({status})")

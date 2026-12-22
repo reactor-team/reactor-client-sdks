@@ -61,7 +61,12 @@ on:
     branches: [main]
     paths:
       - "sdks/swift/**"
-      - "crates/**"
+      # libreactor_ffi and every workspace crate it is built from; see
+      # scripts/check-ci-crate-paths.py.
+      - "crates/reactor-protocol/**"
+      - "crates/reactor-core/**"
+      - "crates/reactor-ffi-support/**"
+      - "crates/reactor-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"

@@ -2,7 +2,7 @@
 shows, receives each step's actions joined to the frames they came from, and
 follows, starts and ends its episodes.
 
-A thin layer over the operator's C ABI in libreactor_ffi, reached through the
+A thin layer over the operator's C ABI in libreactor_robot, reached through the
 same ctypes bindings as `reactor_sdk`. The library is loaded on first use, not
 on import.
 """
@@ -53,11 +53,11 @@ DEFAULT_ACTIONS_QUEUE = 64
 
 
 def _lib() -> Any:
-    lib = _ffi.get_lib()
+    lib = _ffi.get_robot_lib()
     if not _ffi.has_operator(lib):
         raise RuntimeError(
-            "the loaded libreactor_ffi has no operator functions; rebuild it with "
-            "`cargo build -p reactor-ffi --release`"
+            "the loaded libreactor_robot has no operator functions; rebuild it with "
+            "`cargo build -p reactor-robot-lib --release`"
         )
     return lib
 
@@ -259,7 +259,7 @@ class Operator:
             result: tuple[str, ...] = ()
             if watched.value:
                 result = tuple(json.loads(ctypes.string_at(watched.value)))
-                lib.reactor_free_string(watched)
+                lib.reactor_robot_free_string(watched)
             self._watched = result
         return result
 
@@ -312,13 +312,13 @@ class Operator:
         a time, never on the library's thread. An exception it raises is logged.
 
         Raises:
-            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+            RuntimeError: The operator is closed, or the loaded libreactor_robot
                 has no operator frame callback.
         """
         if not _ffi.has_operator_frames(self._lib):
             raise RuntimeError(
-                "on_frame(): the loaded libreactor_ffi has no operator frame callback; "
-                "rebuild it with `cargo build -p reactor-ffi --release`"
+                "on_frame(): the loaded libreactor_robot has no operator frame callback; "
+                "rebuild it with `cargo build -p reactor-robot-lib --release`"
             )
         if callback is None:
             self._frames.set(None)
@@ -382,7 +382,7 @@ class Operator:
         thread calls `dispatch`. An exception it raises is logged.
 
         Raises:
-            RuntimeError: The loaded libreactor_ffi has no operator episode
+            RuntimeError: The loaded libreactor_robot has no operator episode
                 functions.
         """
         self._require_episodes("on_episode()")
@@ -399,8 +399,8 @@ class Operator:
     def _require_episodes(self, what: str) -> None:
         if self._episode_trampoline is None:
             raise RuntimeError(
-                f"{what}: the loaded libreactor_ffi has no operator episode functions; "
-                "rebuild it with `cargo build -p reactor-ffi --release`"
+                f"{what}: the loaded libreactor_robot has no operator episode functions; "
+                "rebuild it with `cargo build -p reactor-robot-lib --release`"
             )
 
     def start_episode(
@@ -425,7 +425,7 @@ class Operator:
             RobotError: The model refused: an episode already runs, or a field
                 it cannot take; or the operator's role may not start episodes.
             TypeError: `metadata` is not JSON-serializable.
-            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+            RuntimeError: The operator is closed, or the loaded libreactor_robot
                 has no operator episode functions.
         """
         self._require_episodes("start_episode()")
@@ -488,7 +488,7 @@ class Operator:
             NotConnectedError: The operator left its session.
             RobotError: The model refused for another reason than no episode
                 running, or the operator's role may not end episodes.
-            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+            RuntimeError: The operator is closed, or the loaded libreactor_robot
                 has no operator episode functions.
         """
         self._require_episodes("end_episode()")
@@ -517,13 +517,13 @@ class Operator:
         try:
             return _ended(json.loads(ctypes.string_at(ended.value)))
         finally:
-            lib.reactor_free_string(ended)
+            lib.reactor_robot_free_string(ended)
 
     def _require_commands(self, what: str) -> None:
         if not _ffi.has_operator_commands(self._lib):
             raise RuntimeError(
-                f"{what}: the loaded libreactor_ffi has no operator command functions; "
-                "rebuild it with `cargo build -p reactor-ffi --release`"
+                f"{what}: the loaded libreactor_robot has no operator command functions; "
+                "rebuild it with `cargo build -p reactor-robot-lib --release`"
             )
 
     @property
@@ -533,7 +533,7 @@ class Operator:
         once the operator left its session.
 
         Raises:
-            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+            RuntimeError: The operator is closed, or the loaded libreactor_robot
                 has no operator command functions.
         """
         self._require_commands("commands")
@@ -552,7 +552,7 @@ class Operator:
         try:
             return tuple(json.loads(ctypes.string_at(listed.value)))
         finally:
-            lib.reactor_free_string(listed)
+            lib.reactor_robot_free_string(listed)
 
     def send_command(
         self, command: str, data: Mapping[str, Any] | None = None
@@ -580,7 +580,7 @@ class Operator:
             RobotError: The request failed, or the model refused the command;
                 the message names the model's error code.
             TypeError: `data` is not JSON-serializable.
-            RuntimeError: The operator is closed, or the loaded libreactor_ffi
+            RuntimeError: The operator is closed, or the loaded libreactor_robot
                 has no operator command functions.
         """
         self._require_commands("send_command()")
@@ -605,7 +605,7 @@ class Operator:
             answered: dict[str, Any] = json.loads(ctypes.string_at(reply.value))
             return answered
         finally:
-            lib.reactor_free_string(reply)
+            lib.reactor_robot_free_string(reply)
 
     def episodes(self, *, maxsize: int = DEFAULT_ACTIONS_QUEUE) -> AsyncIterator[OperatorEpisode]:
         """Iterate over the episodes that start from this call on, each with
@@ -627,7 +627,7 @@ class Operator:
 
         Raises:
             RuntimeError: No event loop is running, or the loaded
-                libreactor_ffi has no operator episode functions.
+                libreactor_robot has no operator episode functions.
             ValueError: `maxsize` is below one.
         """
         self._require_episodes("episodes()")

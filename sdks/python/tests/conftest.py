@@ -3,7 +3,7 @@
 The guard below exists because getting it wrong does not fail a test — it kills the
 interpreter, and takes every result after it with it.
 
-The robot's faked `libreactor_ffi` after it, with its `lib` and `robot`
+The robot's faked `libreactor_robot` after it, with its `lib` and `robot`
 fixtures, is shared by the robot suites that run against it.
 """
 
@@ -71,7 +71,7 @@ def _value(arg: Any) -> Any:
 
 
 class FakeRobotLib:
-    """The robot half of the C ABI, plus `reactor_free_string`."""
+    """The robot half of the C ABI, plus `reactor_robot_free_string`."""
 
     def __init__(self) -> None:
         self.connect_config: dict[str, Any] | None = None
@@ -125,7 +125,7 @@ class FakeRobotLib:
         error_out._obj.value = ctypes.addressof(buf)
         return status
 
-    def reactor_free_string(self, ptr: Any) -> None:
+    def reactor_robot_free_string(self, ptr: Any) -> None:
         self.freed_strings.append(_value(ptr))
 
     # -- robot -------------------------------------------------------------
@@ -492,7 +492,7 @@ class FakeRobotLib:
 @pytest.fixture
 def lib(monkeypatch: pytest.MonkeyPatch) -> FakeRobotLib:
     fake = FakeRobotLib()
-    monkeypatch.setattr(_ffi, "get_lib", lambda: fake)
+    monkeypatch.setattr(_ffi, "get_robot_lib", lambda: fake)
     return fake
 
 

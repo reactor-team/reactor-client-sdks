@@ -1,5 +1,5 @@
 """`Robot.send_observation`, and the future of actions it shares with `send`,
-against a faked `libreactor_ffi`.
+against a faked `libreactor_robot`.
 
 The fake implements the part of the robot's C ABI a connect, a capture and a
 send go through, and delivers actions from a thread of its own through the
@@ -60,7 +60,7 @@ class FakeRobotLib:
         error_out._obj.value = ctypes.addressof(buf)
         return status
 
-    def reactor_free_string(self, ptr: Any) -> None:
+    def reactor_robot_free_string(self, ptr: Any) -> None:
         pass
 
     def reactor_robot_connect(self, config_json: bytes, connect_out: Any, error_out: Any) -> int:
@@ -238,7 +238,7 @@ def lib(monkeypatch: pytest.MonkeyPatch) -> FakeRobotLib:
     for name in _ffi.ROBOT_FUNCTIONS:
         if not hasattr(fake, name):
             setattr(fake, name, unused)
-    monkeypatch.setattr(_ffi, "get_lib", lambda: fake)
+    monkeypatch.setattr(_ffi, "get_robot_lib", lambda: fake)
     return fake
 
 

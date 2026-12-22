@@ -1,6 +1,6 @@
 """What a `Robot` registers — its cameras, its state, its actions callback and
 the model's fields — as calls, as decorators or in one call, and the run that
-reads them, against a faked `libreactor_ffi`.
+reads them, against a faked `libreactor_robot`.
 
 The fake implements the part of the robot's C ABI a connect, the readers, a
 set and a run go through. Its run ticks on a thread of its own and calls each
@@ -84,7 +84,7 @@ class FakeRobotLib:
         self._strings.append(buf)
         out._obj.value = ctypes.addressof(buf)
 
-    def reactor_free_string(self, ptr: Any) -> None:
+    def reactor_robot_free_string(self, ptr: Any) -> None:
         pass
 
     # -- connect ------------------------------------------------------------
@@ -327,7 +327,7 @@ def lib(monkeypatch: pytest.MonkeyPatch) -> FakeRobotLib:
     for name in _ffi.ROBOT_FUNCTIONS:
         if not hasattr(fake, name):
             setattr(fake, name, unused)
-    monkeypatch.setattr(_ffi, "get_lib", lambda: fake)
+    monkeypatch.setattr(_ffi, "get_robot_lib", lambda: fake)
     return fake
 
 

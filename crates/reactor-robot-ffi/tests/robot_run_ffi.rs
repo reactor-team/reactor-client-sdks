@@ -75,7 +75,7 @@ unsafe fn run_stats(robot: *mut ReactorRobot) -> Value {
         REACTOR_ROBOT_OK
     );
     let stats = serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
-    reactor_free_string(json);
+    reactor_robot_free_string(json);
     stats
 }
 

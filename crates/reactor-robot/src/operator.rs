@@ -19,8 +19,9 @@
 //! each joined to the frames of the capture its step observed, as
 //! [`join`](crate::join) describes.
 //!
-//! An operator joins the session as [`OPERATOR_ROLE`], and sends only the
-//! commands the model's `joined` lists for that role
+//! An operator joins the session as [`OperatorConfig::role`],
+//! [`OPERATOR_ROLE`] by default, a role that must not step the policy, and
+//! sends only the commands the model's `joined` lists for that role
 //! ([`join_role`](crate::join_role)).
 //!
 //! How the session goes reaches the callback set with
@@ -106,7 +107,7 @@ pub enum OperatorError {
         /// The model's outputs.
         outputs: Vec<String>,
     },
-    /// The operator could not join the session as [`OPERATOR_ROLE`].
+    /// The operator could not join the session as [`OperatorConfig::role`].
     #[error(transparent)]
     Join(#[from] JoinError),
 }
@@ -165,6 +166,11 @@ pub struct OperatorConfig {
     /// pixels are held once, however many of the ring, the frame callback's
     /// queue and the joined actions hold the frame.
     pub frame_window_us: i64,
+    /// The role the operator joins the session as, one of the model's roles.
+    /// [`OPERATOR_ROLE`] by default. Whatever its name, the model's `joined`
+    /// must not let the role step the policy, or the connect fails with
+    /// [`JoinError::MustNotStep`].
+    pub role: String,
 }
 
 impl OperatorConfig {
@@ -176,6 +182,7 @@ impl OperatorConfig {
             session_id: session_id.into(),
             local: false,
             frame_window_us: DEFAULT_FRAME_WINDOW_US,
+            role: OPERATOR_ROLE.to_string(),
         }
     }
 
@@ -190,6 +197,13 @@ impl OperatorConfig {
     /// Talks to a local runtime (`true`) or to the coordinator (`false`).
     pub fn with_local(mut self, local: bool) -> Self {
         self.local = local;
+        self
+    }
+
+    /// Joins the session as `role` instead of [`OPERATOR_ROLE`]: a role of
+    /// the model's that does not step the policy.
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = role.into();
         self
     }
 
@@ -264,7 +278,7 @@ impl Operator {
     }
 
     /// Joins [`OperatorConfig::session_id`], waits until it is ready, and
-    /// takes the role [`OPERATOR_ROLE`] in it.
+    /// takes the role [`OperatorConfig::role`] in it.
     ///
     /// Nothing is watched yet: every output stays paused, so no media reaches
     /// the operator until [`Operator::watch`].
@@ -279,8 +293,13 @@ impl Operator {
     /// or the transport fails. [`OperatorError::Join`] when the model refused
     /// the operator's role or answered it with something this SDK cannot
     /// read, as a model that is no robot policy does. Either way the operator
-    /// is disconnected again.
+    /// is disconnected again. [`OperatorError::Join`] with
+    /// [`JoinError::EmptyRole`] when [`OperatorConfig::role`] is empty, before
+    /// anything is sent; then nothing changes.
     pub async fn connect(&self) -> Result<(), OperatorError> {
+        // A role no model can grant fails here, before the session is asked
+        // for and before anything the operator holds changes.
+        join_role::validate_role(&self.config.role)?;
         // Episodes are numbered per session: a new one starts unheard of.
         self.frames.episodes.reset();
         *self.frames.handed.lock().unwrap() = (0, 0);
@@ -292,7 +311,7 @@ impl Operator {
         options.auto_resume_tracks = Some(false);
         options.adopt_session_generation = true;
         self.reactor.connect(options).await?;
-        match join_role::join(&self.reactor, OPERATOR_ROLE).await {
+        match join_role::join(&self.reactor, &self.config.role, false).await {
             Ok(joined) => {
                 *self.joined.lock().unwrap() = Some(joined);
                 Ok(())

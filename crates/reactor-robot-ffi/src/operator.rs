@@ -84,6 +84,9 @@ struct ConnectConfig {
     local: bool,
     #[serde(default)]
     frame_window_ms: Option<f64>,
+    /// Missing: [`OPERATOR_ROLE`](reactor_robot::OPERATOR_ROLE).
+    #[serde(default)]
+    role: Option<String>,
 }
 
 /// A frame of a watched output, as [`ReactorOperatorActions`] carries it for
@@ -276,11 +279,20 @@ impl ConnectConfig {
         if !value.is_object() {
             return Err("operator config must be a JSON object".into());
         }
-        serde_json::from_value(value).map_err(|e| format!("operator config is not valid: {e}"))
+        let config: ConnectConfig = serde_json::from_value(value)
+            .map_err(|e| format!("operator config is not valid: {e}"))?;
+        if config.role.as_deref() == Some("") {
+            return Err("operator config is not valid: role must not be empty".into());
+        }
+        Ok(config)
     }
 
     fn operator_config(&self) -> Result<OperatorConfig, String> {
-        let config = OperatorConfig::new(&self.api_url, &self.session_id).with_local(self.local);
+        let mut config =
+            OperatorConfig::new(&self.api_url, &self.session_id).with_local(self.local);
+        if let Some(role) = &self.role {
+            config = config.with_role(role);
+        }
         match self.frame_window_ms {
             None => Ok(config),
             Some(ms) if ms.is_finite() && ms >= 0.0 => {
@@ -436,7 +448,7 @@ pub unsafe extern "C" fn reactor_operator_connect(
 /// array pauses everything. Blocks until every pause and resume is sent. When
 /// `watched_json_out` is not null and the call succeeds, stores there the
 /// outputs now resumed, a JSON array in the model's order, for the caller to
-/// release with [`reactor_free_string`](crate::reactor_free_string).
+/// release with [`reactor_robot_free_string`](crate::reactor_robot_free_string).
 ///
 /// # Errors
 ///
@@ -703,7 +715,7 @@ pub unsafe extern "C" fn reactor_operator_start_episode(
 ///
 /// When `ended_json_out` is not null, stores there how the episode ended, a
 /// JSON object as [`reactor_operator_on_episode`] hands an end over, for the
-/// caller to release with [`reactor_free_string`](crate::reactor_free_string);
+/// caller to release with [`reactor_robot_free_string`](crate::reactor_robot_free_string);
 /// or null when no episode ran, and nothing ended.
 ///
 /// # Errors
@@ -768,7 +780,7 @@ fn command_failure(error: CommandError) -> Failure {
 /// `join`.
 ///
 /// Stores them in `*commands_json_out` as a JSON array of strings, for the
-/// caller to release with [`reactor_free_string`](crate::reactor_free_string):
+/// caller to release with [`reactor_robot_free_string`](crate::reactor_robot_free_string):
 /// `[]` once the operator left its session.
 ///
 /// # Errors
@@ -812,7 +824,7 @@ pub unsafe extern "C" fn reactor_operator_commands(
 ///
 /// When `reply_json_out` is not null, stores there the model's reply, the JSON
 /// message `{"type": ..., "data": ...}` it answered with, for the caller to
-/// release with [`reactor_free_string`](crate::reactor_free_string); or null
+/// release with [`reactor_robot_free_string`](crate::reactor_robot_free_string); or null
 /// when the model took the command and answered with no message, as a
 /// generated `set_<field>` does.
 ///
@@ -941,12 +953,37 @@ mod tests {
     }
 
     #[test]
+    fn the_config_takes_a_role_and_defaults_to_operator() {
+        let config = ConnectConfig::parse(r#"{"api_url": "http://x", "session_id": "s"}"#).unwrap();
+        assert_eq!(
+            config.operator_config().unwrap().role,
+            reactor_robot::OPERATOR_ROLE
+        );
+        let config =
+            ConnectConfig::parse(r#"{"api_url": "http://x", "session_id": "s", "role": "viewer"}"#)
+                .unwrap();
+        assert_eq!(config.operator_config().unwrap().role, "viewer");
+        let error =
+            ConnectConfig::parse(r#"{"api_url": "http://x", "session_id": "s", "role": ""}"#)
+                .unwrap_err();
+        assert!(error.contains("role must not be empty"), "{error}");
+        // null reads as missing.
+        let config =
+            ConnectConfig::parse(r#"{"api_url": "http://x", "session_id": "s", "role": null}"#)
+                .unwrap();
+        assert_eq!(
+            config.operator_config().unwrap().role,
+            reactor_robot::OPERATOR_ROLE
+        );
+    }
+
+    #[test]
     fn invalid_arguments_are_refused_with_a_message() {
         unsafe {
             let mut error: *mut c_char = std::ptr::null_mut();
             let status = reactor_operator_connect(c"{}".as_ptr(), std::ptr::null_mut(), &mut error);
             assert_eq!(status, REACTOR_ROBOT_INVALID_ARGUMENT);
-            crate::reactor_free_string(error);
+            crate::reactor_robot_free_string(error);
 
             let mut operator: *mut ReactorOperator = std::ptr::null_mut();
             let mut error: *mut c_char = std::ptr::null_mut();
@@ -955,7 +992,7 @@ mod tests {
             assert!(operator.is_null());
             let message = std::ffi::CStr::from_ptr(error).to_str().unwrap().to_owned();
             assert!(message.contains("not valid"), "{message}");
-            crate::reactor_free_string(error);
+            crate::reactor_robot_free_string(error);
 
             let status = reactor_operator_watch(
                 std::ptr::null_mut(),

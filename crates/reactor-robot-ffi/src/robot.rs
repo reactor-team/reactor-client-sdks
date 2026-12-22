@@ -13,12 +13,12 @@
 //!
 //! Every call that can fail returns a status, one of the `REACTOR_ROBOT_*`
 //! codes, and when its `error_out` is not null stores a message there for the
-//! caller to release with [`reactor_free_string`](crate::reactor_free_string).
+//! caller to release with [`reactor_robot_free_string`](crate::reactor_robot_free_string).
 //!
 //! The actions callback runs on one thread of the SDK, never the caller's, in
 //! the order the actions arrived and one call at a time. Its pointer and its
 //! `user_data` stay callable until [`reactor_robot_destroy`] returns 0, and
-//! are never called after: the same boundary [`reactor_destroy`](crate::reactor_destroy)
+//! are never called after: the same boundary libreactor_ffi's `reactor_destroy`
 //! keeps, through the same [`CallbackGate`].
 //!
 //! A host that has the SDK run its loop gives a reader for each camera with
@@ -265,6 +265,9 @@ struct ConnectConfig {
     reconnect: Option<serde_json::Value>,
     #[serde(skip)]
     reconnect_config: Option<ReconnectConfig>,
+    /// Missing: [`ROBOT_ROLE`](reactor_robot::ROBOT_ROLE).
+    #[serde(default)]
+    role: Option<String>,
 }
 
 fn default_action_timeout_ms() -> Option<u64> {
@@ -331,6 +334,9 @@ impl ConnectConfig {
                 "robot config is not valid: reader camera {camera:?} has no name"
             ));
         }
+        if config.role.as_deref() == Some("") {
+            return Err("robot config is not valid: role must not be empty".into());
+        }
         Ok(config)
     }
 
@@ -346,12 +352,16 @@ impl ConnectConfig {
             ConnectMode::Streamed => Mode::Streamed,
             ConnectMode::Stepped => Mode::Stepped,
         };
-        RobotConfig::new(&self.api_url, &self.model)
+        let config = RobotConfig::new(&self.api_url, &self.model)
             .with_local(self.local)
             .with_mode(mode)
             .with_cameras(self.cameras.iter().cloned())
             .with_action_timeout_ms(self.action_timeout_ms)
-            .with_reconnect(self.reconnect_config)
+            .with_reconnect(self.reconnect_config);
+        match &self.role {
+            Some(role) => config.with_role(role),
+            None => config,
+        }
     }
 }
 
@@ -924,7 +934,7 @@ impl ReactorRobot {
 /// null when `robot` is null or its session has ended.
 ///
 /// The string is heap-allocated and owned by the caller, who releases it with
-/// [`reactor_free_string`](crate::reactor_free_string).
+/// [`reactor_robot_free_string`](crate::reactor_robot_free_string).
 ///
 /// # Safety
 ///
@@ -1464,7 +1474,7 @@ pub unsafe extern "C" fn reactor_robot_episode_run(
 
 /// Run the episode of `run` until it ends, and store how it turned out in
 /// `*result_json_out`, a JSON object the caller releases with
-/// [`reactor_free_string`](crate::reactor_free_string): `episode_id`,
+/// [`reactor_robot_free_string`](crate::reactor_robot_free_string): `episode_id`,
 /// `result` (as the model announced it), `steps` (as the model counted
 /// them), `duration_ms` and `reached_max_steps`.
 ///
@@ -1565,7 +1575,7 @@ fn episode_step_json(step: &EpisodeStep) -> serde_json::Value {
 /// connected to: a JSON array, in order, of each step's `step.json` with its
 /// `number` in the step results (its folder, counted from 1) and a `files`
 /// array of the files it kept (`name`, `content_type`, `size`). The
-/// caller releases it with [`reactor_free_string`](crate::reactor_free_string).
+/// caller releases it with [`reactor_robot_free_string`](crate::reactor_robot_free_string).
 ///
 /// The model keeps each step for 300 s; a step that kept no `step.json`, as
 /// one whose `generate()` raised, is left out. Blocks on HTTP requests.
@@ -1612,7 +1622,7 @@ pub unsafe extern "C" fn reactor_robot_episode_steps(
 /// Copy every file the steps of episode `episode_id` kept into the directory
 /// `dir`, which must not exist or be empty, and store what was recorded in
 /// `*recording_json_out`, a JSON object the caller releases with
-/// [`reactor_free_string`](crate::reactor_free_string): `path`,
+/// [`reactor_robot_free_string`](crate::reactor_robot_free_string): `path`,
 /// `session_id`, `episode` (its `episode.json`, with how it ended when the
 /// robot heard it end), `cameras` and `steps` (their numbers in the step
 /// results, which name their folders, in order).
@@ -2142,5 +2152,21 @@ mod tests {
             let config = ConnectConfig::parse(raw).unwrap();
             assert_eq!(config.robot_config().mode, expected, "{raw}");
         }
+    }
+
+    #[test]
+    fn the_connect_json_takes_a_role_and_defaults_to_robot() {
+        let config = ConnectConfig::parse(r#"{"api_url":"http://localhost","model":"m"}"#).unwrap();
+        assert_eq!(config.robot_config().role, reactor_robot::ROBOT_ROLE);
+        let config =
+            ConnectConfig::parse(r#"{"api_url":"http://localhost","model":"m","role":"arm_left"}"#)
+                .unwrap();
+        assert_eq!(config.robot_config().role, "arm_left");
+        let error = ConnectConfig::parse(r#"{"api_url":"http://localhost","model":"m","role":""}"#)
+            .unwrap_err();
+        assert!(error.contains("role must not be empty"), "{error}");
+        let error = ConnectConfig::parse(r#"{"api_url":"http://localhost","model":"m","role":7}"#)
+            .unwrap_err();
+        assert!(error.starts_with("robot config is not valid"), "{error}");
     }
 }

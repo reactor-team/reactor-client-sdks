@@ -61,6 +61,18 @@ hooks {
         check = "mise run lint:abi"
         exclusive = true
       }
+      // Each workflow's crate path filters name exactly the crates its SDK
+      // links. Text-only, so it belongs in the fast hook.
+      ["ci-crate-paths"] {
+        glob = List(
+          ".github/workflows/*.yml",
+          "Cargo.toml",
+          "crates/**/Cargo.toml",
+          "scripts/check-ci-crate-paths.py"
+        )
+        check = "mise run lint:ci-paths"
+        exclusive = true
+      }
     }
   }
   // Heavier checks before pushing: clippy compiles, and the lockfile drift

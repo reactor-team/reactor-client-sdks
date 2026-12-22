@@ -23,9 +23,13 @@ jobs:
   #
   # One binding's PR must not build another's: nobody editing the Python SDK
   # should pay for a C++ toolchain, and a red C++ build on a Python-only PR is
-  # what teaches a team to ignore red. The converse matters more — a change under
-  # crates/ is EVERY binding's business, because it can move the ABI out from
-  # under one, so it triggers all of them.
+  # what teaches a team to ignore red. The converse matters more — a change to
+  # a crate a binding links is that binding's business, because it can move the
+  # ABI out from under it, so it triggers every binding that links the crate.
+  # Each binding lists the crates its library is built from, and no others: a
+  # change only to the robot crates runs the robot jobs, not Swift's or Java's.
+  # scripts/check-ci-crate-paths.py (`mise run lint:ci-paths`) checks these
+  # lists against the Cargo dependency graph.
   #
   # Skipping is safe only because `ci-complete` is the single required check: it
   # needs every job and runs `if: always()`, so a skipped job is a pass rather
@@ -94,45 +98,74 @@ jobs:
               - '.github/actions/**'
               - 'mise.toml'
               - 'mise.lock'
-            core: &core
-              - 'crates/**'
+            # The workspace's build inputs, for every job that compiles a crate.
+            cargo: &cargo
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+            # libreactor_ffi, which the native SDKs (Python, C++, Java, Android,
+            # Swift) load, and every workspace crate it is built from.
+            native: &native
+              - 'crates/reactor-protocol/**'
+              - 'crates/reactor-core/**'
+              - 'crates/reactor-ffi-support/**'
+              - 'crates/reactor-ffi/**'
+            # libreactor_robot's own crates. It is built from these and from
+            # the crates in `native` but reactor-ffi.
+            robot: &robot
+              - 'crates/reactor-robot/**'
+              - 'crates/reactor-robot-ffi/**'
+            # The WebAssembly module the JS SDK loads, and the crates it is
+            # built from.
+            wasm: &wasm
+              - 'crates/reactor-protocol/**'
+              - 'crates/reactor-core/**'
+              - 'crates/reactor-wasm/**'
             # The local runtimes every integration suite connects to: the
             # model they serve and the script that starts them.
             integration: &integration
               - 'integration-tests/**'
               - 'scripts/local-runtime.sh'
+            # The Rust job tests the whole workspace, so every crate is its
+            # business.
             rust:
               - *shared
-              - *core
+              - *cargo
+              - 'crates/**'
               # Read by reactor-core's stats tests, which check its codec list
               # and metric names against the native reporter.
               - 'sdks/js/src/internal/stats.ts'
+            # reactor_sdk loads libreactor_ffi, and reactor_sdk.robot loads
+            # libreactor_robot beside it.
             python:
               - *shared
-              - *core
+              - *cargo
+              - *native
+              - *robot
               - *integration
               - 'sdks/python/**'
             js:
               - *shared
-              - *core
+              - *cargo
+              - *wasm
               - *integration
               - 'sdks/js/**'
             cpp:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/cpp/**'
             java:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/java/**'
             android:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/android/**'
               # Every script the Android jobs actually run. `setup-android-sdk.sh` was the only
@@ -154,7 +187,8 @@ jobs:
             # sources it points at.
             swift:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/swift/**'
               - 'Package.swift'
@@ -174,11 +208,8 @@ jobs:
               - 'Package.swift'
               - 'scripts/build-swift-xcframework.sh'
               - 'scripts/swift-package-check.sh'
-              - 'crates/reactor-ffi/**'
-              - 'crates/reactor-ffi-support/**'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
+              - *cargo
+              - *native
 
       # Overrides the raw filter results above with `false` when this push is
       # bot-checksum's own commit — see that step's comment. Done once, here,
@@ -226,8 +257,10 @@ jobs:
           MISE_REVIEW_TEST_BINARY: mise
         run: python3 .github/scripts/test-mise-review-bootstrap.py
       - run: hk validate
-      - name: ABI parity (lib.rs / reactor_ffi.h / _ffi.py / sdks/cpp / sdks/swift)
+      - name: ABI parity (lib.rs / reactor_ffi.h / reactor_robot.h / _ffi.py / sdks/cpp / sdks/swift)
         run: mise run lint:abi
+      - name: Crate path filters (ci.yml and release-*.yml vs the Cargo dependency graph)
+        run: mise run lint:ci-paths
       - name: Error-code parity (error.rs / errors.ts / errors.py / errors.hpp)
         run: mise run lint:error-codes
       - run: mise run lint:shell
@@ -373,6 +406,9 @@ jobs:
       # they are the only check that _ffi.py's argtypes match the compiled ABI.
       - name: Build libreactor_ffi for the ctypes contract tests
         run: mise run build:ffi
+      # And libreactor_robot, which reactor_sdk.robot loads beside it.
+      - name: Build libreactor_robot for the robot ctypes tests
+        run: mise run build:robot
       - run: mise run test:python
 
   python-integration-tests:

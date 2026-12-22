@@ -49,7 +49,7 @@ dev = [
 # reactor_sdk.robot, the robot SDK, is a subpackage and ships with it.
 packages = ["reactor_sdk"]
 
-# Bundles libreactor_ffi and turns the wheel into a platform wheel. See
+# Bundles libreactor_ffi and libreactor_robot and turns the wheel into a platform wheel. See
 # hatch_build.py; without a library present it falls back to a pure wheel, so an
 # editable install in a checkout still works.
 [tool.hatch.build.targets.wheel.hooks.custom]

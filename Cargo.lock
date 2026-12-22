@@ -1730,7 +1730,6 @@ dependencies = [
  "prost",
  "reactor-core",
  "reactor-ffi-support",
- "reactor-robot",
  "reactor-webrtc",
  "serde",
  "serde_json",
@@ -1789,6 +1788,29 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.19",
  "tokio",
+]
+
+[[package]]
+name = "reactor-robot-ffi"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "log",
+ "prost",
+ "reactor-core",
+ "reactor-ffi-support",
+ "reactor-robot",
+ "reactor-webrtc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "reactor-robot-lib"
+version = "0.1.0"
+dependencies = [
+ "reactor-robot-ffi",
 ]
 
 [[package]]

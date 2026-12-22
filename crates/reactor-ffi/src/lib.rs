@@ -41,8 +41,6 @@
 
 #[cfg(test)]
 mod audio_tests;
-pub mod operator;
-pub mod robot;
 mod step;
 
 use std::collections::BTreeMap;
@@ -74,29 +72,6 @@ use reactor_ffi_support::runtime::{runtime, spawn_tracked, TaskSet};
 use reactor_ffi_support::strings::opt_string;
 use reactor_webrtc::AdmMode;
 
-pub use self::operator::{
-    reactor_operator_commands, reactor_operator_connect, reactor_operator_destroy,
-    reactor_operator_end_episode, reactor_operator_on_episode, reactor_operator_on_frame,
-    reactor_operator_send_command, reactor_operator_start_episode, reactor_operator_watch,
-    ReactorOperator,
-};
-pub use self::robot::{
-    reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
-    reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
-    reactor_robot_camera, reactor_robot_capture_begin, reactor_robot_clock_now_us,
-    reactor_robot_connect, reactor_robot_connect_cancel, reactor_robot_connect_free,
-    reactor_robot_connect_wait, reactor_robot_destroy, reactor_robot_end_episode,
-    reactor_robot_episode_record, reactor_robot_episode_run, reactor_robot_episode_steps,
-    reactor_robot_execute, reactor_robot_media_received, reactor_robot_on_actions,
-    reactor_robot_on_connection, reactor_robot_on_episode, reactor_robot_on_hold,
-    reactor_robot_run_stats, reactor_robot_run_wait, reactor_robot_send,
-    reactor_robot_send_pending, reactor_robot_session_id, reactor_robot_set,
-    reactor_robot_set_begin, reactor_robot_set_cancel, reactor_robot_set_free,
-    reactor_robot_set_wait, reactor_robot_start, reactor_robot_start_episode, reactor_robot_state,
-    reactor_robot_stop, ReactorCapture, ReactorEpisodeRun, ReactorPendingOutcome, ReactorRobot,
-    ReactorRobotActionRow, ReactorRobotActions, ReactorRobotConnect, ReactorRobotConnectionEvent,
-    ReactorRobotFrame, ReactorRobotHold, ReactorRobotSet,
-};
 pub use self::step::{
     reactor_step_result_data, reactor_step_result_elapsed, reactor_step_result_error,
     reactor_step_result_file_content_type, reactor_step_result_file_count,
@@ -441,11 +416,15 @@ impl Completion {
 /// The version of the C ABI this library exposes, reported by
 /// [`reactor_abi_version`] and stated in prose at the top of `reactor_ffi.h`.
 ///
-/// Bump it when an existing declaration changes — a parameter added or removed, a
-/// type changed, a return value repurposed. Do **not** bump it when a function is
-/// added: a binding built against the older version calls every function it knows
-/// about exactly as before, so refusing to run would strand it for no reason.
-pub const ABI_VERSION: u32 = 5;
+/// Bump it when an existing declaration changes or is removed — a parameter added
+/// or removed, a type changed, a return value repurposed, a function taken out. Do
+/// **not** bump it when a function is added: a binding built against the older
+/// version calls every function it knows about exactly as before, so refusing to
+/// run would strand it for no reason.
+///
+/// 6: the robot's and the operator's functions moved out of this library into
+/// `libreactor_robot` (`reactor_robot.h`).
+pub const ABI_VERSION: u32 = 6;
 
 /// The ABI version, so a binding can refuse a library it was not built for.
 ///
