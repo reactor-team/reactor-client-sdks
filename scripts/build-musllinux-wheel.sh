@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 # Run inside quay.io/pypa/musllinux_1_2_<arch>, with the checkout at /io.
 # The native dependency must also be musl; auditwheel cannot convert glibc to musl.
+#
+# REACTOR_WHEEL_PACKAGE picks the wheel: sdk (default), reactor-sdk from
+# sdks/python with libreactor_ffi; robot, reactor-robot-sdk from
+# sdks/robot/python with libreactor_robot.
 set -euo pipefail
+
+case "${REACTOR_WHEEL_PACKAGE:-sdk}" in
+    sdk) CRATE=reactor-ffi LIB_NAME=libreactor_ffi.so LIB_VAR=REACTOR_FFI_LIB PACKAGE_DIR=/io/sdks/python ;;
+    robot) CRATE=reactor-robot-lib LIB_NAME=libreactor_robot.so LIB_VAR=REACTOR_ROBOT_LIB PACKAGE_DIR=/io/sdks/robot/python ;;
+    *) echo "REACTOR_WHEEL_PACKAGE must be sdk or robot, not ${REACTOR_WHEEL_PACKAGE}" >&2; exit 1 ;;
+esac
 
 ARCH=$(uname -m)
 case "$ARCH" in
@@ -49,15 +59,15 @@ export CXX=clang++
 # Rust defaults to static libc for musl. A ctypes-loaded cdylib must instead
 # share the Python process's libc. lld links the bundled C++ archives.
 export RUSTFLAGS="-C target-feature=-crt-static -C linker=clang -C link-arg=-fuse-ld=lld"
-cargo build --locked -p reactor-ffi --release --target "$TARGET"
-LIB="/io/target/$TARGET/release/libreactor_ffi.so"
+cargo build --locked -p "$CRATE" --release --target "$TARGET"
+LIB="/io/target/$TARGET/release/$LIB_NAME"
 
 PYTHON=/opt/python/cp310-cp310/bin/python
 "$PYTHON" -m pip install --quiet --upgrade "pip>=26.2.2" "uv>=0.13.4" auditwheel
-cd /io/sdks/python
+cd "$PACKAGE_DIR"
 # Let auditwheel inspect the ELF and earn the musllinux tag.
 unset REACTOR_WHEEL_PLATFORM_TAG
-REACTOR_FFI_LIB="$LIB" "$PYTHON" -m uv build --wheel --out-dir /io/dist-unrepaired
+env "$LIB_VAR=$LIB" "$PYTHON" -m uv build --wheel --out-dir /io/dist-unrepaired
 "$PYTHON" -m auditwheel show /io/dist-unrepaired/*.whl
 "$PYTHON" -m auditwheel repair --plat "$POLICY" --wheel-dir /io/dist \
     /io/dist-unrepaired/*.whl

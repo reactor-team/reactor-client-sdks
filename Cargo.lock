@@ -1723,19 +1723,33 @@ name = "reactor-ffi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "env_logger",
  "futures",
  "jni",
  "log",
  "mime_guess",
  "prost",
  "reactor-core",
- "reactor-robot",
+ "reactor-ffi-support",
+ "reactor-webrtc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "reactor-ffi-support"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "env_logger",
+ "futures",
+ "jni",
+ "log",
+ "reactor-core",
  "reactor-webrtc",
  "reqwest",
  "rustls",
  "rustls-webpki",
- "serde",
  "serde_json",
  "tokio",
  "webpki-roots 1.0.10",
@@ -1777,6 +1791,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "reactor-robot-ffi"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "log",
+ "prost",
+ "reactor-core",
+ "reactor-ffi-support",
+ "reactor-robot",
+ "reactor-webrtc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "reactor-robot-lib"
+version = "0.1.0"
+dependencies = [
+ "reactor-robot-ffi",
+]
+
+[[package]]
 name = "reactor-wasm"
 version = "0.1.0"
 dependencies = [
@@ -1797,9 +1834,9 @@ dependencies = [
 
 [[package]]
 name = "reactor-webrtc"
-version = "0.32.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9afaa4d8e52c7c8305ec9024c459e13802b2dcc05510f7cb8505fcf87a5c56ef"
+checksum = "f4e706e470137fe2a6b3a3eb9a25b679f70838ac329658821ea3acc836122f79"
 dependencies = [
  "prost",
  "reactor-webrtc-dc-chunking",
@@ -1811,15 +1848,15 @@ dependencies = [
 
 [[package]]
 name = "reactor-webrtc-dc-chunking"
-version = "0.32.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03243c6393db5682eb021d183b7c50734e4c42a09b845d04b783e6ffbce2b9d4"
+checksum = "9151ccf8f7ef5235064acb2fb13688d573a9a1fb3ce97d919f763aeadce716d6"
 
 [[package]]
 name = "reactor-webrtc-sys"
-version = "0.32.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "536cc467a49aa1b5f14d62ec65a7881c4bd3b67e7b4675af01cd89ec5d939233"
+checksum = "c817c9aa488203f47bcc7e911267e56e6ee2145b9ec6675c18d26b4ff98ea195"
 dependencies = [
  "cc",
 ]

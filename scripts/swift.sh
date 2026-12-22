@@ -28,7 +28,7 @@ export REACTOR_SWIFT_DEV=1
 FORMAT_CONFIG="$REPO_ROOT/sdks/swift/.swift-format"
 
 usage() {
-    echo "usage: ${0##*/} <format|lint|build|build-ios|build-tvos|test|integration-tests|integration-tests-ios-simulator|endurance-tests|run <example> [args...]>" >&2
+    echo "usage: ${0##*/} <format|lint|build|build-ios|build-tvos|privacy-manifest|test|test-tvos-simulator|integration-tests|integration-tests-ios-simulator|endurance-tests|run <example> [args...]>" >&2
     exit 2
 }
 
@@ -97,6 +97,37 @@ resolve_device_sdk() {
     fi
     echo "swift.sh: skipping - no $label SDK on this machine (set REACTOR_REQUIRE_SWIFT to make this a failure)"
     exit 0
+}
+
+# The xcodebuild flag for SIMULATOR_DESTINATION_TIMEOUT: how many seconds
+# xcodebuild searches for a Simulator destination before it gives up. Empty when
+# the variable is unset, which leaves xcodebuild's own wait of about a minute, so
+# a mistyped destination or a missing runtime on a contributor's Mac still fails
+# quickly. CI sets the variable where a hosted runner has taken longer than that
+# to list its simulators (ci.yml's swift-tvos-simulator job).
+destination_timeout_flags=()
+if [ -n "${SIMULATOR_DESTINATION_TIMEOUT:-}" ]; then
+    destination_timeout_flags=(-destination-timeout "$SIMULATOR_DESTINATION_TIMEOUT")
+fi
+
+# What CoreSimulator lists, to stderr, for a run where xcodebuild found no
+# destination. Whether the runtimes and devices were there at all tells a
+# simulator service that is slow or stuck from a destination that names nothing.
+#
+# simctl asks the service xcodebuild just gave up on, so each call is ended
+# after a minute: the alarm perl sets outlives its exec. A job that fails is
+# better than one that waits out the runner's own limit for a listing.
+print_simulator_state() {
+    local simctl_bin what
+    if ! simctl_bin="$(xcrun --find simctl 2>/dev/null)"; then
+        echo "swift.sh: no simctl to list the simulators with." >&2
+        return 0
+    fi
+    for what in runtimes devices; do
+        echo "swift.sh: simctl list $what:" >&2
+        perl -e 'alarm shift; exec @ARGV' 60 "$simctl_bin" list "$what" >&2 \
+            || echo "swift.sh: simctl list $what failed, or gave no answer in 60 seconds (status $?)." >&2
+    done
 }
 
 # The device triple to build for on one platform (`iOS` or `tvOS`, as the
@@ -281,13 +312,68 @@ case "${1:-}" in
         swift_bin="$TOOL"
         resolve_device_sdk appletvos AppleTVOS
         triple="$(device_triple tvOS)"
-        # build-ios's twin, and for tvOS the only compile there is: the
-        # XCFramework's tvOS slice is opt-in, so no other task builds anything
-        # for an Apple TV. Without this, the `os(tvOS)` branches and the
-        # `@available(tvOS, unavailable)` on `Camera` and `Microphone` are
-        # checked by nobody, and the platform Package.swift declares can stop
-        # compiling without a single gate noticing.
+        # build-ios's twin, and for the Swift sources the only tvOS compile
+        # there is: the XCFramework's tvOS slices are the Rust library, and no
+        # other task compiles Swift for an Apple TV. Without this, the
+        # `os(tvOS)` branches and the `@available(tvOS, unavailable)` on
+        # `Camera` and `Microphone` are checked by nobody, and the platform
+        # Package.swift declares can stop compiling without a single gate
+        # noticing.
         build_libraries_for_device "$swift_bin" "$triple" "$DEVICE_SDK"
+        ;;
+    privacy-manifest)
+        # That the built package carries PrivacyInfo.xcprivacy, and that it
+        # declares what scripts/check-privacy-manifest.py expects. The file
+        # sitting in Sources/ proves nothing: what reaches an app is the copy
+        # the build puts in the Reactor target's resource bundle.
+        resolve_tool swift
+        swift_bin="$TOOL"
+        # The declaration first, as SwiftPM reads it. The bundle cannot stand in
+        # for it: the newest build system bundles a PrivacyInfo.xcprivacy that
+        # Package.swift does not declare, and SwiftPM's `native` build system
+        # leaves an undeclared one out without a warning. A bundle built here
+        # can carry a manifest that an app built another way would not.
+        "$swift_bin" package --package-path "$REPO_ROOT" dump-package \
+            | python3 -c '
+import json, sys
+
+targets = {target["name"]: target for target in json.load(sys.stdin)["targets"]}
+resources = [resource["path"] for resource in targets["Reactor"].get("resources", [])]
+if "PrivacyInfo.xcprivacy" not in resources:
+    sys.exit(
+        "swift.sh: Package.swift does not declare PrivacyInfo.xcprivacy as a"
+        " resource of the Reactor target"
+    )
+'
+        # Only the target that carries it. A library target is compiled, not
+        # linked, so this needs no native library.
+        "$swift_bin" build --package-path "$REPO_ROOT" --target Reactor
+        bin_path="$("$swift_bin" build --package-path "$REPO_ROOT" --show-bin-path)"
+        # SwiftPM names the bundle <package>_<target>.bundle. Inside it the
+        # layout differs between toolchains (flat on some, Contents/Resources/
+        # on others), so the manifest is found rather than spelled out.
+        #
+        # The search starts at the bundle, not at the bin path: once the tests
+        # are built, each test bundle beside it carries a copy of it, and a
+        # search from the bin path would count those too. No bundle at all is
+        # zero manifests.
+        bundle="reactor-sdk_Reactor.bundle"
+        manifests=()
+        if [ -d "$bin_path/$bundle" ]; then
+            while IFS= read -r manifest; do
+                [ -n "$manifest" ] && manifests+=("$manifest")
+            done < <(find "$bin_path/$bundle" -name PrivacyInfo.xcprivacy)
+        fi
+        if [ ${#manifests[@]} -ne 1 ]; then
+            echo "swift.sh: expected one PrivacyInfo.xcprivacy in $bundle under $bin_path, found ${#manifests[@]}" >&2
+            exit 1
+        fi
+        # plutil is macOS's. Where there is none, the checker's own parse is
+        # the only syntax check.
+        if command -v plutil >/dev/null 2>&1; then
+            plutil -lint "${manifests[0]}"
+        fi
+        python3 "$REPO_ROOT/scripts/check-privacy-manifest.py" "${manifests[0]}"
         ;;
     test)
         resolve_tool swift
@@ -383,6 +469,7 @@ case "${1:-}" in
             REACTOR_XCFRAMEWORK="$REACTOR_XCFRAMEWORK" "$xcodebuild_bin" build-for-testing \
                 -scheme reactor-sdk-Package \
                 -destination "$SIMULATOR_DESTINATION" \
+                ${destination_timeout_flags[@]+"${destination_timeout_flags[@]}"} \
                 -derivedDataPath "$derived_data" \
                 -only-testing:IntegrationTests \
                 -skipMacroValidation
@@ -430,7 +517,68 @@ case "${1:-}" in
         "$REPO_ROOT/scripts/retry.sh" "$xcodebuild_bin" test-without-building \
             -xctestrun "$xctestrun" \
             -destination "$SIMULATOR_DESTINATION" \
+            ${destination_timeout_flags[@]+"${destination_timeout_flags[@]}"} \
             -only-testing:IntegrationTests ${serial_flags[@]+"${serial_flags[@]}"}
+        ;;
+    test-tvos-simulator)
+        # The unit suites on a tvOS Simulator destination, through xcodebuild
+        # and Package.swift. Nothing else has SwiftPM pick the XCFramework's
+        # tvOS simulator slice for a destination, link it into the examples
+        # and the test bundles, and run code from it: the XCFramework build
+        # links that slice with the linker directly, and build-tvos compiles
+        # the libraries and links nothing. Needs the XCFramework built first
+        # (`mise run build:xcframework:tvos-only` is enough).
+        #
+        # The unit targets, as in `test` above: IntegrationTests and
+        # EnduranceTests want a live model.
+        #
+        # -ObjC as a build setting, because the unit targets do not declare it
+        # the way IntegrationTests does in Package.swift. Without it a test
+        # bundle that links the tvOS slice crashes on load, on the libwebrtc
+        # category method an app's binary would miss too. `swift test` on a
+        # Mac links the cargo-built library and needs no such flag, so it
+        # stays out of the manifest.
+        resolve_tool xcodebuild
+        xcodebuild_bin="$TOOL"
+        # Relative to the package root, as SwiftPM wants a local binary
+        # target's path, and where build-swift-xcframework.sh leaves it.
+        : "${REACTOR_XCFRAMEWORK:=target/xcframework/ReactorFFI.xcframework}"
+        : "${SIMULATOR_DESTINATION:=platform=tvOS Simulator,name=Apple TV 4K (3rd generation),OS=latest}"
+        if ! (cd "$REPO_ROOT" && [ -d "$REACTOR_XCFRAMEWORK" ]); then
+            echo "swift.sh: no XCFramework at $REACTOR_XCFRAMEWORK." >&2
+            echo "  Build it first: mise run build:xcframework:tvos-only" >&2
+            exit 1
+        fi
+
+        derived_data="$(mktemp -d)"
+        trap 'rm -rf "$derived_data"' EXIT
+
+        status=0
+        (
+            # Spelled out: `set -e` does not apply inside a subshell whose
+            # status is tested, as the `||` below tests this one's.
+            cd "$REPO_ROOT" || exit 1
+            # $(inherited) is for Xcode to expand, not the shell.
+            # shellcheck disable=SC2016
+            REACTOR_XCFRAMEWORK="$REACTOR_XCFRAMEWORK" "$xcodebuild_bin" test \
+                -scheme reactor-sdk-Package \
+                -destination "$SIMULATOR_DESTINATION" \
+                ${destination_timeout_flags[@]+"${destination_timeout_flags[@]}"} \
+                -derivedDataPath "$derived_data" \
+                -skip-testing:IntegrationTests \
+                -skip-testing:EnduranceTests \
+                -skipMacroValidation \
+                'OTHER_LDFLAGS=$(inherited) -Xlinker -ObjC'
+        ) || status=$?
+        # 70 is xcodebuild finding no destination (seen on Xcode 26.6 to 27.3).
+        # The one time CI hit it, xcodebuild listed no simulator for any
+        # platform, which does not say why. Only for 70: any other failure, a
+        # failing test among them, keeps its own output last.
+        if [ "$status" -eq 70 ]; then
+            echo "swift.sh: xcodebuild found no destination (exit 70). What CoreSimulator lists:" >&2
+            print_simulator_state
+        fi
+        [ "$status" -eq 0 ] || exit "$status"
         ;;
     run)
         # `swift run 01_connect_and_receive` on its own fails with a wall of

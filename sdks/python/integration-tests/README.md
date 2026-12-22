@@ -77,62 +77,9 @@ REACTOR_LOCAL=true REACTOR_API_URL=http://localhost:8080 REACTOR_MODEL_NAME=my-m
   uv run --group dev pytest integration-tests/tests -v
 ```
 
-`test_robot_streamed_e2e.py` drives `reactor_sdk.robot.Robot` instead, against
-the reference robot policy, `reactor/robot-echo` by default; point it at
-another with `REACTOR_ROBOT_MODEL_NAME`. Its module docstring says what it
-expects the model to return. `test_operator_e2e.py` adds a
-`reactor_sdk.robot.Operator` that joins the robot's session and watches its
-camera's view, against the same model, which must show the camera on
-`scene_view`.
-
-`test_robot_modes_e2e.py` runs one robot script twice against the same
-model, as `Robot(mode="streamed")` and as `Robot(mode="stepped")`, and checks
-the same things both times: every action answers a capture sent, with that
-capture's own state and zero skew on `scene`. The model must run stepped
-sessions as well as streamed ones.
-
-`test_robot_history_e2e.py` runs a stepped robot against a variant of the
-reference policy whose observation holds a window of several instants,
-`reactor/robot-echo-history` by default; point it at another with
-`REACTOR_ROBOT_HISTORY_MODEL_NAME`. Its steps are slower than the window spans,
-and each instant of the window must hold the frame of the capture sent nearest
-it, which the model echoes by the frame's colour.
-
-`test_robot_run_e2e.py` builds a `Robot` in one call, with a reader for `scene`
-and one for the state, and has `run()` tick against the same model until enough
-actions came back: each frame must pair with the state of its own tick.
-
-`test_managed_loop_e2e.py` has `run()` tick, `execute` play every chunk and
-`on_hold` listen while a second client has the model close the robot's
-connection, against a variant of the reference policy that waits for the
-robot's `executed` report before each step, `reactor/robot-echo-executed` by
-default; point it at another with `REACTOR_ROBOT_EXECUTED_MODEL_NAME`. The
-model must echo the robot's `task` field and the rows it reported in each
-action's `extra`, and offer an operator the `drop_robot_connection` command,
-which closes the robot's connection and keeps the session. The robot must hold,
-reconnect on its own, set `task` again, and play the chunks after the cut in the
-same run.
-
-`test_operator_episodes_e2e.py` has an operator end the episode a robot runs,
-and start and end one of its own, against a variant of the reference policy
-whose episodes a client starts, `reactor/robot-echo-episodes` by default; point
-it at another with `REACTOR_ROBOT_EPISODES_MODEL_NAME`.
-
-`test_episode_results_e2e.py` runs an episode, reads its steps back from the
-model's step results, records them, and exports them with `reactor-robot
-export` as a LeRobot dataset and as an MCAP file, against the same variant with
-explicit episodes, which must save step results and its observations
-(`save_observations`). The tool is built with its `export` feature: `cargo
-build -p reactor-ffi --release --features export`, or point `REACTOR_ROBOT_CLI`
-at the binary.
-
-`test_robot_replay_e2e.py` runs the `reactor-robot replay` command-line tool,
-built with `libreactor_ffi` (`cargo build -p reactor-ffi --release`, or point
-`REACTOR_ROBOT_CLI` at the binary). It replays a recording of three cameras,
-`scene`, `wrist_left` and `wrist_right`, plus a state, with a late camera, lost
-frames, a cut link and stamps that go back injected, and checks that the model's
-`robot_status` counts each. The model must take those three cameras and, past
-its deadline, repeat a late one (`on_late="repeat_last"`).
+The robot SDK's suite, `reactor_robot` against the reference robot policy
+(`integration-tests/robot-echo`), lives with its package, in
+`sdks/robot/python/integration-tests/`.
 
 `REACTOR_LOCAL=true` skips auth entirely (`Reactor(local=True)`'s own docs:
 "relaxes TLS verification and skips auth") — the same permanent gap the JS

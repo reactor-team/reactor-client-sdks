@@ -3,7 +3,7 @@
 //! actions and episode boundaries queued for the operator's callbacks, each on
 //! a [`Delivery`] of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::thread;
 
@@ -12,8 +12,10 @@ use futures::executor::block_on;
 use futures::StreamExt;
 use reactor_core::events::ReactorEvent;
 use reactor_core::protocol::session::TrackCapability;
+use reactor_core::state::ReactorStatus;
 
 use super::delivery::Delivery;
+use super::episodes::EpisodeStreams;
 use super::*;
 use crate::actions::{as_integer, PolicyMessage};
 use crate::join::{join, FrameRing, JoinedActions};
@@ -46,15 +48,25 @@ pub(super) enum PolicyEvent {
     Episode(EpisodeMessage),
 }
 
-/// The callbacks [`PolicyEvent`]s are handed to.
+/// The callbacks [`PolicyEvent`]s are handed to, and the episode streams
+/// they feed.
 #[derive(Default)]
 pub(super) struct PolicyCallbacks {
     pub(super) actions: SyncMutex<Option<JoinedActionsCallback>>,
     pub(super) episode: SyncMutex<Option<EpisodeCallback>>,
+    /// The streams of [`Operator::episodes`], fed here, in the order the
+    /// callbacks get the events.
+    pub(super) episodes: Arc<EpisodeStreams>,
 }
 
 impl PolicyCallbacks {
     fn call(&self, event: PolicyEvent) {
+        if self.episodes.any() {
+            match &event {
+                PolicyEvent::Actions(actions) => self.episodes.actions(actions),
+                PolicyEvent::Episode(boundary) => self.episodes.boundary(boundary),
+            }
+        }
         // Taken out of the lock, so the callback may set another.
         match event {
             PolicyEvent::Actions(actions) => {
@@ -83,22 +95,74 @@ pub(super) struct Watching {
     /// The step of the newest actions joined, to tell a session that started
     /// over, whose steps count from 0 again.
     last_step: Option<u64>,
+    /// Actions that wait for the frame of a watched camera, and every policy
+    /// event the model sent after them, oldest first. See [`Frames::hold`].
+    held: VecDeque<Held>,
+}
+
+/// A policy event that waits in [`Watching::held`].
+enum Held {
+    /// Actions, and the watched cameras whose view has not shown yet whether
+    /// the frame of their capture will come.
+    Actions {
+        joined: JoinedActions,
+        waiting: Vec<String>,
+    },
+    /// A boundary the model sent after actions that wait.
+    Episode(EpisodeMessage),
+}
+
+/// The newest frame a view delivered, as far as joining actions is concerned.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Newest {
+    /// None since the view was watched, or since the session started over.
+    #[default]
+    Nothing,
+    /// A frame stamped with this capture time.
+    Stamped(i64),
+    /// A frame with no stamp.
+    Unstamped,
 }
 
 /// One watched camera's view, and its recent frames.
 pub(super) struct View {
     camera: String,
     ring: FrameRing<ViewFrame>,
+    newest: Newest,
 }
 
 impl View {
-    /// Keeps `frame` in the ring when it has a stamp, and hands it, with the
-    /// camera, to `delivery`.
+    fn new(camera: String, window_us: i64) -> View {
+        View {
+            camera,
+            ring: FrameRing::new(window_us),
+            newest: Newest::Nothing,
+        }
+    }
+
+    /// Keeps `frame` in the ring when it has a stamp, notes it as the
+    /// newest, and hands it, with the camera, to `delivery`.
     fn arrived(&mut self, frame: ViewFrame, delivery: &Delivery<(String, ViewFrame)>) {
-        if let Some(stamp) = frame.capture_time_us {
-            self.ring.push(stamp, frame.clone());
+        match frame.capture_time_us {
+            Some(stamp) => {
+                self.ring.push(stamp, frame.clone());
+                self.newest = Newest::Stamped(stamp);
+            }
+            None => self.newest = Newest::Unstamped,
         }
         delivery.push((self.camera.clone(), frame));
+    }
+
+    /// Whether this view already showed what became of the frame of the
+    /// capture stamped `capture_time_us`: a frame stamped with it or later,
+    /// or one with no stamp. A view's stamps only increase, so after a later
+    /// frame the one of `capture_time_us` never comes.
+    fn settled(&self, capture_time_us: i64) -> bool {
+        match self.newest {
+            Newest::Nothing => false,
+            Newest::Stamped(stamp) => stamp >= capture_time_us,
+            Newest::Unstamped => true,
+        }
     }
 }
 
@@ -148,10 +212,9 @@ impl Frames {
         for output in watched {
             match camera_of_view(tracks, output) {
                 Some(camera) => {
-                    let view = views.remove(output).unwrap_or_else(|| View {
-                        camera,
-                        ring: FrameRing::new(self.window_us),
-                    });
+                    let view = views
+                        .remove(output)
+                        .unwrap_or_else(|| View::new(camera, self.window_us));
                     watching.views.insert(output.clone(), view);
                 }
                 None => outputs.push(output.clone()),
@@ -166,6 +229,19 @@ impl Frames {
             .collect();
         self.delivery
             .retain(|(track, _)| delivered.contains(&track.as_str()));
+        // A camera no longer watched shows nothing more: actions that wait
+        // for its frame wait no longer.
+        let cameras: Vec<String> = watching
+            .views
+            .values()
+            .map(|view| view.camera.clone())
+            .collect();
+        for held in watching.held.iter_mut() {
+            if let Held::Actions { waiting, .. } = held {
+                waiting.retain(|camera| cameras.contains(camera));
+            }
+        }
+        self.release(&mut watching);
     }
 
     /// A frame of `output`, as the transport decoded it, with its metadata.
@@ -173,9 +249,101 @@ impl Frames {
         let mut watching = self.watching.lock().unwrap();
         if let Some(view) = watching.views.get_mut(output) {
             frame.capture_time_us = view_stamp(metadata);
-            view.arrived(frame, &self.delivery);
+            let camera = view.camera.clone();
+            view.arrived(frame.clone(), &self.delivery);
+            if !watching.held.is_empty() {
+                settle(&mut watching.held, &camera, &frame);
+                self.release(&mut watching);
+            }
         } else if watching.outputs.iter().any(|o| o == output) {
             self.delivery.push((output.to_string(), frame));
+        }
+    }
+
+    /// Hands `event` to the callbacks, or holds it.
+    ///
+    /// Actions that a watched view has not settled wait for it: the frame of
+    /// their capture may still be on its way, as the video track is slower
+    /// than the data channel the actions came on. Every event after held
+    /// actions waits behind them, so the callbacks get them in the order the
+    /// model sent them. Nothing waits on a clock: held actions are handed
+    /// over once each of their cameras has shown a frame of their capture, a
+    /// later one or one with no stamp, or is no longer watched, or the
+    /// session is lost; or once more than [`ACTIONS_DELIVERY_QUEUE`] events
+    /// are held: the oldest actions then wait no longer, and go with the
+    /// cameras they wait for missing, so a view that stops showing frames
+    /// holds a bounded number of events.
+    fn hold(&self, watching: &mut Watching, event: PolicyEvent) {
+        let held = match event {
+            PolicyEvent::Actions(joined) => {
+                let capture = joined.actions.capture_time_us;
+                let waiting: Vec<String> = joined
+                    .missing
+                    .iter()
+                    .filter(|camera| {
+                        watching
+                            .views
+                            .values()
+                            .any(|view| &view.camera == *camera && !view.settled(capture))
+                    })
+                    .cloned()
+                    .collect();
+                if waiting.is_empty() && watching.held.is_empty() {
+                    self.actions.push(PolicyEvent::Actions(joined));
+                    return;
+                }
+                Held::Actions { joined, waiting }
+            }
+            PolicyEvent::Episode(boundary) => {
+                if watching.held.is_empty() {
+                    self.actions.push(PolicyEvent::Episode(boundary));
+                    return;
+                }
+                Held::Episode(boundary)
+            }
+        };
+        watching.held.push_back(held);
+        while watching.held.len() > ACTIONS_DELIVERY_QUEUE {
+            for held in watching.held.iter_mut() {
+                if let Held::Actions { joined, waiting } = held {
+                    if !waiting.is_empty() {
+                        log::debug!(
+                            "{} events wait for a frame of {waiting:?}; handing over the actions \
+                             of step {} without it",
+                            ACTIONS_DELIVERY_QUEUE + 1,
+                            joined.actions.step
+                        );
+                        waiting.clear();
+                        break;
+                    }
+                }
+            }
+            self.release(watching);
+        }
+    }
+
+    /// Hands over the held events, oldest first, up to the first actions
+    /// still waiting for a frame.
+    fn release(&self, watching: &mut Watching) {
+        while let Some(front) = watching.held.front() {
+            if matches!(front, Held::Actions { waiting, .. } if !waiting.is_empty()) {
+                return;
+            }
+            self.hand(watching.held.pop_front().expect("a front"));
+        }
+    }
+
+    /// Hands over every held event, whatever it waits for.
+    fn release_all(&self, watching: &mut Watching) {
+        while let Some(held) = watching.held.pop_front() {
+            self.hand(held);
+        }
+    }
+
+    fn hand(&self, held: Held) {
+        match held {
+            Held::Actions { joined, .. } => self.actions.push(PolicyEvent::Actions(joined)),
+            Held::Episode(boundary) => self.actions.push(PolicyEvent::Episode(boundary)),
         }
     }
 
@@ -183,15 +351,23 @@ impl Frames {
     /// gone.
     fn read_messages(&self, mut events: UnboundedReceiver<ReactorEvent>) {
         while let Some(event) = block_on(events.next()) {
-            let ReactorEvent::Message(message) = event else {
-                continue;
+            let message = match event {
+                ReactorEvent::Message(message) => message,
+                // A session lost shows no more frames: nothing waits for one.
+                ReactorEvent::StatusChanged(status) if status != ReactorStatus::Ready => {
+                    let mut watching = self.watching.lock().unwrap();
+                    self.release_all(&mut watching);
+                    continue;
+                }
+                _ => continue,
             };
             match EpisodeMessage::parse(&message) {
                 None => {}
                 Some(Ok(boundary)) => {
                     self.episodes.observe(&boundary);
                     if self.first_heard(&boundary) {
-                        self.actions.push(PolicyEvent::Episode(boundary));
+                        let mut watching = self.watching.lock().unwrap();
+                        self.hold(&mut watching, PolicyEvent::Episode(boundary));
                     }
                 }
                 Some(Err(error)) => {
@@ -201,8 +377,12 @@ impl Frames {
             match PolicyMessage::parse(&message) {
                 None => {}
                 Some(Ok(PolicyMessage::Actions(actions))) => {
-                    let joined = self.join(actions);
-                    self.actions.push(PolicyEvent::Actions(joined));
+                    // Under one lock: a frame that arrives between the two
+                    // would go to the ring with nothing held to settle, and
+                    // the actions would be handed over without it.
+                    let mut watching = self.watching.lock().unwrap();
+                    let joined = self.join(&mut watching, actions);
+                    self.hold(&mut watching, PolicyEvent::Actions(joined));
                 }
                 Some(Ok(PolicyMessage::Failed(failed))) => log::warn!(
                     "the policy failed on step {} (capture {} us): {}",
@@ -235,13 +415,14 @@ impl Frames {
     ///
     /// A session that started over numbers its steps from 0 again and stamps
     /// its captures anew: actions whose step is not past the newest joined
-    /// drop every view's frames first, so none of the session before joins
-    /// them.
-    fn join(&self, actions: crate::actions::Actions) -> JoinedActions {
-        let mut watching = self.watching.lock().unwrap();
+    /// hand over what the session before held, and drop every view's frames
+    /// first, so none of the session before joins them.
+    fn join(&self, watching: &mut Watching, actions: crate::actions::Actions) -> JoinedActions {
         if watching.last_step.is_some_and(|last| actions.step <= last) {
+            self.release_all(watching);
             for view in watching.views.values_mut() {
                 view.ring.clear();
+                view.newest = Newest::Nothing;
             }
         }
         watching.last_step = Some(actions.step);
@@ -257,6 +438,31 @@ impl Frames {
             frames,
             missing,
         }
+    }
+}
+
+/// Settles `camera` in the held actions that wait for it, now that its view
+/// delivered `frame`: the frame of their capture joins them; a later frame,
+/// or one with no stamp, leaves the camera missing. Earlier frames settle
+/// nothing.
+fn settle(held: &mut VecDeque<Held>, camera: &str, frame: &ViewFrame) {
+    for item in held.iter_mut() {
+        let Held::Actions { joined, waiting } = item else {
+            continue;
+        };
+        if !waiting.iter().any(|c| c == camera) {
+            continue;
+        }
+        let capture = joined.actions.capture_time_us;
+        match frame.capture_time_us {
+            Some(stamp) if stamp < capture => continue,
+            Some(stamp) if stamp == capture => {
+                joined.frames.insert(camera.to_string(), frame.clone());
+                joined.missing.retain(|c| c != camera);
+            }
+            _ => {}
+        }
+        waiting.retain(|c| c != camera);
     }
 }
 
@@ -305,10 +511,7 @@ mod tests {
     fn an_arrived_frame_shares_its_pixels_between_the_ring_and_the_delivery() {
         let delivery = frame_delivery();
         delivery.set(Arc::new(|_| {}));
-        let mut view = View {
-            camera: "scene".into(),
-            ring: FrameRing::new(DEFAULT_FRAME_WINDOW_US),
-        };
+        let mut view = View::new("scene".into(), DEFAULT_FRAME_WINDOW_US);
         view.arrived(
             ViewFrame {
                 capture_time_us: Some(1_000),

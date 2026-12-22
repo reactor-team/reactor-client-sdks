@@ -24,7 +24,12 @@ on:
     branches: [main]
     paths:
       - "sdks/cpp/**"
-      - "crates/**"
+      # libreactor_ffi and every workspace crate it is built from; see
+      # scripts/check-ci-crate-paths.py.
+      - "crates/reactor-protocol/**"
+      - "crates/reactor-core/**"
+      - "crates/reactor-ffi-support/**"
+      - "crates/reactor-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release-cpp.yml"
@@ -41,6 +46,7 @@ on:
       - "sdks/cpp/CMakeLists.txt"
       - "sdks/cpp/cmake/**"
       - "crates/reactor-ffi/**"
+      - "crates/reactor-ffi-support/**"
       - ".github/workflows/release-cpp.yml"
       - "scripts/build-manylinux-cpp.sh"
 

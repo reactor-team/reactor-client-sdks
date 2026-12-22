@@ -19,8 +19,9 @@
 //! each joined to the frames of the capture its step observed, as
 //! [`join`](crate::join) describes.
 //!
-//! An operator joins the session as [`OPERATOR_ROLE`], and sends only the
-//! commands the model's `joined` lists for that role
+//! An operator joins the session as [`OperatorConfig::role`],
+//! [`OPERATOR_ROLE`] by default, a role that must not step the policy, and
+//! sends only the commands the model's `joined` lists for that role
 //! ([`join_role`](crate::join_role)).
 //!
 //! How the session goes reaches the callback set with
@@ -34,7 +35,12 @@
 //! [`Operator::end_episode`], saying how it turned out; the robot hears that
 //! end as it hears any other, and drops every chunk of the episode after it
 //! ([`episode`](crate::episode)).
+//!
+//! [`Operator::episodes`] hands over each episode that starts, with its
+//! actions, fed from the same ordered queue as the callbacks
+//! ([`OperatorEpisodes`]).
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as SyncMutex};
 
 use futures::lock::Mutex;
@@ -53,8 +59,10 @@ use crate::join_role::{self, send_allowed, CommandError, JoinError, Joined, OPER
 use crate::status::{RobotStatus, StatusDelivery};
 
 mod delivery;
+mod episodes;
 mod frames;
 
+pub use episodes::{EpisodesWaker, OperatorEpisode, OperatorEpisodes, Pulled};
 use frames::Frames;
 
 /// How many frames wait for the operator's callback. When one more arrives,
@@ -106,7 +114,7 @@ pub enum OperatorError {
         /// The model's outputs.
         outputs: Vec<String>,
     },
-    /// The operator could not join the session as [`OPERATOR_ROLE`].
+    /// The operator could not join the session as [`OperatorConfig::role`].
     #[error(transparent)]
     Join(#[from] JoinError),
 }
@@ -165,6 +173,11 @@ pub struct OperatorConfig {
     /// pixels are held once, however many of the ring, the frame callback's
     /// queue and the joined actions hold the frame.
     pub frame_window_us: i64,
+    /// The role the operator joins the session as, one of the model's roles.
+    /// [`OPERATOR_ROLE`] by default. Whatever its name, the model's `joined`
+    /// must not let the role step the policy, or the connect fails with
+    /// [`JoinError::MustNotStep`].
+    pub role: String,
 }
 
 impl OperatorConfig {
@@ -176,6 +189,7 @@ impl OperatorConfig {
             session_id: session_id.into(),
             local: false,
             frame_window_us: DEFAULT_FRAME_WINDOW_US,
+            role: OPERATOR_ROLE.to_string(),
         }
     }
 
@@ -190,6 +204,13 @@ impl OperatorConfig {
     /// Talks to a local runtime (`true`) or to the coordinator (`false`).
     pub fn with_local(mut self, local: bool) -> Self {
         self.local = local;
+        self
+    }
+
+    /// Joins the session as `role` instead of [`OPERATOR_ROLE`]: a role of
+    /// the model's that does not step the policy.
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = role.into();
         self
     }
 
@@ -264,7 +285,7 @@ impl Operator {
     }
 
     /// Joins [`OperatorConfig::session_id`], waits until it is ready, and
-    /// takes the role [`OPERATOR_ROLE`] in it.
+    /// takes the role [`OperatorConfig::role`] in it.
     ///
     /// Nothing is watched yet: every output stays paused, so no media reaches
     /// the operator until [`Operator::watch`].
@@ -279,8 +300,13 @@ impl Operator {
     /// or the transport fails. [`OperatorError::Join`] when the model refused
     /// the operator's role or answered it with something this SDK cannot
     /// read, as a model that is no robot policy does. Either way the operator
-    /// is disconnected again.
+    /// is disconnected again. [`OperatorError::Join`] with
+    /// [`JoinError::EmptyRole`] when [`OperatorConfig::role`] is empty, before
+    /// anything is sent; then nothing changes.
     pub async fn connect(&self) -> Result<(), OperatorError> {
+        // A role no model can grant fails here, before the session is asked
+        // for and before anything the operator holds changes.
+        join_role::validate_role(&self.config.role)?;
         // Episodes are numbered per session: a new one starts unheard of.
         self.frames.episodes.reset();
         *self.frames.handed.lock().unwrap() = (0, 0);
@@ -292,7 +318,7 @@ impl Operator {
         options.auto_resume_tracks = Some(false);
         options.adopt_session_generation = true;
         self.reactor.connect(options).await?;
-        match join_role::join(&self.reactor, OPERATOR_ROLE).await {
+        match join_role::join(&self.reactor, &self.config.role, false).await {
             Ok(joined) => {
                 *self.joined.lock().unwrap() = Some(joined);
                 Ok(())
@@ -313,9 +339,10 @@ impl Operator {
     }
 
     /// The commands this operator may send with [`Operator::send_command`],
-    /// as the model's `joined` lists them. Empty while disconnected.
+    /// as the model's `joined` lists them, without `join`. Empty while
+    /// disconnected.
     pub fn commands(&self) -> Vec<String> {
-        self.joined().map(|j| j.commands).unwrap_or_default()
+        self.joined().map(|j| j.sendable()).unwrap_or_default()
     }
 
     /// Sends the command `command` with `data` to the model, and returns its
@@ -439,9 +466,21 @@ impl Operator {
     /// those of the last [`OperatorConfig::frame_window_us`] of capture time:
     /// found, it is in [`JoinedActions::frames`] under the camera's name;
     /// lost, never arrived, unstamped or too old, the camera is in
-    /// [`JoinedActions::missing`]. The frames of a view are those handed to
-    /// [`Operator::on_frame`] by the time the actions arrive. Outputs that are
-    /// no camera's view are not joined.
+    /// [`JoinedActions::missing`]. Outputs that are no camera's view are not
+    /// joined.
+    ///
+    /// The frame of a capture travels on video, slower than the actions on
+    /// the data channel, so it often arrives after them. Actions whose frame
+    /// a watched view has not shown yet wait for it: they are handed over
+    /// once each such view delivers that frame, which joins them, or a later
+    /// frame or one with no stamp, which leaves the camera missing, since a
+    /// view's stamps only increase. Nothing waits on a clock. A view no longer
+    /// watched, a disconnect and a session lost hand them over at once. What
+    /// the model sent after held actions, actions or episode boundaries,
+    /// waits behind them, so the order stays the model's. Up to
+    /// [`ACTIONS_DELIVERY_QUEUE`] events are held: past that, the oldest held
+    /// actions are handed over with the cameras they wait for missing, so a
+    /// view that stops showing frames holds no more.
     ///
     /// Every `actions` message is handed over, in the order they arrived; a
     /// malformed one, and every `actions_failed`, are logged and not handed
@@ -491,6 +530,52 @@ impl Operator {
     /// set across connections.
     pub fn on_episode(&self, callback: impl Fn(EpisodeMessage) + Send + Sync + 'static) {
         *self.frames.callbacks.episode.lock().unwrap() = Some(Arc::new(callback));
+    }
+
+    /// A stream of the episodes that start from this call on, each with its
+    /// actions; see [`OperatorEpisodes`] for its rules.
+    ///
+    /// Each episode is handed over as it starts; its actions, those computed
+    /// in it, in the order they arrived, until its end, which is then in
+    /// [`OperatorEpisode::ended`]. Actions of no episode whose start the
+    /// stream heard, such as those of an episode that ran when it was made,
+    /// are left out. Each episode holds up to `maxsize` actions not taken
+    /// yet, and drops the oldest when one more arrives. The stream holds up
+    /// to `maxsize` episodes not taken yet: when one more starts, the oldest
+    /// not taken is discarded with its actions. That one has always closed
+    /// already; the episode running and the episodes taken are never
+    /// discarded. The stream ends once
+    /// the operator is dropped, and [`OperatorEpisodes::close`] ends it
+    /// earlier.
+    ///
+    /// It is fed on the thread of [`Operator::on_actions`], from the queue
+    /// that hands that callback the actions and [`Operator::on_episode`] the
+    /// boundaries, whether those callbacks are set or not: it hears what they
+    /// hear, in the same order.
+    pub fn episodes(&self, maxsize: NonZeroUsize) -> OperatorEpisodes {
+        self.frames.callbacks.episodes.open(maxsize, None)
+    }
+
+    /// As [`Operator::episodes`], with `waker` called each time something
+    /// changed that a take on the stream, or on one of its episodes, may
+    /// give ([`EpisodesWaker`]).
+    pub fn episodes_with_waker(
+        &self,
+        maxsize: NonZeroUsize,
+        waker: impl Fn() + Send + Sync + 'static,
+    ) -> OperatorEpisodes {
+        self.frames
+            .callbacks
+            .episodes
+            .open(maxsize, Some(Arc::new(waker)))
+    }
+
+    /// Ends every stream of [`Operator::episodes`], as dropping the operator
+    /// does: the episode running in each closes with no end, and each stream
+    /// ends once it handed out the episodes it holds. A stream made after
+    /// this starts ended. Idempotent.
+    pub fn close_episodes(&self) {
+        self.frames.callbacks.episodes.close_all();
     }
 
     /// Starts an episode with `start`'s task, seed and metadata, and returns
@@ -595,6 +680,7 @@ impl Drop for Operator {
     fn drop(&mut self) {
         self.frames.delivery.close();
         self.frames.actions.close();
+        self.close_episodes();
     }
 }
 

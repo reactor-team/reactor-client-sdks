@@ -1,0 +1,42 @@
+[package]
+name        = "reactor-robot-ffi"
+description = "The Reactor Robot SDK's C ABI — the Robot and the Operator of reactor-robot behind the functions of reactor_robot.h"
+version.workspace   = true
+edition.workspace   = true
+license.workspace   = true
+repository.workspace = true
+# Internal: linked into libreactor_robot (the `lib/` package), never
+# published on its own.
+publish = false
+
+# The C library itself, `libreactor_robot`, is the package in `lib/`. It is a
+# separate package because its crate has to be named `reactor_robot`, as the
+# `reactor-robot` crate this one wraps is: in one package the two rlibs would
+# share an output file name. This crate holds every entry point; the library
+# re-exports them.
+[lib]
+name = "reactor_robot_ffi"
+
+[[bin]]
+name = "reactor-robot"
+path = "src/bin/reactor-robot.rs"
+
+[features]
+# `reactor-robot export` in the command-line tool: Parquet and MCAP writers
+# the library itself never needs, so builds of libreactor_robot for the SDKs
+# leave it off. `cargo build -p reactor-robot-ffi --release --features export`.
+export = ["reactor-robot/export"]
+
+[dependencies]
+reactor-core   = { workspace = true, features = ["tokio-platform", "webrtc-codecs"] }
+reactor-webrtc = { workspace = true }
+reactor-robot  = { workspace = true }
+reactor-ffi-support = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+futures        = { workspace = true }
+log            = { workspace = true }
+tokio          = { workspace = true }
+
+[dev-dependencies]
+prost = { workspace = true }

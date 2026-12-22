@@ -73,15 +73,9 @@ This has bitten twice. Both times the library on disk was older than the crates.
   the error-code hierarchy (below): every code in `crates/reactor-core/src/error.rs`
   needs a declared class in your binding too, and the script only knows to check a file
   once you add it to its `SDKS` table — one line, same shape as the existing entries.
-- **If your binding gets its own page in the `docs` repo's `sdk-reference/`**, its error-code
-  table is generated too (REA-5844) — `.github/scripts/sdk-docs-sync/render_error_codes.py`
-  over there reads this repo's `error.rs` and `sdks/js/src/errors.ts` and needs nothing from
-  you for the base table. It does need two things on the docs side: your own
-  `sdk-docs-sync` instantiation (see that repo's `AGENTS.md`, "SDK Docs Sync" — a new `.conf`
-  plus a thin workflow copying the existing shape), and, only if one of the handful of codes
-  in `ACTION_HINTS` has a fix worth naming for your language (e.g. "call `reconnect()`" —
-  something that names an actual method or package, so it can't live in `error.rs` itself),
-  an entry under your language's key in that same dict. Nothing else changes there.
+- **If your binding gets its own pages in the `docs` repo's `sdk-reference/`**, its error-code
+  table is generated from `error.rs` too. What that needs on the docs side is in *Docs
+  wiring* below.
 - **Rebuild the native library after pulling changes under `crates/`.** Put it in your
   SDK's README under Development, because whoever hits it will not guess.
 - **Prefer failing loudly at load.** If your language can check a version symbol or an
@@ -684,7 +678,7 @@ copy one of the existing per-SDK jobs, and point its API check at that SDK's own
 `release-<lang>.yml` release-job name (read it off that file — don't assume it matches another
 SDK's).
 
-**Both a real release and a failed endurance run post to Slack's `#sdk-releases` (REA-5887) —
+**Both a real release and a failed endurance run post to Slack's `#sdk-releases` —
 wire a new binding into both.** `notify-slack-on-release.yml` mirrors
 `endurance-tests-on-release.yml`'s own shape (same `workflow_run` trigger on `"Release <Lang>
 SDK"`, same "check the specific completed run's own publish step/job via `gh api`" technique,
@@ -952,6 +946,87 @@ ships without one.
 
 ---
 
+## Docs wiring
+
+The `reactor-team/docs` repo pulls from this one: it reads your released tags, copies code out
+of your examples, and checks its own code blocks against your public names. Nothing here pushes
+to it. So a new SDK needs a few files on each side, and one name used the same way everywhere:
+`<lang>` is your folder under `sdks/`, and the docs repo uses that same word in the pin file,
+the source name (`<lang>-sdk`) and every script's table. Read the docs repo's
+`.github/docs-sources/README.md` ("Add a source") before you start; it has the details.
+
+**In this repo**
+
+- [ ] A `00` quickstart example that holds exactly the code the docs quickstart shows, like
+      `sdks/python/examples/00_quickstart.py` or `sdks/cpp/examples/00_quickstart.cpp`.
+- [ ] Docs regions around the code a page copies: a start and an end marker comment, in the
+      file's own comment style. Copy their form from `sdks/python/examples/00_quickstart.py` or
+      the docstring of `scripts/check-docs-regions.py`. Names are lowercase-kebab-case.
+      A region name is a contract with the docs page that reads it: rename the two together.
+- [ ] `mise run lint:docs-regions` passes (`scripts/check-docs-regions.py`, in the lints job).
+      It fails on a region that is not closed, overlaps another, repeats a name, or sits outside
+      `sdks/<lang>/examples/` (or `Examples/`).
+- [ ] CI builds or type-checks the quickstart with the rest of your examples, against the SDK
+      in the same commit. That is what makes a copied sample safe: a renamed method fails here,
+      not on the docs site. Compiled languages add it to their existing examples build
+      (`sdks/cpp/examples/CMakeLists.txt`, an executable target in `Package.swift`, the
+      `examples` project in `sdks/java/settings.gradle.kts`). A language with no compile step
+      needs a type check of its own, like `lint:python:examples` (mypy) and `lint:js:examples`
+      (`sdks/js/scripts/check-examples.mjs`, `tsc` per example) in `mise.toml`.
+
+**In the docs repo**
+
+- [ ] **Sync config**: `.github/docs-sources/<lang>-sdk.conf`, copied from the nearest SDK
+      (`python-sdk.conf` for a registry package, `cpp-sdk.conf` or `swift-sdk.conf` for a GitHub
+      Release). The fields that matter: `REGISTRY` (`npm`, `pypi`, `maven-central` or
+      `github-releases`) and `TAG_PREFIX` (usually `<lang>-v`) decide how a release is found;
+      `PIN_FILE`; `SYNC_BRANCH` (`bot/<lang>-sdk-docs-sync`); `SURFACE_PATHS`, your public source
+      files and README, internal folders left out, because their diff is what the draft reads;
+      `CHANGELOG_PATH` (`sdks/<lang>/CHANGELOG.md`); `SCOPE_PATHS`; `DOCS_JSON_KEY`, plus a matching
+      entry in `docs.json`'s `versions`. There is no new workflow: `docs-sync.yml` runs every
+      config it finds.
+- [ ] **Prompt**: `.github/docs-sources/prompts/<lang>-sdk.md`. It is short: a header with
+      `shared: sdk-release`, `sdk_name`, `changelog_name` and `rollup_example`, then
+      `## This SDK` and `## Pages you may edit`. The rules live in
+      `prompts/shared/sdk-release.md`; copy `prompts/swift-sdk.md` for the shape.
+- [ ] **Coverage**: in `docs-coverage.toml`, a `[[section]]` for `sdk-reference/<lang>/**` with
+      `updated_by = "ai"` and `source = "<lang>-sdk"`, and `<lang>-sdk` added to the `source`
+      list of the `changelog/**` section.
+- [ ] **Pin**: `sdk-reference/<lang>-sdk-pin.json`, the release the pages describe:
+      `{"version": "1.0.0", "tag": "<lang>-v1.0.0", "published_at": "<ISO time>", "source": "sync"}`.
+      The sync moves it after that, but the install-line and sample scripts fail without it, so
+      add it with your first pages.
+- [ ] **Install line**: `.github/scripts/install-versions/sync_install_versions.py` rewrites the
+      version in install code blocks from the pins. Add a `(<lang>, pattern)` entry to
+      `LINE_PATTERNS` that matches your install line and captures the version (or a
+      `MAVEN_ARTIFACTS` entry for a Maven artifact). Every key there needs a pin.
+- [ ] **Code samples**: `.github/scripts/sdk-samples/sdk_samples.py` fills a code block from a
+      region, marked on the page as `{/* sample: sdks/<lang>/examples/<file>#<region> */}`
+      above the block, and reads the file at the pin's `tag`. If your file extension is not in
+      its `COMMENT_STYLES`, add it.
+- [ ] **Error-code table**: `.github/scripts/docs-sync/render_error_codes.py`, run from the
+      config's `PRE_HOOK` (see `python-sdk.conf`), rewrites the table between
+      `{/* error-codes:start */}` and `{/* error-codes:end */}` in your `types.mdx`. It reads this
+      repo's `error.rs`; the second column takes the class names from `sdks/js/src/errors.ts`. If
+      your language names its errors another way (Swift uses `Code` members like
+      `.networkError`), add that rule to the script. Add an `ACTION_HINTS` entry only when a code
+      has a fix that names one of your methods or packages.
+- [ ] **Name check**: `.github/scripts/sdk-name-check/` fails a page whose code block uses a
+      name your pinned release does not have. JS and Python go through `check_code_names.py`,
+      with a loader for the published package in `public_names.py`. Native SDKs go through
+      `native_public_names.py` (an `SDKS` entry: pin, language, source globs, internal folders
+      to exclude) and `native_code_names.py` (which code-block language belongs to which SDK).
+      A language those two do not parse yet needs both halves: an extractor for its public
+      names, and a reader for its code blocks.
+- [ ] **Reference coverage** (`check_reference_coverage.py`): fails when a public name has no
+      reference entry. Only SDKs with a `REFERENCE` entry and a `public_names.py` loader take
+      part; add one if your SDK ships as a package that loader can read.
+
+Then run the tests beside each script you changed (`test_*.py`), and the sync once on a
+laptop: `.github/scripts/docs-sync/run-local.sh <lang>-sdk pre`.
+
+---
+
 ## Ship it as a stack, not as one SDK-shaped PR
 
 A binding is thousands of lines and a review of thousands of lines is not a review. The
@@ -997,8 +1072,9 @@ rest of the stack never lands. A rough order, each of these a PR:
 
 - [ ] `check-abi-parity.py` knows about your binding's declarations.
 - [ ] `check-error-codes-parity.py` knows about your binding's error file.
-- [ ] If your binding gets its own `docs` reference page, that repo's `sdk-docs-sync` and
-      `render_error_codes.py`'s `ACTION_HINTS` (if applicable) know about your language too.
+- [ ] If your binding gets its own `docs` reference pages, every item in *Docs wiring* is
+      done: a `00` quickstart with docs regions here, and the docs sync, pin, install line,
+      samples, error-code table and name check over there.
 - [ ] `client_info.sdk_version` the coordinator sees for this binding matches its own published
       package version — not `reactor-core`'s `CORE_VERSION` default. See *Packaging and
       release* above; today's FFI boundary doesn't expose a way to set this, so if your PR

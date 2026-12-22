@@ -50,6 +50,7 @@ mise run lint                               # fmt-check + clippy + ruff + repo l
 mise run test                               # every suite: Rust, Python, JS, C++
 mise run ci                                 # lint + test — the exact tasks CI runs
 mise run build:wheel                        # cargo build --release, then a wheel with it bundled
+mise run build:robot-wheel                  # the same for the Robot SDK (reactor-robot-sdk)
 ```
 
 If `mise run ci` passes locally, CI should too. If you're working on the
@@ -62,17 +63,21 @@ local `cargo build` automatically).
 - Rust: `rustfmt` (`mise run fmt`) and `clippy` with warnings denied
   (`mise run clippy`, covers every crate including `reactor-ffi`). Both run
   in `mise run ci` and again in CI.
-- Python: `ruff` check + format (`mise run lint:python`;
-  `sdks/python/pyproject.toml` sets `line-length = 100`, target `py310`).
+- Python: `ruff` check + format (`mise run lint:python`, and
+  `mise run lint:robot-python` for `sdks/robot/python`; both pyproject.toml set
+  `line-length = 100`, target `py310`).
 - Shell: `shellcheck` over every tracked script and bash `mise-tasks`
   (`mise run lint:shell`).
 - ABI: `mise run lint:abi` checks that `lib.rs`, `reactor_ffi.h` and
-  `_ffi.py` all declare the same C ABI surface — a real safeguard now that
+  `sdks/python/reactor_sdk/_ffi.py` all declare the same C ABI surface, and
+  that `crates/reactor-robot-ffi/src`, `reactor_robot.h` and
+  `sdks/robot/python/reactor_robot/_ffi.py` agree on the Robot SDK's library,
+  `libreactor_robot` — a real safeguard now that
   the header, the Rust `#[no_mangle]` functions, and the Python `ctypes`
   bindings are three separate places the same signature has to match. It
-  compares function *names*, though, so **changing an existing signature
-  also means bumping `ABI_VERSION` in `crates/reactor-ffi/src/lib.rs` and
-  the version the header states**. Adding a function does not: bindings
+  compares function *names*, though, so **changing or removing an existing
+  function also means bumping `ABI_VERSION` in `crates/reactor-ffi/src/lib.rs`
+  and the version the header states**. Adding a function does not: bindings
   built against the older version still call everything they know about.
 - Git hooks (installed via `mise run install-hooks`) run the fast subset of
   these on `pre-commit` and the heavier, compiling checks on `pre-push` —

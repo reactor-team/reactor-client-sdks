@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build the Python SDK wheel inside a manylinux container.
+# Build a Python wheel inside a manylinux container: the Python SDK's
+# (reactor-sdk, with libreactor_ffi) or the Robot SDK's (reactor-robot-sdk,
+# with libreactor_robot).
 #
 # Run by .github/workflows/release-python.yml, with the repository mounted at /io.
 # Not meant to run on a normal host: it installs packages and a Rust toolchain into
@@ -14,11 +16,35 @@
 #
 # Required environment:
 #   MANYLINUX_PLAT  the policy to repair to, e.g. manylinux_2_34_x86_64
+# Optional:
+#   REACTOR_WHEEL_PACKAGE  sdk (default): reactor-sdk from sdks/python;
+#                          robot: reactor-robot-sdk from sdks/robot/python
 #
 # Leaves the repaired wheel in /io/dist.
 set -euo pipefail
 
 : "${MANYLINUX_PLAT:?MANYLINUX_PLAT must be set (e.g. manylinux_2_34_x86_64)}"
+
+# Which package: its crate, the library it bundles, the variable its
+# hatch_build.py reads the library from, and its directory.
+case "${REACTOR_WHEEL_PACKAGE:-sdk}" in
+sdk)
+    CRATE=reactor-ffi
+    LIB_NAME=libreactor_ffi.so
+    LIB_VAR=REACTOR_FFI_LIB
+    PACKAGE_DIR=/io/sdks/python
+    ;;
+robot)
+    CRATE=reactor-robot-lib
+    LIB_NAME=libreactor_robot.so
+    LIB_VAR=REACTOR_ROBOT_LIB
+    PACKAGE_DIR=/io/sdks/robot/python
+    ;;
+*)
+    echo "::error::REACTOR_WHEEL_PACKAGE must be sdk or robot, not ${REACTOR_WHEEL_PACKAGE}"
+    exit 1
+    ;;
+esac
 
 ARCH=$(uname -m)
 echo "::group::Container: $(cat /etc/redhat-release 2>/dev/null || echo unknown), ${ARCH}, glibc $(getconf GNU_LIBC_VERSION)"
@@ -59,9 +85,9 @@ fi
 # ── Native library ───────────────────────────────────────────────────────────
 # reactor-webrtc-sys downloads the prebuilt libwebrtc for this triple itself, into
 # OUT_DIR under /io/target — inside the mount, so nothing crosses the host boundary.
-echo "::group::Build libreactor_ffi"
-cargo build -p reactor-ffi --release
-LIB=/io/target/release/libreactor_ffi.so
+echo "::group::Build ${LIB_NAME}"
+cargo build -p "${CRATE}" --release
+LIB="/io/target/release/${LIB_NAME}"
 ls -lh "${LIB}"
 echo "::endgroup::"
 
@@ -71,11 +97,11 @@ echo "::endgroup::"
 PYTHON=$(echo /opt/python/cp31*-cp31*/bin/python | tr ' ' '\n' | sort | head -1)
 echo "::group::Build wheel with ${PYTHON}"
 "${PYTHON}" -m pip install --quiet --upgrade "pip>=26.2.2" "uv>=0.13.4"
-cd /io/sdks/python
+cd "${PACKAGE_DIR}"
 # Deliberately no REACTOR_WHEEL_PLATFORM_TAG: hatchling tags this `linux_<arch>`,
 # and auditwheel below replaces that with the policy the binary has actually earned.
 # auditwheel is the authority on that, not this script.
-REACTOR_FFI_LIB="${LIB}" "${PYTHON}" -m uv build --wheel --out-dir /io/dist-unrepaired
+env "${LIB_VAR}=${LIB}" "${PYTHON}" -m uv build --wheel --out-dir /io/dist-unrepaired
 ls -lh /io/dist-unrepaired
 echo "::endgroup::"
 

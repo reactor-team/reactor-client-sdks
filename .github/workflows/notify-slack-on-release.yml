@@ -15,6 +15,7 @@ on:
     workflows:
       - "Release JS SDK"
       - "Release Python SDK"
+      - "Release Robot Python SDK"
       - "Release Java SDK"
       # `workflows:` matches as a glob pattern, not a literal string, so the
       # `+`s must be escaped — see endurance-tests-on-release.yml's own
@@ -123,6 +124,57 @@ jobs:
           message: |
             `pip install reactor-sdk==${{ steps.version.outputs.version }}`
             <https://github.com/${{ github.repository }}/releases/tag/python-v${{ steps.version.outputs.version }}|GitHub Release> • <https://pypi.org/project/reactor-sdk/${{ steps.version.outputs.version }}/|PyPI>
+
+  # release-robot-python.yml has the same job and step names as
+  # release-python.yml. Its TestPyPI upload is a step of another name,
+  # "Publish to TestPyPI", so a test upload is not announced here.
+  robot-python:
+    name: Notify #sdk-releases (Robot Python)
+    if: >-
+      github.event.workflow_run.name == 'Release Robot Python SDK' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check whether this run actually published to PyPI
+        id: released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          conclusion=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs" --paginate \
+            --jq '[.jobs[] | select(.name == "Publish to PyPI") | .steps[]? | select(.name == "Publish")] | last | .conclusion // "missing"')
+          echo "publish step conclusion: $conclusion"
+          echo "released=$([ "$conclusion" = "success" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Read the released version
+        if: steps.released.outputs.released == 'true'
+        id: version
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          VERSION=$(git show "${HEAD_SHA}:sdks/robot/python/pyproject.toml" \
+            | awk '/^\[project\]/{f=1;next} /^\[/{f=0} f' \
+            | grep -m1 '^version' \
+            | sed -E 's/version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - if: steps.released.outputs.released == 'true'
+        uses: ./.github/actions/notify-slack
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_SDK_RELEASES }}
+          run-url: ${{ github.event.workflow_run.html_url }}
+          actor: ${{ github.event.workflow_run.actor.login }}
+          status: success
+          title: "Robot Python SDK ${{ steps.version.outputs.version }} released"
+          message: |
+            `pip install reactor-robot-sdk==${{ steps.version.outputs.version }}`
+            <https://github.com/${{ github.repository }}/releases/tag/robot-python-v${{ steps.version.outputs.version }}|GitHub Release> • <https://pypi.org/project/reactor-robot-sdk/${{ steps.version.outputs.version }}/|PyPI>
 
   cpp:
     name: Notify #sdk-releases (C++)

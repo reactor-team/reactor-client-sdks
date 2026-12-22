@@ -23,9 +23,13 @@ jobs:
   #
   # One binding's PR must not build another's: nobody editing the Python SDK
   # should pay for a C++ toolchain, and a red C++ build on a Python-only PR is
-  # what teaches a team to ignore red. The converse matters more — a change under
-  # crates/ is EVERY binding's business, because it can move the ABI out from
-  # under one, so it triggers all of them.
+  # what teaches a team to ignore red. The converse matters more — a change to
+  # a crate a binding links is that binding's business, because it can move the
+  # ABI out from under it, so it triggers every binding that links the crate.
+  # Each binding lists the crates its library is built from, and no others: a
+  # change only to the robot crates runs the robot jobs, not Swift's or Java's.
+  # scripts/check-ci-crate-paths.py (`mise run lint:ci-paths`) checks these
+  # lists against the Cargo dependency graph.
   #
   # Skipping is safe only because `ci-complete` is the single required check: it
   # needs every job and runs `if: always()`, so a skipped job is a pass rather
@@ -36,11 +40,13 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       python: ${{ steps.filter.outputs.python }}
+      robot_python: ${{ steps.filter.outputs.robot_python }}
       js: ${{ steps.filter.outputs.js }}
       cpp: ${{ steps.filter.outputs.cpp }}
       java: ${{ steps.filter.outputs.java }}
       android: ${{ steps.filter.outputs.android }}
       swift: ${{ steps.effective.outputs.swift }}
+      swift_privacy_manifest: ${{ steps.effective.outputs.swift_privacy_manifest }}
       swift_package: ${{ steps.effective.outputs.swift_package }}
     steps:
       - uses: actions/checkout@v7
@@ -93,45 +99,89 @@ jobs:
               - '.github/actions/**'
               - 'mise.toml'
               - 'mise.lock'
-            core: &core
-              - 'crates/**'
+            # The workspace's build inputs, for every job that compiles a crate.
+            cargo: &cargo
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+            # libreactor_ffi, which the native SDKs (Python, C++, Java, Android,
+            # Swift) load, and every workspace crate it is built from.
+            native: &native
+              - 'crates/reactor-protocol/**'
+              - 'crates/reactor-core/**'
+              - 'crates/reactor-ffi-support/**'
+              - 'crates/reactor-ffi/**'
+            # libreactor_robot's own crates. It is built from these and from
+            # the crates in `native` but reactor-ffi.
+            robot: &robot
+              - 'crates/reactor-robot/**'
+              - 'crates/reactor-robot-ffi/**'
+            # The WebAssembly module the JS SDK loads, and the crates it is
+            # built from.
+            wasm: &wasm
+              - 'crates/reactor-protocol/**'
+              - 'crates/reactor-core/**'
+              - 'crates/reactor-wasm/**'
             # The local runtimes every integration suite connects to: the
             # model they serve and the script that starts them.
             integration: &integration
               - 'integration-tests/**'
               - 'scripts/local-runtime.sh'
+            # The Rust job tests the whole workspace, so every crate is its
+            # business.
             rust:
               - *shared
-              - *core
+              - *cargo
+              - 'crates/**'
               # Read by reactor-core's stats tests, which check its codec list
               # and metric names against the native reporter.
               - 'sdks/js/src/internal/stats.ts'
+            # reactor_sdk loads libreactor_ffi. reactor_sdk.robot re-exports
+            # reactor_robot, whose native library it never loads in these jobs.
             python:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/python/**'
+              # sdks/python/uv.lock resolves the `robot` extra from it, and
+              # test_robot_shim.py imports the real reactor_robot.
+              - 'sdks/robot/python/pyproject.toml'
+              - 'sdks/robot/python/reactor_robot/**'
+            # reactor_robot loads libreactor_robot. Its tests also load
+            # libreactor_ffi and reactor_sdk in the same process, to check
+            # that the two libraries coexist, so reactor-ffi is here too.
+            robot_python:
+              - *shared
+              - *cargo
+              - *native
+              - *robot
+              - *integration
+              - 'sdks/robot/python/**'
+              - 'sdks/python/reactor_sdk/**'
+              - 'sdks/python/pyproject.toml'
             js:
               - *shared
-              - *core
+              - *cargo
+              - *wasm
               - *integration
               - 'sdks/js/**'
             cpp:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/cpp/**'
             java:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/java/**'
             android:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/android/**'
               # Every script the Android jobs actually run. `setup-android-sdk.sh` was the only
@@ -153,12 +203,19 @@ jobs:
             # sources it points at.
             swift:
               - *shared
-              - *core
+              - *cargo
+              - *native
               - *integration
               - 'sdks/swift/**'
               - 'Package.swift'
               - 'scripts/swift.sh'
-            # Narrower than `swift` on purpose: this one builds four Rust target
+            # The manifest checker and its tests. Only the `swift` job runs
+            # them, so a change to these two files alone starts that job and
+            # not the integration and simulator jobs that `swift` also gates.
+            swift_privacy_manifest:
+              - 'scripts/check-privacy-manifest.py'
+              - 'scripts/test_check_privacy_manifest.py'
+            # Narrower than `swift` on purpose: this one builds six Rust target
             # triples, each downloading its own prebuilt libwebrtc. It is worth
             # that for a change to packaging or to the library the package
             # carries, and not worth it for a change to the Swift object model.
@@ -167,28 +224,29 @@ jobs:
               - 'Package.swift'
               - 'scripts/build-swift-xcframework.sh'
               - 'scripts/swift-package-check.sh'
-              - 'crates/reactor-ffi/**'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
+              - *cargo
+              - *native
 
       # Overrides the raw filter results above with `false` when this push is
       # bot-checksum's own commit — see that step's comment. Done once, here,
-      # rather than in each of the four Swift jobs' own `if:` (swift,
-      # swift-package, and both swift-integration-tests jobs all key off
-      # `needs.changes.outputs.swift`/`swift_package`): a job-by-job repeat of
-      # this condition is a fifth place to keep in sync, and Codex review on
-      # the equivalent release-swift.yml check already flagged how easy a
-      # partial version of this guard is to get wrong.
+      # rather than in each of the five Swift jobs' own `if:` (swift,
+      # swift-package, swift-tvos-simulator and both swift-integration-tests
+      # jobs all key off `needs.changes.outputs.swift`/`swift_package`, and
+      # swift off `swift_privacy_manifest` as well): a job-by-job repeat of
+      # this condition is one more place each to keep in sync, and Codex
+      # review on the equivalent release-swift.yml check already flagged how
+      # easy a partial version of this guard is to get wrong.
       - name: Effective swift filters (a bot-checksum-only push never counts)
         id: effective
         run: |
           set -euo pipefail
           if [ "${{ steps.bot-checksum.outputs.skip }}" = "true" ]; then
             echo "swift=false" >> "$GITHUB_OUTPUT"
+            echo "swift_privacy_manifest=false" >> "$GITHUB_OUTPUT"
             echo "swift_package=false" >> "$GITHUB_OUTPUT"
           else
             echo "swift=${{ steps.filter.outputs.swift }}" >> "$GITHUB_OUTPUT"
+            echo "swift_privacy_manifest=${{ steps.filter.outputs.swift_privacy_manifest }}" >> "$GITHUB_OUTPUT"
             echo "swift_package=${{ steps.filter.outputs.swift_package }}" >> "$GITHUB_OUTPUT"
           fi
 
@@ -215,8 +273,10 @@ jobs:
           MISE_REVIEW_TEST_BINARY: mise
         run: python3 .github/scripts/test-mise-review-bootstrap.py
       - run: hk validate
-      - name: ABI parity (lib.rs / reactor_ffi.h / _ffi.py / sdks/cpp / sdks/swift)
+      - name: ABI parity (lib.rs / reactor_ffi.h / reactor_robot.h / both _ffi.py / sdks/cpp / sdks/swift)
         run: mise run lint:abi
+      - name: Crate path filters (ci.yml and release-*.yml vs the Cargo dependency graph)
+        run: mise run lint:ci-paths
       - name: Error-code parity (error.rs / errors.ts / errors.py / errors.hpp)
         run: mise run lint:error-codes
       - run: mise run lint:shell
@@ -239,7 +299,7 @@ jobs:
       #
       # Polls instead of failing immediately when the checksum isn't there
       # yet — which it never is on the very first push, since
-      # release-swift.yml's build takes on the order of ten minutes. This
+      # release-swift.yml's build takes a quarter of an hour or more. This
       # is cosmetic, not load-bearing: stage-release's own commit is a new
       # push to this branch, which reruns ci.yml on its own regardless, and
       # that later run is what actually determines whether the PR can
@@ -277,7 +337,7 @@ jobs:
           fi
 
           BRANCH="${{ github.head_ref }}"
-          DEADLINE=$((SECONDS + 1200))   # 20 minutes — build-xcframework alone runs ~10
+          DEADLINE=$((SECONDS + 1800))   # 30 minutes — build-xcframework ran 15 with four targets, and builds six
           while [ "$SECONDS" -lt "$DEADLINE" ]; do
             git fetch origin "$BRANCH"
             if git show "origin/${BRANCH}:Package.swift" \
@@ -388,11 +448,8 @@ jobs:
       # The suite connects straight to local runtimes serving
       # integration-tests/echo (the SDK's local mode); see
       # integration-tests/README.md. No secret, no Reactor environment.
-      # Plus one runtime per variant of integration-tests/robot-echo, the
-      # robot policy the reactor_sdk.robot tests run against.
+      # The robot policy's runtimes are robot-python-integration-tests'.
       - name: Start the local runtimes
-        env:
-          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
         run: mise run integration:runtime:start
       - name: Integration tests (real FFI client, real model)
         env:
@@ -400,18 +457,97 @@ jobs:
           REACTOR_API_URL: http://localhost:18080
           # For the tests that hold a second session at once.
           REACTOR_SECOND_API_URL: http://localhost:18081
-          # The robot policy's variants: integration-tests/robot-echo.
-          REACTOR_ROBOT_API_URL: http://localhost:18082
-          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
-          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
-          REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
-          REACTOR_ROBOT_EXECUTED_API_URL: http://localhost:18086
         run: mise run test:python:integration-tests
       - name: Upload the local runtimes' logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: python-integration-tests-runtime-logs
+          path: integration-tests/.runtime/logs/
+          if-no-files-found: ignore
+
+  # The Robot SDK's Python package, sdks/robot/python (reactor-robot-sdk,
+  # import reactor_robot), on libreactor_robot. Jobs of its own, beside the
+  # Python SDK's, so a robot change runs only these.
+  robot-python:
+    name: Robot Python SDK
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.robot_python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1   # reads rust-toolchain.toml
+        with:
+          cache-on-failure: true
+          # See the rust job's cache-shared-key comment above.
+          cache-shared-key: reactor-host-${{ hashFiles('mise.lock') }}
+      - name: Read mise pin
+        shell: bash
+        run: bash .github/scripts/mise-pin.sh >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v4
+        with:
+          version: ${{ env.MISE_VERSION }}
+          sha256: ${{ env.MISE_SHA256 }}
+      - run: mise run lint:robot-python
+      # mypy over reactor_robot itself.
+      - run: mise run lint:robot-python:types
+      - name: Install clang for the libwebrtc C++ glue
+        uses: ./.github/actions/setup-libwebrtc-cxx
+      # Both libraries, so the ctypes contract tests run instead of skipping,
+      # and test_two_libraries loads libreactor_ffi beside libreactor_robot.
+      - name: Build libreactor_robot and libreactor_ffi
+        run: |
+          mise run build:robot
+          mise run build:ffi
+      - run: mise run test:robot-python
+
+  robot-python-integration-tests:
+    name: Robot Python SDK integration tests (real FFI, robot-echo)
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.robot_python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-on-failure: true
+          # See the rust job's cache-shared-key comment above.
+          cache-shared-key: reactor-host-${{ hashFiles('mise.lock') }}
+      - name: Read mise pin
+        shell: bash
+        run: bash .github/scripts/mise-pin.sh >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v4
+        with:
+          version: ${{ env.MISE_VERSION }}
+          sha256: ${{ env.MISE_SHA256 }}
+      - name: Install clang for the libwebrtc C++ glue
+        uses: ./.github/actions/setup-libwebrtc-cxx
+      # One runtime per variant of integration-tests/robot-echo, the robot
+      # policy the suite runs against, and one echo runtime (18080) for
+      # test_two_libraries_e2e, which connects a reactor_sdk client beside a
+      # robot in one process. No secret, no Reactor environment.
+      - name: Start the local runtimes
+        env:
+          LOCAL_RUNTIMES: "1"
+          ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
+        run: mise run integration:runtime:start
+      - name: Integration tests (real libreactor_robot and libreactor_ffi, robot-echo and echo)
+        env:
+          REACTOR_LOCAL: "true"
+          # The echo model, for test_two_libraries_e2e's reactor_sdk client.
+          REACTOR_API_URL: http://localhost:18080
+          # The robot policy's variants: integration-tests/robot-echo.
+          REACTOR_ROBOT_API_URL: http://localhost:18082
+          REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
+          REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084
+          REACTOR_ROBOT_HISTORY_API_URL: http://localhost:18085
+          REACTOR_ROBOT_EXECUTED_API_URL: http://localhost:18086
+        run: mise run test:robot-python:integration-tests
+      - name: Upload the local runtimes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: robot-python-integration-tests-runtime-logs
           path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
@@ -1081,7 +1217,7 @@ jobs:
     env:
       # Prunes the one target triple this job builds after copying its
       # archive out — cheap insurance on disk, though with only one slice
-      # (see below) it is no longer the 13-GB-across-4-slices concern
+      # (see below) it is no longer the 14-GB-across-six-targets concern
       # swift-package's own job has.
       REACTOR_XCFRAMEWORK_PRUNE: "1"
     steps:
@@ -1091,7 +1227,7 @@ jobs:
           cache-on-failure: true
           cache-key: ${{ hashFiles('mise.lock') }}
           # Its own key, not swift-package's reactor-swift-xcframework-<hash>:
-          # that job builds all 4 slices, this one only 1 (see below) — sharing
+          # that job builds all six targets, this one only 1 (see below) — sharing
           # a key would mean whichever job's cache save runs last overwrites
           # the other's with a mismatched shape.
           cache-shared-key: reactor-swift-xcframework-ios-sim-${{ hashFiles('mise.lock') }}
@@ -1111,7 +1247,7 @@ jobs:
       # build:xcframework:ios-simulator-only (mise.toml), not the full
       # build:xcframework swift-package uses: this suite only ever runs
       # xcodebuild against a Simulator destination (see swift.sh's own
-      # comment on it), so building the macOS and iOS-device slices too —
+      # comment on it), so building the other four slices too —
       # each its own cargo build plus a multi-GB libwebrtc-prebuilt download —
       # would be pure waste here. One line still does build-then-run, same
       # reasoning as swift-package's own single-line job.
@@ -1136,10 +1272,66 @@ jobs:
           path: integration-tests/.runtime/logs/
           if-no-files-found: ignore
 
+  swift-tvos-simulator:
+    name: Swift SDK unit tests (tvOS Simulator, through Package.swift)
+    needs: changes
+    # swift_package as well as swift: this job links what
+    # scripts/build-swift-xcframework.sh builds, and that script is in the
+    # narrower filter alone.
+    if: >-
+      github.event_name == 'push' ||
+      needs.changes.outputs.swift == 'true' ||
+      needs.changes.outputs.swift_package == 'true'
+    runs-on: macos-latest
+    env:
+      # No xcodebuild is a failure here and not a skip, as in the swift job.
+      REACTOR_REQUIRE_SWIFT: "1"
+      # Each tvOS triple's build tree goes once its archive is copied out, and
+      # the copies go once the framework exists.
+      REACTOR_XCFRAMEWORK_PRUNE: "1"
+      # Seconds xcodebuild searches for the tvOS simulator, in place of its own
+      # minute or so. A hosted runner has taken longer than that to list its
+      # simulators: one run found the simulator after 27 seconds, and the next
+      # gave up after 60 with none listed for any platform. Set here and not
+      # in scripts/swift.sh, so a destination that names nothing on a
+      # contributor's Mac still fails in a minute.
+      SIMULATOR_DESTINATION_TIMEOUT: "300"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-on-failure: true
+          cache-key: ${{ hashFiles('mise.lock') }}
+          # Its own key, for the reason the iOS Simulator job above has one:
+          # this job builds the two tvOS targets and no other.
+          cache-shared-key: reactor-swift-xcframework-tvos-${{ hashFiles('mise.lock') }}
+      - name: Read mise pin
+        shell: bash
+        run: bash .github/scripts/mise-pin.sh >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v4
+        with:
+          version: ${{ env.MISE_VERSION }}
+          sha256: ${{ env.MISE_SHA256 }}
+      # The one place a tvOS slice is linked the way an app links it, and then
+      # run. xcodebuild resolves Package.swift's binary target to the
+      # XCFramework, picks its tvOS simulator slice for the destination, links
+      # the examples and the unit test bundles against it, and runs the unit
+      # suites in a tvOS Simulator. swift-package links that slice with the
+      # linker directly, and the swift job's build:swift:tvos links nothing.
+      #
+      # test:swift:tvos-simulator depends on build:xcframework:tvos-only
+      # (mise.toml), so this one line builds the two tvOS slices and then
+      # tests. No model and no secret: these are the unit suites.
+      - name: Swift SDK unit tests, tvOS Simulator
+        run: mise run test:swift:tvos-simulator
+
   swift:
     name: Swift SDK
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.swift == 'true'
+    if: >-
+      github.event_name == 'push' ||
+      needs.changes.outputs.swift == 'true' ||
+      needs.changes.outputs.swift_privacy_manifest == 'true'
     # The only macOS job in this workflow, and the only place it could run: the
     # SDK targets macOS and iOS, and swift-format comes from the runner's Xcode.
     runs-on: macos-latest
@@ -1187,10 +1379,11 @@ jobs:
       # Libraries only and no link step, so it costs a compile rather than an
       # XCFramework build.
       - run: mise run build:swift:ios
-      # The same for tvOS, and the only tvOS compile in this pipeline: the
-      # XCFramework's tvOS slice is opt-in and no job builds it. Without this
-      # step nothing checks the platform Package.swift declares, its `os(tvOS)`
-      # branches, or the `@available(tvOS, unavailable)` devices.
+      # The same for tvOS, and the only tvOS compile of the Swift sources in
+      # this pipeline: the XCFramework job builds the Rust library for tvOS, not
+      # this code. Without this step nothing checks the platform Package.swift
+      # declares, its `os(tvOS)` branches, or the `@available(tvOS,
+      # unavailable)` devices.
       - run: mise run build:swift:tvos
       - run: mise run test:swift
 
@@ -1200,9 +1393,8 @@ jobs:
     if: github.event_name == 'push' || needs.changes.outputs.swift_package == 'true'
     runs-on: macos-latest
     env:
-      # Keep one target triple's build tree at a time. Four of them come to about
-      # 13 GB — the iOS device triple alone is 8 GB — and a macOS runner has
-      # roughly 14 GB free.
+      # Keep one target triple's build tree at a time. Six of them come to about
+      # 14 GB — an iOS one is 3 GB — and a macOS runner has roughly 14 GB free.
       REACTOR_XCFRAMEWORK_PRUNE: "1"
     steps:
       - uses: actions/checkout@v7
@@ -1210,8 +1402,8 @@ jobs:
         with:
           cache-on-failure: true
           cache-key: ${{ hashFiles('mise.lock') }}
-          # Shared with swift-integration-tests-ios-simulator below: both
-          # cross-compile the full four-slice XCFramework, so pooling this
+          # Shared with release-swift.yml's build-xcframework job: both
+          # cross-compile every target of the XCFramework, so pooling this
           # cache is worth far more here than on the plain macOS-host jobs —
           # see the swift job's own comment on cache-shared-key vs cache-key.
           cache-shared-key: reactor-swift-xcframework-${{ hashFiles('mise.lock') }}
@@ -1226,12 +1418,13 @@ jobs:
       # a separate `mise run build:xcframework` line before it would be a second
       # mise invocation rather than a cache hit — the build task declares no
       # sources/outputs, so mise has no freshness rule to skip it with, and all
-      # four slices (minutes, ~13 GB of build tree) would be built twice.
+      # six targets (minutes, ~14 GB of build tree) would be built twice.
       #
-      # So this one line does both: builds every slice, links an iOS dylib
-      # against exactly the framework list Package.swift declares — the only
-      # thing that catches a framework missing from it, since a static library
-      # links nothing and the failure would otherwise land in a consumer's app —
+      # So this one line does both: builds every slice, links the iOS device
+      # slice and both tvOS slices against exactly the framework list
+      # Package.swift declares — the only thing that catches a framework missing
+      # from it, since a static library links nothing and the failure would
+      # otherwise land in a consumer's app —
       # then consumes the result from a throwaway package, moves the tree, and
       # builds and runs again.
       - run: mise run test:swift:package
@@ -1245,6 +1438,8 @@ jobs:
         rust,
         python,
         python-integration-tests,
+        robot-python,
+        robot-python-integration-tests,
         js,
         js-integration-tests,
         cpp,
@@ -1258,6 +1453,7 @@ jobs:
         swift,
         swift-integration-tests,
         swift-integration-tests-ios-simulator,
+        swift-tvos-simulator,
         swift-package,
       ]
     if: always()
@@ -1273,6 +1469,8 @@ jobs:
                    "${{ needs.rust.result }}" \
                    "${{ needs.python.result }}" \
                    "${{ needs.python-integration-tests.result }}" \
+                   "${{ needs['robot-python'].result }}" \
+                   "${{ needs['robot-python-integration-tests'].result }}" \
                    "${{ needs.js.result }}" \
                    "${{ needs.js-integration-tests.result }}" \
                    "${{ needs.cpp.result }}" \
@@ -1286,6 +1484,7 @@ jobs:
                    "${{ needs.swift.result }}" \
                    "${{ needs.swift-integration-tests.result }}" \
                    "${{ needs.swift-integration-tests-ios-simulator.result }}" \
+                   "${{ needs['swift-tvos-simulator'].result }}" \
                    "${{ needs['swift-package'].result }}"; do
             if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
               echo "::error::a required job failed ($r)"; exit 1

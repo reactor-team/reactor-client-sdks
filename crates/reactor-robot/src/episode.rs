@@ -309,6 +309,25 @@ pub enum EpisodeError {
     },
 }
 
+/// Why [`Robot::run_episodes`](crate::Robot::run_episodes) stopped before it
+/// ran every episode: the first error, after which no episode runs.
+#[derive(Debug, thiserror::Error)]
+pub enum RunEpisodesError<E> {
+    /// `before_each` failed for episode `index`, which never started.
+    #[error("before_each({index}) failed: {error}")]
+    BeforeEach {
+        /// The episode it was called for, from 0.
+        index: usize,
+        /// What it failed with.
+        error: E,
+    },
+    /// Starting or running an episode failed, as
+    /// [`Robot::start_episode`](crate::Robot::start_episode) or
+    /// [`Robot::run_episode`](crate::Robot::run_episode) fails.
+    #[error(transparent)]
+    Episode(#[from] EpisodeError),
+}
+
 /// How an episode a robot ran turned out: one per episode of
 /// [`Robot::run_episodes`](crate::Robot::run_episodes).
 #[derive(Debug, Clone, PartialEq)]
@@ -512,6 +531,10 @@ struct Tracked {
     steps: u64,
     /// The episode a run claimed the close of at its step limit.
     limit_close: Option<u64>,
+    /// The newest episode whose start, and the newest whose end, was handed
+    /// to a callback: a client that starts an episode hears its
+    /// `episode_started` twice, as the reply and as the announcement.
+    handed: (u64, u64),
     watchers: Vec<UnboundedSender<()>>,
 }
 
@@ -616,7 +639,24 @@ impl EpisodeTracker {
         inner.ended = None;
         inner.steps = 0;
         inner.limit_close = None;
+        inner.handed = (0, 0);
         inner.wake();
+    }
+
+    /// Whether `boundary` was not handed to a callback yet, noting it as
+    /// handed: each start and each end is handed once, however many times it
+    /// is heard.
+    pub fn first_heard(&self, boundary: &EpisodeMessage) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let newest = match boundary {
+            EpisodeMessage::Started(_) => &mut inner.handed.0,
+            EpisodeMessage::Ended(_) => &mut inner.handed.1,
+        };
+        if boundary.id() <= *newest {
+            return false;
+        }
+        *newest = boundary.id();
+        true
     }
 
     /// Whether the robot may play a chunk computed in `episode_id`.

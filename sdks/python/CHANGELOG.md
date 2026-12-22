@@ -9,6 +9,47 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The robot SDK is its own package, `reactor-robot-sdk`.** `reactor_sdk.robot`
+  moved to `reactor_robot`, with its own native library, `libreactor_robot`,
+  its own version (starting at 0.1.0) and its own changelog
+  (`sdks/robot/python/CHANGELOG.md`), which also holds the robot changes made
+  since 1.17.0. `reactor_sdk.robot` stays as a re-export of `reactor_robot`:
+  install it with the new extra, `pip install reactor-sdk[robot]`, and
+  `from reactor_sdk.robot import Robot` keeps working. Without it,
+  `import reactor_sdk.robot` raises `ImportError` naming that command. The
+  `reactor-sdk` wheel carries `libreactor_ffi` only.
+- `libreactor_ffi` no longer exports the robot's and the operator's functions
+  (`reactor_robot_*`, `reactor_operator_*`, `reactor_capture_*` and
+  `reactor_episode_run_*`); they are in `libreactor_robot`, with the same
+  names and signatures. `reactor_sdk._ffi` binds none of them.
+- `libreactor_ffi` reports C ABI version 6 (`REACTOR_ABI_VERSION`), up from 5,
+  for that removal. The SDK refuses a `libreactor_ffi` that reports another
+  version, so a library loaded with `REACTOR_FFI_LIB` must be built from the
+  same release. A C program that called those functions from `libreactor_ffi`
+  must include `reactor_robot.h` and link `libreactor_robot` instead.
+
+## [1.17.0] - 2026-12-17
+
+### Changed
+
+- The WebRTC engine moves from reactor-webrtc 0.32.0 to 0.36.0, and its
+  libwebrtc from `webrtc-7907-a5ddff60-p15` to `webrtc-7907-a5ddff60-p18`,
+  which is built with H.265's RTP packetizer and SDP negotiation.
+- A received audio track now gives every 10 ms block while its remote sends,
+  silence included, so a pause arrives at its true length. Before, all-zero
+  blocks did not arrive: 2 s of silence between two sounds arrived as a few
+  milliseconds. Code that treats each received audio frame as speech must look
+  at the samples. When the remote stops sending, frames stop after about 1 s,
+  as before.
+- On macOS, `time_micros()` counts from the first time the process reads it,
+  starting at about one hour, instead of from the machine's boot. Only the
+  difference between two readings taken in one process means anything. A
+  capture time taken from another clock, such as `time.monotonic()`, no longer
+  matches it: stamp frames from `time_micros()`. Linux and Windows are
+  unchanged.
+
 ## [1.16.1] - 2026-12-11
 
 ### Fixed

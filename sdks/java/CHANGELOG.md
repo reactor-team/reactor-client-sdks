@@ -9,6 +9,34 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The SDK speaks C ABI version 6 of `libreactor_ffi`, up from 5: the robot's
+  and the operator's functions moved out of that library into
+  `libreactor_robot`. The SDK binds none of them, but it refuses a library that
+  reports another version, so a `libreactor_ffi` loaded from another path must
+  be built from the same release.
+
+## [1.6.0] - 2026-12-17
+
+### Changed
+
+- The WebRTC engine moves from reactor-webrtc 0.31.0 to 0.36.0, and its
+  libwebrtc from `webrtc-7907-a5ddff60-p14` to `webrtc-7907-a5ddff60-p18`,
+  which is built with H.265's RTP packetizer and SDP negotiation.
+- A received audio track now gives every 10 ms block while its remote sends,
+  silence included, so a pause arrives at its true length. Before, all-zero
+  blocks did not arrive: 2 s of silence between two sounds arrived as a few
+  milliseconds. Code that treats each received audio frame as speech must look
+  at the samples. When the remote stops sending, frames stop after about 1 s,
+  as before.
+- On macOS, `timeMicros()` counts from the first time the process reads it,
+  starting at about one hour, instead of from the machine's boot. Only the
+  difference between two readings taken in one process means anything. A
+  capture time taken from another clock, such as `System.nanoTime()`, no longer
+  matches it: stamp frames from `timeMicros()`. Linux and Windows are
+  unchanged.
+
 ## [1.5.0] - 2026-11-19
 
 ### Added

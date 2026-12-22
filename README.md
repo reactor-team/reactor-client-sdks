@@ -28,6 +28,8 @@ dedicated track.
 
 - **[JavaScript](sdks/js/README.md)** — `npm install @reactor-team/js-sdk`
 - **[Python](sdks/python/README.md)** — `pip install reactor-sdk`
+- **[Robot SDK, Python](sdks/robot/python/README.md)** — `pip install reactor-robot-sdk`
+  (or `reactor-sdk[robot]`), a robot and its operators on a policy model
 - **[C++](sdks/cpp/README.md)** — C++17, over the same native core
 - **[Swift](sdks/swift/README.md)** — macOS and iOS, via Swift Package Manager
 - **[Java](sdks/java/README.md)** — `inc.reactor:reactor-sdk`, desktop JVM over

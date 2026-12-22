@@ -22,11 +22,13 @@ that needs more of a model adds it here.
 
 ## The robot policy
 
-`robot-echo/` is the robot policy the Python suite's `reactor_sdk.robot` tests
-run against, a `ReactorRobotApp`. Each step answers its observation with
+`robot-echo/` is the robot policy the Robot Python SDK's suite
+(`sdks/robot/python/integration-tests`) runs against, a `ReactorRobotApp`. Each step answers its observation with
 what it observed: every action's `extra` holds `skew_us`, the stamp of each
 camera's frame minus the observation's stamp, and `state`, the state it
-paired with them. `ROBOT_ECHO_VARIANT` picks what a runtime serves:
+paired with them. Every variant declares a role `viewer` beside `robot` and
+`operator`, which does not step, for the `Participant` test.
+`ROBOT_ECHO_VARIANT` picks what a runtime serves:
 
 | Variant | Port in CI | Variable | |
 |---|---|---|---|
@@ -39,11 +41,9 @@ paired with them. `ROBOT_ECHO_VARIANT` picks what a runtime serves:
 The robot app first shipped in `reactor-runtime` 3.14.0, so
 `scripts/local-runtime.sh` installs the release `robot-echo/requirements.txt`
 pins into a venv of its own, apart from `echo/`'s. It starts these
-runtimes only when `ROBOT_RUNTIMES` lists them; only the Python jobs do.
-`REACTOR_LOCAL=true` sends the robot tests to them with the rest of the
-suite. `REACTOR_ROBOT_LOCAL=true` sends only the robot tests to them while
-the rest runs against a platform: the Python release workflow does this,
-since no platform model serves the robot policy to the CI key.
+runtimes only when `ROBOT_RUNTIMES` lists them; only the Robot Python jobs
+do. `REACTOR_LOCAL=true` or `REACTOR_ROBOT_LOCAL=true` sends the robot tests
+to them; no platform model serves the robot policy to the CI key.
 
 One robot test does not run against a local runtime: the managed loop needs
 its model to close the robot's connection, which a model has no way to do on
@@ -58,17 +58,15 @@ REACTOR_API_URL=http://localhost:18080 \
 REACTOR_SECOND_API_URL=http://localhost:18081 \
   mise run test:python:integration-tests
 
-# With the robot policy's runtimes too, for the reactor_sdk.robot tests:
+# The robot policy's runtimes, for the Robot Python SDK's suite:
 ROBOT_RUNTIMES="streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086" mise run integration:runtime:start
 REACTOR_LOCAL=true \
-REACTOR_API_URL=http://localhost:18080 \
-REACTOR_SECOND_API_URL=http://localhost:18081 \
 REACTOR_ROBOT_API_URL=http://localhost:18082 \
 REACTOR_ROBOT_CAMERAS_API_URL=http://localhost:18083 \
 REACTOR_ROBOT_EPISODES_API_URL=http://localhost:18084 \
 REACTOR_ROBOT_HISTORY_API_URL=http://localhost:18085 \
 REACTOR_ROBOT_EXECUTED_API_URL=http://localhost:18086 \
-  mise run test:python:integration-tests
+  mise run test:robot-python:integration-tests
 mise run integration:runtime:stop
 ```
 

@@ -39,7 +39,9 @@ use reactor_core::protocol::wire::v1::model::ModelMessage;
 use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
-use reactor_robot::{EpisodeError, EpisodeStart, EpisodeSummary, Robot, RobotConfig, Spawner};
+use reactor_robot::{
+    EpisodeError, EpisodeStart, EpisodeSummary, Robot, RobotConfig, RunEpisodesError, Spawner,
+};
 use serde_json::{json, Value};
 
 const API_URL: &str = "http://localhost:8080";
@@ -468,6 +470,7 @@ async fn run_episodes_runs_count_episodes_each_with_its_result_steps_and_duratio
             // The scene is set between episodes: none runs.
             assert_eq!(robot.running_episode(), None);
             set_up.lock().unwrap().push(index);
+            Ok::<(), String>(())
         }
     };
     let start = EpisodeStart::new().with_task("pick the cube");
@@ -505,6 +508,70 @@ async fn run_episodes_runs_count_episodes_each_with_its_result_steps_and_duratio
     assert_eq!(transport.commands()[1].1, json!({"episode_id": 1.0}));
     assert_eq!(robot.running_episode(), None);
     robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_before_each_error_stops_run_episodes_and_its_episode_never_starts() {
+    let (robot, transport) = connected(None).await;
+    let _streaming = Streaming::start(&robot);
+    let mut called = Vec::new();
+    let before_each = |index: usize| {
+        called.push(index);
+        if index == 1 {
+            Err("the scene could not be reset")
+        } else {
+            Ok(())
+        }
+    };
+    let error = within(
+        "run_episodes()",
+        robot.run_episodes(&EpisodeStart::new(), 3, before_each, Some(2)),
+    )
+    .await
+    .unwrap_err();
+
+    match error {
+        RunEpisodesError::BeforeEach { index, error } => {
+            assert_eq!((index, error), (1, "the scene could not be reset"));
+        }
+        other => panic!("expected the error of before_each(1), got {other:?}"),
+    }
+    assert_eq!(called, [0, 1], "no episode after the error is set up");
+    let commands: Vec<String> = transport.commands().into_iter().map(|c| c.0).collect();
+    assert_eq!(
+        commands,
+        ["start_episode", "end_episode"],
+        "episode 0 ran; episode 1 never started"
+    );
+    assert_eq!(robot.running_episode(), None);
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_episode_error_stops_run_episodes() {
+    let (robot, transport) = connected(None).await;
+    robot.disconnect().await;
+    let mut called = 0;
+    let error = within(
+        "run_episodes()",
+        robot.run_episodes(
+            &EpisodeStart::new(),
+            3,
+            |_| {
+                called += 1;
+                Ok::<(), String>(())
+            },
+            None,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, RunEpisodesError::Episode(EpisodeError::Command(_))),
+        "{error:?}"
+    );
+    assert_eq!(called, 1, "the loop stops at the first episode that fails");
+    assert!(transport.commands().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

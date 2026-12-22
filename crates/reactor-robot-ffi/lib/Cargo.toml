@@ -1,0 +1,14 @@
+[package]
+name        = "reactor-robot-lib"
+description = "C ABI shared library for the Reactor Robot SDK (libreactor_robot) — bridges reactor-robot to native language SDKs via the interface of reactor_robot.h"
+version.workspace   = true
+edition.workspace   = true
+license.workspace   = true
+repository.workspace = true
+
+[lib]
+name       = "reactor_robot"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+reactor-robot-ffi = { path = ".." }

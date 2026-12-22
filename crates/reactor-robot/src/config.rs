@@ -4,6 +4,7 @@ use reactor_core::protocol::session::GenerationMode;
 use reactor_core::reactor::ReactorOptions;
 
 use crate::hold::DEFAULT_ACTION_TIMEOUT_MS;
+use crate::join_role::ROBOT_ROLE;
 use crate::reconnect::{ReconnectConfig, DEFAULT_RECONNECT};
 
 /// How the model turns the robot's observations into actions.
@@ -65,6 +66,11 @@ pub struct RobotConfig {
     /// is connected ([`reconnect`](crate::reconnect)); `None` does not, and
     /// leaves the robot disconnected. [`DEFAULT_RECONNECT`] by default.
     pub reconnect: Option<ReconnectConfig>,
+    /// The role the robot joins its session as, one of the model's roles.
+    /// [`ROBOT_ROLE`] by default. Whatever its name, the model's `joined`
+    /// must let the role step the policy, or the connect fails with
+    /// [`JoinError::CannotStep`](crate::JoinError::CannotStep).
+    pub role: String,
 }
 
 impl RobotConfig {
@@ -79,6 +85,7 @@ impl RobotConfig {
             auto_executed: true,
             action_timeout_ms: Some(DEFAULT_ACTION_TIMEOUT_MS),
             reconnect: Some(DEFAULT_RECONNECT),
+            role: ROBOT_ROLE.to_string(),
         }
     }
 
@@ -122,6 +129,13 @@ impl RobotConfig {
     /// with `None`.
     pub fn with_reconnect(mut self, reconnect: Option<ReconnectConfig>) -> Self {
         self.reconnect = reconnect;
+        self
+    }
+
+    /// Joins the session as `role` instead of [`ROBOT_ROLE`]: a role of the
+    /// model's that steps the policy.
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = role.into();
         self
     }
 

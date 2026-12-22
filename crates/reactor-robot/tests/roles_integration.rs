@@ -59,6 +59,9 @@ enum JoinAnswer {
     /// With `joined` and the role's commands, but `step: false` whatever the
     /// role.
     NoStep,
+    /// With `joined` and the role's commands, and `step: true` for this role
+    /// alone, whatever its name: a model whose roles are its own.
+    StepFor(&'static str),
     /// With an error, as a model that is no robot policy.
     Refused,
 }
@@ -179,7 +182,11 @@ impl PeerTransport for Connection {
             }),
             ("join", answer) => {
                 let role = data["role"].as_str().unwrap_or_default();
-                let step = role == "robot" && answer != JoinAnswer::NoStep;
+                let step = match answer {
+                    JoinAnswer::StepFor(stepping) => role == stepping,
+                    JoinAnswer::NoStep => false,
+                    _ => role == "robot",
+                };
                 let mut joined = json!({"role": role, "step": step});
                 if answer != JoinAnswer::WithoutCommands {
                     joined["commands"] = json!(commands_of(role));
@@ -284,18 +291,35 @@ fn wire(client: &Arc<Reactor>, mut events: mpsc::UnboundedReceiver<PeerEvent>) {
 }
 
 fn robot(answer: JoinAnswer) -> (Arc<Robot>, Arc<Connection>) {
+    robot_as(answer, ROBOT_ROLE)
+}
+
+/// A robot that joins as `role`.
+fn robot_as(answer: JoinAnswer, role: &str) -> (Arc<Robot>, Arc<Connection>) {
     let (connection, deps, events) = host(answer);
     let robot = Arc::new(Robot::new(
         deps,
-        RobotConfig::new(API_URL, "robot-echo").with_local(true),
+        RobotConfig::new(API_URL, "robot-echo")
+            .with_local(true)
+            .with_role(role),
     ));
     wire(robot.reactor(), events);
     (robot, connection)
 }
 
 fn operator(answer: JoinAnswer) -> (Operator, Arc<Connection>) {
+    operator_as(answer, OPERATOR_ROLE)
+}
+
+/// An operator that joins as `role`.
+fn operator_as(answer: JoinAnswer, role: &str) -> (Operator, Arc<Connection>) {
     let (connection, deps, events) = host(answer);
-    let operator = Operator::new(deps, OperatorConfig::new(API_URL, SESSION).with_local(true));
+    let operator = Operator::new(
+        deps,
+        OperatorConfig::new(API_URL, SESSION)
+            .with_local(true)
+            .with_role(role),
+    );
     wire(operator.reactor(), events);
     (operator, connection)
 }
@@ -318,7 +342,7 @@ async fn a_robot_joins_as_robot_before_it_publishes_and_sends_only_what_joined_l
     let joined = robot.joined().expect("joined once connected");
     assert_eq!(joined.role, ROBOT_ROLE);
     assert!(joined.step);
-    assert_eq!(robot.commands(), strings(&commands_of("robot")));
+    assert_eq!(robot.commands(), strings(&commands_of("robot")[1..]));
     // Connecting measures no clock offset: the host runs that after.
     assert_eq!(connection.commands(), ["join"]);
     assert_eq!(
@@ -342,7 +366,7 @@ async fn a_robot_joins_as_robot_before_it_publishes_and_sends_only_what_joined_l
         }) => {
             assert_eq!(command, "set_task");
             assert_eq!(role, ROBOT_ROLE);
-            assert_eq!(allowed, strings(&commands_of("robot")));
+            assert_eq!(allowed, strings(&commands_of("robot")[1..]));
         }
         other => panic!("expected NotAllowed, got {other:?}"),
     }
@@ -374,7 +398,7 @@ async fn an_operator_joins_as_operator_and_sends_only_what_joined_lists() {
     let joined = operator.joined().expect("joined once connected");
     assert_eq!(joined.role, OPERATOR_ROLE);
     assert!(!joined.step);
-    assert_eq!(operator.commands(), strings(&commands_of("operator")));
+    assert_eq!(operator.commands(), strings(&commands_of("operator")[1..]));
 
     let reply = within(operator.send_command("set_task", json!({"task": "pick"})))
         .await
@@ -456,6 +480,108 @@ async fn a_robot_joined_without_the_right_to_step_publishes_nothing_and_is_disco
     operator.disconnect().await;
 }
 
+#[tokio::test]
+async fn a_robot_joins_as_a_role_of_its_own_that_steps_the_policy() {
+    let (robot, connection) = robot_as(JoinAnswer::StepFor("arm_left"), "arm_left");
+    within(robot.connect()).await.unwrap();
+
+    let joined = robot.joined().expect("joined once connected");
+    assert_eq!(joined.role, "arm_left");
+    assert!(joined.step);
+    let sent = connection.commands();
+    assert_eq!(sent, ["join"]);
+    assert_eq!(
+        *connection.published.lock().unwrap(),
+        [("scene".to_string(), true)],
+        "the camera is published once the robot has joined"
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test]
+async fn an_operator_joins_as_a_role_of_its_own_that_does_not_step_the_policy() {
+    let (operator, _) = operator_as(JoinAnswer::Joined, "viewer");
+    within(operator.connect()).await.unwrap();
+
+    let joined = operator.joined().expect("joined once connected");
+    assert_eq!(joined.role, "viewer");
+    assert!(!joined.step);
+    operator.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_robot_whose_role_of_its_own_may_not_step_is_refused_and_names_the_role() {
+    // The model lets only "robot" step, so "arm_left" may not.
+    let (robot, connection) = robot_as(JoinAnswer::Joined, "arm_left");
+    let error = within(robot.connect()).await.unwrap_err();
+    match &error {
+        RobotError::Join(JoinError::CannotStep { role }) => assert_eq!(role, "arm_left"),
+        other => panic!("expected CannotStep, got {other:?}"),
+    }
+    assert!(error.to_string().contains("\"arm_left\""), "{error}");
+    assert_eq!(robot.reactor().status(), ReactorStatus::Disconnected);
+    assert!(robot.joined().is_none());
+    assert!(connection.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_operator_whose_role_steps_the_policy_is_refused_and_names_the_role() {
+    // A role of its own the model lets step.
+    let (custom, _) = operator_as(JoinAnswer::StepFor("arm_left"), "arm_left");
+    let error = within(custom.connect()).await.unwrap_err();
+    match &error {
+        OperatorError::Join(JoinError::MustNotStep { role }) => assert_eq!(role, "arm_left"),
+        other => panic!("expected MustNotStep, got {other:?}"),
+    }
+    assert!(error.to_string().contains("\"arm_left\""), "{error}");
+    assert_eq!(custom.reactor().status(), ReactorStatus::Disconnected);
+    assert!(custom.joined().is_none());
+
+    // The check is on `step`, not on the name: "operator" that steps is
+    // refused too.
+    let (operator, _) = operator(JoinAnswer::StepFor(OPERATOR_ROLE));
+    assert!(matches!(
+        within(operator.connect()).await,
+        Err(OperatorError::Join(JoinError::MustNotStep { role })) if role == OPERATOR_ROLE
+    ));
+    assert_eq!(operator.reactor().status(), ReactorStatus::Disconnected);
+}
+
+#[tokio::test]
+async fn a_robot_with_an_empty_role_is_refused_before_it_connects() {
+    let (robot, connection) = robot_as(JoinAnswer::Joined, "");
+    let error = within(robot.connect()).await.unwrap_err();
+    assert!(
+        matches!(error, RobotError::Join(JoinError::EmptyRole)),
+        "expected EmptyRole, got {error:?}"
+    );
+    // Refused for good: connect does not retry it.
+    assert!(!error.recoverable());
+    assert_eq!(robot.reactor().status(), ReactorStatus::Disconnected);
+    assert!(robot.joined().is_none());
+    assert!(
+        connection.commands().is_empty(),
+        "no join reaches the model"
+    );
+    assert!(connection.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_operator_with_an_empty_role_is_refused_before_it_connects() {
+    let (operator, connection) = operator_as(JoinAnswer::Joined, "");
+    let error = within(operator.connect()).await.unwrap_err();
+    assert!(
+        matches!(error, OperatorError::Join(JoinError::EmptyRole)),
+        "expected EmptyRole, got {error:?}"
+    );
+    assert_eq!(operator.reactor().status(), ReactorStatus::Disconnected);
+    assert!(operator.joined().is_none());
+    assert!(
+        connection.commands().is_empty(),
+        "no join reaches the model"
+    );
+}
+
 /// Ends the client's transport, as a network that drops does, and waits until
 /// its session is no longer ready.
 async fn lose_transport(client: &Reactor, connection: &Connection) {
@@ -509,6 +635,6 @@ async fn connecting_a_robot_already_connected_fails_and_keeps_its_role() {
 
     assert!(within(robot.connect()).await.is_err());
     assert_eq!(robot.joined().map(|j| j.role), Some(ROBOT_ROLE.to_string()));
-    assert_eq!(robot.commands(), strings(&commands_of("robot")));
+    assert_eq!(robot.commands(), strings(&commands_of("robot")[1..]));
     robot.disconnect().await;
 }

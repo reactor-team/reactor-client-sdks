@@ -5,7 +5,8 @@
 //! none of the model's outputs, so the runtime, which starts every output
 //! paused, never spends bandwidth on media the robot would throw away.
 //!
-//! A robot joins its session as [`ROBOT_ROLE`], and sends only the commands
+//! A robot joins its session as [`RobotConfig::role`], [`ROBOT_ROLE`](crate::ROBOT_ROLE) by
+//! default, a role that must step the policy, and sends only the commands
 //! the model's `joined` lists for that role ([`join_role`](crate::join_role)).
 //!
 //! Once connected, a robot measures the offset between its clock and the
@@ -61,13 +62,14 @@ use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::{Mode, RobotConfig};
 use crate::episode::{
-    self, Episode, EpisodeEnded, EpisodeError, EpisodeStart, EpisodeSummary, Spawner,
+    self, Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeSummary,
+    RunEpisodesError, Spawner,
 };
 use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::hold::{Hold, HoldMonitor};
-use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined, ROBOT_ROLE};
+use crate::join_role::{self, join, send_allowed, CommandError, JoinError, Joined};
 use crate::pending::{PendingActions, PendingCaptures};
 use crate::reconnect::{ConnectionDelivery, ConnectionEvent, ConnectionState, Link};
 use crate::registry::{set_command, set_data, CameraMismatch, Registry, SetError};
@@ -113,7 +115,7 @@ pub enum RobotError {
     /// field the model does not have, or the model refused it.
     #[error(transparent)]
     Set(#[from] SetError),
-    /// The robot could not join its session as [`ROBOT_ROLE`].
+    /// The robot could not join its session as [`RobotConfig::role`].
     #[error(transparent)]
     Join(#[from] JoinError),
     /// The connect was cancelled, its outcome was already taken, or a wait
@@ -743,6 +745,29 @@ impl Robot {
         self.actions.set(Arc::new(callback));
     }
 
+    /// Sets the callback that hears each episode boundary of the session,
+    /// whoever started or ended the episode, replacing the one set before.
+    ///
+    /// An episode belongs to the session: the robot starts one with
+    /// [`Robot::start_episode`], and so may an operator or an evaluation
+    /// script. The callback gets an [`EpisodeMessage`] for each: `Started`,
+    /// with the episode's task, seed and metadata, and `Ended`, with how it
+    /// turned out. It is where a robot goes home between attempts, and where
+    /// a simulator builds the scene an episode's metadata names.
+    ///
+    /// It runs on the thread of [`Robot::on_actions`], in the order the model
+    /// sent boundaries and actions: an episode's start before its first chunk.
+    /// Each boundary is handed once: the start of an episode the robot
+    /// started itself is not heard again as the announcement. It holds that
+    /// thread while it runs, so actions wait for it. Boundaries that arrive
+    /// while no callback is set are dropped. A callback that panics is logged.
+    ///
+    /// The callback may be set before [`Robot::connect`], and stays set across
+    /// connections.
+    pub fn on_episode(&self, callback: impl Fn(EpisodeMessage) + Send + Sync + 'static) {
+        self.actions.set_episode(Arc::new(callback));
+    }
+
     /// Sets the callback that plays the policy's actions, one row at a time,
     /// each when it is due on [`Robot::clock`], replacing the one set before.
     ///
@@ -1147,9 +1172,9 @@ impl Robot {
     }
 
     /// The commands this robot may send with [`Robot::send_command`], as the
-    /// model's `joined` lists them. Empty while disconnected.
+    /// model's `joined` lists them, without `join`. Empty while disconnected.
     pub fn commands(&self) -> Vec<String> {
-        self.joined().map(|j| j.commands).unwrap_or_default()
+        self.joined().map(|j| j.sendable()).unwrap_or_default()
     }
 
     /// Sends the command `command` with `data` to the model, and returns its
@@ -1278,18 +1303,20 @@ impl Robot {
     ///
     /// # Errors
     ///
-    /// The first error of [`Robot::start_episode`] or
-    /// [`Robot::run_episode`]; the episodes after it are not run.
-    pub async fn run_episodes(
+    /// The first error of `before_each` ([`RunEpisodesError::BeforeEach`]),
+    /// [`Robot::start_episode`] or [`Robot::run_episode`]
+    /// ([`RunEpisodesError::Episode`]); the episodes after it are not run, and
+    /// the one whose `before_each` failed is never started.
+    pub async fn run_episodes<E>(
         &self,
         start: &EpisodeStart,
         count: usize,
-        mut before_each: impl FnMut(usize),
+        mut before_each: impl FnMut(usize) -> Result<(), E>,
         max_steps: Option<u64>,
-    ) -> Result<Vec<EpisodeSummary>, EpisodeError> {
+    ) -> Result<Vec<EpisodeSummary>, RunEpisodesError<E>> {
         let mut results = Vec::with_capacity(count);
         for index in 0..count {
-            before_each(index);
+            before_each(index).map_err(|error| RunEpisodesError::BeforeEach { index, error })?;
             let episode = self.start_episode(start).await?;
             results.push(self.run_episode(episode.id, max_steps).await?);
         }
@@ -1363,7 +1390,7 @@ impl Robot {
     }
 
     /// Starts a session of the model, waits until it is ready, joins it as
-    /// [`ROBOT_ROLE`], and publishes the cameras; returns a [`RobotFuture`]
+    /// [`RobotConfig::role`], and publishes the cameras; returns a [`RobotFuture`]
     /// to await, or to block on with [`RobotFuture::result`].
     ///
     /// The future holds the robot on its own, so it may move to another
@@ -1407,7 +1434,10 @@ impl Robot {
     /// another mode than [`RobotConfig::mode`], when the operating system
     /// cannot start a camera's send thread, or when the robot is already
     /// connected; then nothing changes: the session it holds, and the
-    /// episode running in it, stay as they were. [`RobotError::Join`] when the model refused the robot's
+    /// episode running in it, stay as they were. [`RobotError::Join`] with
+    /// [`JoinError::EmptyRole`] when [`RobotConfig::role`] is empty, before
+    /// anything is sent; then nothing changes either. [`RobotError::Join`]
+    /// when the model refused the robot's
     /// role, gave it without the right to step the policy, or answered it
     /// with something this SDK cannot read, as a model that is no robot
     /// policy does. [`RobotError::UnknownCamera`] when a camera asked for, or
@@ -1457,6 +1487,9 @@ impl Robot {
 
     /// One attempt at connecting; a failed one leaves the robot disconnected.
     async fn connect_once(&self) -> Result<(), RobotError> {
+        // A role no model can grant fails here, before the session is asked
+        // for and before anything the robot holds changes.
+        join_role::validate_role(&self.config.role)?;
         // Refused as the core refuses it, before anything of the session the
         // robot may still hold changes: its running episode above all.
         let status = self.reactor.status();
@@ -1560,7 +1593,7 @@ impl Robot {
     /// this sends, or sent by [`Robot::set`] after it, never before. None is
     /// left out, and the model ends with the newest value.
     async fn join_and_publish(&self) -> Result<(Joined, Vec<String>), RobotError> {
-        let joined = join(&self.reactor, ROBOT_ROLE).await?;
+        let joined = join(&self.reactor, &self.config.role, true).await?;
         self.stepper.set_history(joined.history, joined.period_us);
         let tracks = self.reactor.tracks();
         let (checked, fields, turn) = {

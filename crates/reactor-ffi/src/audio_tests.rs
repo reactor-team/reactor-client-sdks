@@ -1,19 +1,25 @@
 //! Local WebRTC loopback through the public C push, core and native transport.
-use super::*;
-use crate::{
-    callbacks::{CallbackGate, HostThread, Overflow},
-    http::ReqwestHttpClient,
-    reactor_push_audio_frame, HostJob, HostThreads, ReactorHandle,
-};
+use crate::{reactor_push_audio_frame, HostJob, HostThreads, ReactorHandle};
 use reactor_core::{
     http::StaticAuth,
+    peer::PeerTransport,
     reactor::{Reactor, ReactorDeps, ReactorOptions},
     runtime::TokioPlatform,
+};
+use reactor_ffi_support::{
+    callbacks::{CallbackGate, HostThread, Overflow},
+    http::ReqwestHttpClient,
+    peer::ReactorWebRtcPeerTransport,
+};
+use reactor_webrtc::{
+    AdmMode, PeerConnectionFactory, PeerConnectionObserver, PeerConnectionState, RemoteTrack,
+    RtcConfiguration,
 };
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::ffi::CString;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -148,20 +154,15 @@ fn loopback(rate: u32, channels: u32) {
     let received = Arc::new(Received::default());
     let config = RtcConfiguration::default();
     let pc1 = sender
-        .factory
+        .factory()
         .create_peer_connection(&config, observer(&sent))
         .unwrap();
     let pc2 = receiver_factory
         .create_peer_connection(&config, observer(&received))
         .unwrap();
-    let mic = sender.factory.create_audio_track("mic").unwrap();
+    let mic = sender.factory().create_audio_track("mic").unwrap();
     pc1.add_track(&mic).unwrap();
-    sender
-        .state
-        .lock()
-        .unwrap()
-        .local_tracks
-        .insert("mic".into(), LocalTrack::Audio(mic));
+    sender.insert_local_audio_track("mic", mic);
     let offer = pc1.create_offer().unwrap();
     pc1.set_local_description(&offer).unwrap();
     pc2.set_remote_description(&offer).unwrap();

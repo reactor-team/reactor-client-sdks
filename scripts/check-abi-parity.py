@@ -23,10 +23,20 @@ each compiler catches what this script cannot. What is still worth checking ther
 is that they name no symbol Rust does not export, and that neither reaches for
 `reactor_create`.
 
+The robot's C ABI is a second library, `libreactor_robot`, with its own three
+copies: `crates/reactor-robot-ffi/src/`,
+`crates/reactor-robot-ffi/include/reactor_robot.h`, and the ctypes
+declarations of the Robot Python SDK, `sdks/robot/python/reactor_robot/_ffi.py`.
+
 Rules enforced:
-  * the header must declare exactly the functions Rust exports — no more, no less;
-  * every function ctypes declares must be exported by Rust (a binding may use a
-    subset, but it may not invent symbols);
+  * each header must declare exactly the functions its library exports — no
+    more, no less (`reactor_ffi.h` for `reactor-ffi`, `reactor_robot.h` for
+    `reactor-robot-ffi`);
+  * no function is exported by both libraries;
+  * every function a ctypes file declares must be exported by its own library:
+    `reactor_sdk/_ffi.py` by `reactor-ffi`, `reactor_robot/_ffi.py` by
+    `reactor-robot-ffi` (a binding may use a subset, but it may not invent
+    symbols, nor reach into the other library);
   * every `reactor_*` symbol the C++ and Swift SDKs name must be exported by Rust;
   * neither may name `reactor_create`;
   * the C++ SDK must not redeclare any `reactor_*` function itself, and the Swift
@@ -48,6 +58,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RUST_SRC_DIR = REPO_ROOT / "crates/reactor-ffi/src"
 HEADER = REPO_ROOT / "crates/reactor-ffi/include/reactor_ffi.h"
 CTYPES_SRC = REPO_ROOT / "sdks/python/reactor_sdk/_ffi.py"
+ROBOT_RUST_SRC_DIR = REPO_ROOT / "crates/reactor-robot-ffi/src"
+ROBOT_HEADER = REPO_ROOT / "crates/reactor-robot-ffi/include/reactor_robot.h"
+ROBOT_CTYPES_SRC = REPO_ROOT / "sdks/robot/python/reactor_robot/_ffi.py"
 CPP_DIR = REPO_ROOT / "sdks/cpp"
 ANDROID_NATIVE_DIR = REPO_ROOT / "sdks/android/native"
 SWIFT_DIR = REPO_ROOT / "sdks/swift"
@@ -312,15 +325,30 @@ def forbidden_problem(binding: str, hits: dict[str, str]) -> str:
     )
 
 
-def main() -> int:
-    rust = {
+def rust_exports(src_dir: Path) -> set[str]:
+    """Every `reactor_*` function the crate whose sources are in `src_dir` exports."""
+    return {
         name
-        for path in sorted(RUST_SRC_DIR.rglob("*.rs"))
+        for path in sorted(src_dir.rglob("*.rs"))
         for name in RUST_EXPORT.findall(read(path))
     }
-    # Function-pointer typedefs are part of the contract but are not functions.
-    header = {n for n in HEADER_DECL.findall(read(HEADER)) if not n.endswith("_fn")}
+
+
+def header_functions(header: Path) -> set[str]:
+    """Every function `header` declares.
+
+    Function-pointer typedefs are part of the contract but are not functions.
+    """
+    return {n for n in HEADER_DECL.findall(read(header)) if not n.endswith("_fn")}
+
+
+def main() -> int:
+    rust = rust_exports(RUST_SRC_DIR)
+    header = header_functions(HEADER)
+    robot_rust = rust_exports(ROBOT_RUST_SRC_DIR)
+    robot_header = header_functions(ROBOT_HEADER)
     ctypes_decls = set(CTYPES_DECL.findall(read(CTYPES_SRC)))
+    robot_ctypes_decls = set(CTYPES_DECL.findall(read(ROBOT_CTYPES_SRC)))
 
     cpp_named: set[str] = set()
     cpp_redeclared: dict[str, str] = {}
@@ -390,6 +418,11 @@ def main() -> int:
 
     if not rust:
         sys.exit("error: found no exported reactor_* functions — has crates/reactor-ffi/src moved?")
+    if not robot_rust:
+        sys.exit(
+            "error: found no exported reactor_* functions — "
+            "has crates/reactor-robot-ffi/src moved?"
+        )
 
     problems: list[str] = []
 
@@ -409,12 +442,44 @@ def main() -> int:
             + "\n".join(f"    {name}" for name in stale_in_header)
         )
 
+    missing_from_robot_header = sorted(robot_rust - robot_header)
+    if missing_from_robot_header:
+        problems.append(
+            "exported by reactor-robot-ffi but absent from reactor_robot.h:\n"
+            + "\n".join(f"    {name}" for name in missing_from_robot_header)
+        )
+
+    stale_in_robot_header = sorted(robot_header - robot_rust)
+    if stale_in_robot_header:
+        problems.append(
+            "declared in reactor_robot.h but not exported by reactor-robot-ffi "
+            "(a binding calling these fails to link, or worse):\n"
+            + "\n".join(f"    {name}" for name in stale_in_robot_header)
+        )
+
+    in_both = sorted(rust & robot_rust)
+    if in_both:
+        problems.append(
+            "exported by both reactor-ffi and reactor-robot-ffi "
+            "(a process that loads both libraries gets two of each):\n"
+            + "\n".join(f"    {name}" for name in in_both)
+        )
+
     unknown_in_ctypes = sorted(ctypes_decls - rust)
     if unknown_in_ctypes:
         problems.append(
-            "declared in _ffi.py but not exported by Rust "
+            "declared in sdks/python/reactor_sdk/_ffi.py but not exported by reactor-ffi "
             "(ctypes resolves lazily, so this raises at import or calls nothing):\n"
             + "\n".join(f"    {name}" for name in unknown_in_ctypes)
+        )
+
+    unknown_in_robot_ctypes = sorted(robot_ctypes_decls - robot_rust)
+    if unknown_in_robot_ctypes:
+        problems.append(
+            "declared in sdks/robot/python/reactor_robot/_ffi.py but not exported by "
+            "reactor-robot-ffi (ctypes resolves lazily, so this raises at import or "
+            "calls nothing):\n"
+            + "\n".join(f"    {name}" for name in unknown_in_robot_ctypes)
         )
 
     unknown_in_cpp = sorted(cpp_named - rust)
@@ -518,9 +583,11 @@ def main() -> int:
         )
         return 1
 
-    only_in_rust = sorted(rust - ctypes_decls)
+    only_in_rust = sorted((rust - ctypes_decls) | (robot_rust - robot_ctypes_decls))
     summary = (
         f"ABI parity OK — {len(rust)} exported functions, header in sync, "
+        f"{len(robot_rust)} exported by reactor-robot-ffi, reactor_robot.h in sync, "
+        f"{len(ctypes_decls)} bound by reactor_sdk, {len(robot_ctypes_decls)} by reactor_robot, "
         f"{len(cpp_named)} named by the C++ and Android SDKs, {len(swift_named)} by the Swift SDK, "
         f"{len(java_declared)} by the Java SDK (arity checked), "
         f"none by the Kotlin facade ({len(kotlin_sources())} files checked)"

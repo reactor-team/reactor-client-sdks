@@ -1,0 +1,79 @@
+[project]
+name = "reactor-robot-sdk"
+version = "0.1.0"
+description = "Reactor Robot SDK — Python: connect a robot to a policy model"
+readme = "README.md"
+requires-python = ">=3.10"
+# SPDX expression plus the file itself, as reactor-sdk does: LICENSE is a copy of
+# the repository root's, not a link, so the Windows wheel carries the text.
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+# No runtime dependencies: the SDK talks to libreactor_robot through ctypes, and
+# exchanges an API key with urllib, both in the standard library. It does not
+# depend on reactor-sdk; `reactor-sdk[robot]` depends on it.
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/reactor-team/reactor-client-sdks"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+# Dev-only; not shipped in the wheel. Installed by `mise run test:robot-python`.
+# hatchling is here so the tests can import hatch_build.py. numpy builds the
+# frames the tests capture. mypy type-checks reactor_robot in
+# `lint:robot-python`. PyAV (FFmpeg, bundled in its wheels) decodes the videos
+# the robot export writes in the integration tests, independently of the SDK.
+# reactor-sdk, from this checkout, is for the integration test that runs a
+# generic client and a robot in one process (test_two_libraries_e2e.py); the
+# package itself does not depend on it.
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "hatchling",
+    "numpy",
+    "mypy>=2.4",
+    "av>=14",
+    "reactor-sdk",
+]
+
+# Where uv finds reactor-sdk for the dev group: this checkout's. Only uv reads
+# it, and the dev group is not in the wheel's metadata.
+[tool.uv.sources]
+reactor-sdk = { path = "../../python", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["reactor_robot"]
+
+# Bundles libreactor_robot and turns the wheel into a platform wheel. See
+# hatch_build.py; without the library present it falls back to a pure wheel, so
+# an editable install in a checkout still works.
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+# No sdist, for the reason reactor-sdk gives: the package is useless without
+# libreactor_robot, and a source distribution cannot carry it.
+[tool.hatch.build.targets.sdist]
+exclude = ["*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# As in reactor-sdk: `import reactor_robot` resolves to the installed package.
+addopts = "-q --import-mode=importlib"
+asyncio_mode = "auto"
+
+# The package itself, so a binding that drifts from what calls it fails here.
+[tool.mypy]
+python_version = "3.10"
+files = ["reactor_robot"]
+check_untyped_defs = true
+warn_unused_ignores = true
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
