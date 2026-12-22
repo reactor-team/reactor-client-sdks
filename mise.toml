@@ -180,14 +180,14 @@ dir = "sdks/python"
 run = "uv run --group dev --locked mypy"
 
 [tasks."build:wheel"]
-description = "[Build] Build the Python SDK wheel with libreactor_ffi and libreactor_robot bundled"
+description = "[Build] Build the Python SDK wheel with libreactor_ffi bundled"
 dir = "sdks/python"
-# Needs release builds of both C libraries to bundle; without them hatch_build.py
-# falls back to a pure wheel and says so. Override the binaries with
-# REACTOR_FFI_LIB and REACTOR_ROBOT_LIB, or the platform tag with
-# REACTOR_WHEEL_PLATFORM_TAG.
+# Needs a release build of libreactor_ffi to bundle; without one hatch_build.py
+# falls back to a pure wheel and says so. Override the binary with
+# REACTOR_FFI_LIB, or the platform tag with REACTOR_WHEEL_PLATFORM_TAG. The robot
+# SDK's library is not in this wheel: see build:robot-wheel.
 run = [
-    "cargo build -p reactor-ffi -p reactor-robot-lib --release",
+    "cargo build -p reactor-ffi --release",
     "uv build --wheel --out-dir dist",
 ]
 
@@ -196,7 +196,9 @@ description = "[Testing] Python SDK tests via pytest"
 dir = "sdks/python"
 # --locked: resolve strictly from the committed uv.lock, matching MISE_LOCKED=1.
 # Tests needing the compiled dylib skip themselves when it is absent.
-run = "uv run --group dev --locked pytest"
+# --extra robot installs reactor-robot-sdk from this checkout (see
+# [tool.uv.sources]), so test_robot_shim.py imports the real reactor_robot.
+run = "uv run --group dev --extra robot --locked pytest"
 
 [tasks."integration:runtime:start"]
 description = "[Testing] Start the local runtimes the SDK integration suites connect to directly (background; see integration-tests/README.md)"
@@ -219,10 +221,8 @@ run = [
     # this suite is nothing but live-session calls, so it needs a real build
     # rather than skipping quietly. Same command build:wheel uses, and same
     # reasoning as test:js:integration-tests's explicit sequential steps below.
-    # libreactor_robot for reactor_sdk.robot, and the reactor-robot tool with
-    # `export`, which test_episode_results_e2e runs.
-    "cargo build -p reactor-ffi -p reactor-robot-lib --release",
-    "cargo build -p reactor-robot-ffi --release --features export",
+    # The robot SDK's suite is test:robot-python:integration-tests.
+    "cargo build -p reactor-ffi --release",
     # No --reruns here: retrying a transient failure (the live model's shared
     # session-creation quota, its capacity pool, a session/SDP poll timing
     # out) is scripts/retry.sh's job now, wrapping just this line — not a
@@ -233,6 +233,66 @@ run = [
     # Identically for every SDK — see the sdk-from-ffi skill's
     # "Integration-test retries" section before adding a framework-specific
     # retry back.
+    "$REPO_ROOT/scripts/retry.sh uv run --group dev --locked pytest integration-tests/tests -v",
+]
+
+# ── Robot SDK, Python (sdks/robot/python: reactor-robot-sdk, import reactor_robot) ──
+# Its own package, on libreactor_robot; the same patterns as the Python SDK's
+# tasks above.
+
+[tasks."fmt:robot-python"]
+description = "[Format] Format the Robot Python SDK with ruff"
+dir = "sdks/robot/python"
+run = "ruff format ."
+
+[tasks."lint:robot-python"]
+description = "[Quality] Lint + format-check the Robot Python SDK with ruff"
+dir = "sdks/robot/python"
+run = [
+    "ruff check .",
+    "ruff format --check .",
+]
+
+[tasks."lint:robot-python:types"]
+description = "[Quality] Type-check the Robot Python SDK's package with mypy"
+dir = "sdks/robot/python"
+# Its own task, as lint:python:examples is, so the offline pre-commit hook does
+# not run it: `uv run` may download mypy. See [tool.mypy] in pyproject.toml.
+run = "uv run --group dev --locked mypy"
+
+[tasks."build:robot-wheel"]
+description = "[Build] Build the Robot Python SDK wheel with libreactor_robot bundled"
+dir = "sdks/robot/python"
+# Needs a release build of libreactor_robot to bundle; without one
+# hatch_build.py falls back to a pure wheel and says so. Override the binary
+# with REACTOR_ROBOT_LIB, or the platform tag with REACTOR_WHEEL_PLATFORM_TAG.
+run = [
+    "cargo build -p reactor-robot-lib --release",
+    "uv build --wheel --out-dir dist",
+]
+
+[tasks."test:robot-python"]
+description = "[Testing] Robot Python SDK tests via pytest"
+dir = "sdks/robot/python"
+# Against a faked libreactor_robot; the tests that need the real one (and
+# test_two_libraries, libreactor_ffi too) skip without a build.
+run = "uv run --group dev --locked pytest"
+
+[tasks."test:robot-python:integration-tests"]
+description = "[Testing] Robot Python SDK integration tests — real libreactor_robot, real WebRTC, against the robot-echo runtimes (see sdks/robot/python/integration-tests/README.md)"
+dir = "sdks/robot/python"
+# Not a dependency of `test`: it needs the robot-echo runtimes started with
+# `ROBOT_RUNTIMES=... mise run integration:runtime:start` and the
+# REACTOR_ROBOT_*_API_URL variables, as ci.yml's robot-python-integration-tests
+# job sets them, and, for test_two_libraries_e2e, the echo runtime on
+# REACTOR_API_URL (18080, which integration:runtime:start starts by default).
+# Builds what the suite loads and runs: libreactor_robot, libreactor_ffi for
+# the reactor_sdk client of test_two_libraries_e2e, and the reactor-robot tool
+# with `export` (test_episode_results_e2e, test_robot_replay_e2e). Retries as
+# test:python:integration-tests does.
+run = [
+    "cargo build -p reactor-robot-lib -p reactor-ffi --release",
+    "cargo build -p reactor-robot-ffi --release --features export",
     "$REPO_ROOT/scripts/retry.sh uv run --group dev --locked pytest integration-tests/tests -v",
 ]
 
@@ -256,10 +316,10 @@ run = [
 ]
 
 [tasks.test]
-description = "[Testing] Every test suite (Rust + Python + JS + C++ + Swift + Java + Android)"
+description = "[Testing] Every test suite (Rust + Python + Robot Python + JS + C++ + Swift + Java + Android)"
 # test:swift skips itself off a machine with a Swift toolchain rather than
 # failing, so this stays runnable on Linux. See the Swift SDK section below.
-depends = ["test:rust", "test:python", "test:js", "test:cpp", "test:swift", "test:java", "test:android"]
+depends = ["test:rust", "test:python", "test:robot-python", "test:js", "test:cpp", "test:swift", "test:java", "test:android"]
 
 # ── JS SDK ────────────────────────────────────────────────────────────────────
 # Node/npm aren't in [tools] above yet — every task here just shells out to
@@ -375,7 +435,7 @@ description = "[Build] Build libreactor_ffi in release mode (what the C++ SDK li
 run = "cargo build -p reactor-ffi --release"
 
 [tasks."build:robot"]
-description = "[Build] Build libreactor_robot in release mode (what reactor_sdk.robot loads)"
+description = "[Build] Build libreactor_robot in release mode (what reactor_robot loads)"
 # The Robot SDK's C library, apart from libreactor_ffi. Same toolchain needs as
 # `build:ffi`: it links its own copy of libwebrtc.
 run = "cargo build -p reactor-robot-lib --release"
@@ -830,7 +890,7 @@ run = [
 ]
 
 [tasks."lint:abi"]
-description = "[Quality] Verify lib.rs, reactor_ffi.h and _ffi.py declare the same ABI"
+description = "[Quality] Verify the Rust exports, the headers and the two _ffi.py declare the same ABI"
 run = "python3 scripts/check-abi-parity.py"
 
 [tasks."lint:error-codes"]
@@ -881,6 +941,8 @@ depends = [
     "clippy:wasm",
     "lint:python",
     "lint:python:examples",
+    "lint:robot-python",
+    "lint:robot-python:types",
     "lint:js",
     "lint:cpp",
     "lint:swift",

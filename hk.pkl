@@ -29,6 +29,11 @@ hooks {
         check = "mise run lint:python"
         exclusive = true
       }
+      ["robot-python"] {
+        glob = List("sdks/robot/python/**/*.py")
+        check = "mise run lint:robot-python"
+        exclusive = true
+      }
       ["js"] {
         glob = List("*.ts", "*.tsx")
         check = "mise run lint:js"
@@ -53,6 +58,9 @@ hooks {
           "crates/reactor-ffi/src/lib.rs",
           "crates/reactor-ffi/include/*.h",
           "sdks/python/reactor_sdk/_ffi.py",
+          "sdks/robot/python/reactor_robot/_ffi.py",
+          "crates/reactor-robot-ffi/src/**/*.rs",
+          "crates/reactor-robot-ffi/include/*.h",
           "sdks/cpp/**/*.cpp",
           "sdks/cpp/**/*.hpp",
           "sdks/swift/**/*.swift",

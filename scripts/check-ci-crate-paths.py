@@ -62,8 +62,10 @@ CI_FILTERS: dict[str, tuple[list[str] | str, str]] = {
     "wasm": (WASM, EXACT),
     "integration": ([], EXACT),
     "rust": (ALL, EXACT),
-    # reactor_sdk loads libreactor_ffi, and reactor_sdk.robot libreactor_robot.
-    "python": (LIBFFI + LIBROBOT, EXACT),
+    "python": (LIBFFI, EXACT),
+    # reactor_robot loads libreactor_robot; its tests load libreactor_ffi
+    # beside it, to check that the two coexist in one process.
+    "robot_python": (LIBROBOT + LIBFFI, EXACT),
     "js": (WASM, EXACT),
     "cpp": (LIBFFI, EXACT),
     "java": (LIBFFI, EXACT),
@@ -80,10 +82,7 @@ WORKFLOW_PATHS: dict[str, dict[str, tuple[list[str] | str, str]]] = {
     "release-cpp.yml": {"push": (LIBFFI, EXACT), "pull_request": (LIBFFI, SUBSET)},
     "release-swift.yml": {"push": (LIBFFI, EXACT), "pull_request": (LIBFFI, SUBSET)},
     "release-js.yml": {"push": (WASM, EXACT), "pull_request": (WASM, SUBSET)},
-    "release-python.yml": {
-        "push": (LIBFFI + LIBROBOT, EXACT),
-        "pull_request": (LIBFFI + LIBROBOT, SUBSET),
-    },
+    "release-python.yml": {"push": (LIBFFI, EXACT), "pull_request": (LIBFFI, SUBSET)},
     "js-consumer-tests.yml": {"pull_request": (WASM, SUBSET)},
 }
 

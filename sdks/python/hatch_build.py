@@ -1,5 +1,4 @@
-"""Bundle libreactor_ffi and libreactor_robot into the wheel, and tag the wheel
-for its platform.
+"""Bundle libreactor_ffi into the wheel, and tag the wheel for its platform.
 
 The SDK is pure Python — it reaches the native library through ctypes, never
 through a CPython extension — so nothing here compiles anything. What it does is
@@ -18,12 +17,6 @@ Set ``REACTOR_FFI_LIB`` to bundle a specific binary. With nothing set, the build
 looks for a release build in the Cargo workspace and falls back to a pure wheel if
 there is none — which is what keeps ``pip install -e .`` and the test suite working
 in a checkout with no Rust build.
-
-``libreactor_robot``, the library of ``reactor_sdk.robot``, goes into the same
-wheel beside it, found the same way through ``REACTOR_ROBOT_LIB``
-(``cargo build -p reactor-robot-lib --release``). A wheel without it still works
-for everything but ``reactor_sdk.robot``. It is bundled only with
-libreactor_ffi: a pure wheel bundles neither.
 """
 
 from __future__ import annotations
@@ -43,20 +36,9 @@ LIB_NAMES = {
 }
 DEFAULT_LIB_NAME = "libreactor_ffi.so"
 
-#: The same for libreactor_robot. Must match the names `_find_robot_lib` looks for.
-ROBOT_LIB_NAMES = {
-    "darwin": "libreactor_robot.dylib",
-    "win32": "reactor_robot.dll",
-}
-DEFAULT_ROBOT_LIB_NAME = "libreactor_robot.so"
-
 
 def _expected_lib_name() -> str:
     return LIB_NAMES.get(sys.platform, DEFAULT_LIB_NAME)
-
-
-def _expected_robot_lib_name() -> str:
-    return ROBOT_LIB_NAMES.get(sys.platform, DEFAULT_ROBOT_LIB_NAME)
 
 
 def _platform_tag() -> str:
@@ -82,23 +64,14 @@ def _platform_tag() -> str:
 
 def _locate_library(root: Path) -> Path | None:
     """Find the native library to bundle, or None to build a pure wheel."""
-    return _locate(root, "REACTOR_FFI_LIB", _expected_lib_name())
-
-
-def _locate_robot_library(root: Path) -> Path | None:
-    """Find libreactor_robot to bundle, or None to leave it out."""
-    return _locate(root, "REACTOR_ROBOT_LIB", _expected_robot_lib_name())
-
-
-def _locate(root: Path, env: str, name: str) -> Path | None:
-    """The file `env` names, else `name` in the workspace's release build."""
-    override = os.environ.get(env)
+    override = os.environ.get("REACTOR_FFI_LIB")
     if override:
         candidate = Path(override)
         if not candidate.is_file():
-            raise FileNotFoundError(f"{env} points at {candidate}, which does not exist")
+            raise FileNotFoundError(f"REACTOR_FFI_LIB points at {candidate}, which does not exist")
         return candidate
 
+    name = _expected_lib_name()
     # sdks/python -> repo root
     for target_dir in (root.parent.parent / "target" / "release",):
         candidate = target_dir / name
@@ -125,19 +98,6 @@ class BundleNativeLibraryHook(BuildHookInterface):
             return
 
         build_data["force_include"][str(library)] = f"reactor_sdk/{_expected_lib_name()}"
-
-        robot_library = _locate_robot_library(Path(self.root))
-        if robot_library is None:
-            self.app.display_warning(
-                f"{_expected_robot_lib_name()} not found — the wheel has no "
-                "reactor_sdk.robot library. Set REACTOR_ROBOT_LIB at build time, or "
-                "run `cargo build -p reactor-robot-lib --release`, to bundle it."
-            )
-        else:
-            build_data["force_include"][str(robot_library)] = (
-                f"reactor_sdk/{_expected_robot_lib_name()}"
-            )
-            self.app.display_info(f"bundling {robot_library}")
 
         # Not pure_python, because an `any` wheel carrying a macOS dylib would install
         # happily on Linux and fail at the first call.
