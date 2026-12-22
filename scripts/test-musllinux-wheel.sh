@@ -34,9 +34,13 @@ assert lib.reactor_robot_clock_now_us() >= 0
 lib.reactor_robot_free_string(None)
 print(f'{reactor_robot.__version__}: bundled library loads and runs on musl: {library}')
 PY
-    # The operator suite's tests against the real library, and its fakes.
+    # The operator suite's tests against the real library, and its fakes,
+    # plus TestRealLibrary, which calls the bundled library through most of
+    # its bindings. numpy: test_reactor_robot_smoke.py builds frames with it.
+    "$PY" -m pip install --quiet numpy
     "$PY" -m pytest -v -o cache_dir=/tmp/pytest-cache \
-        /io/sdks/robot/python/tests/test_reactor_robot_operator.py
+        /io/sdks/robot/python/tests/test_reactor_robot_operator.py \
+        /io/sdks/robot/python/tests/test_reactor_robot_smoke.py::TestRealLibrary
     exit 0
 fi
 

@@ -141,9 +141,10 @@ jobs:
 
           # A manual run on main with dry_run off releases the version main
           # holds. This is how 0.1.0 is released (see the header), and how a
-          # release whose run failed before it published is done again. The
-          # GitHub release replaces its assets and PyPI skips a version it
-          # has, so a run for a version that is already out changes nothing.
+          # release whose run failed before it published is done again. An
+          # existing GitHub release keeps its tag and its assets, and PyPI
+          # skips a version it has, so a run for a version that is already
+          # out changes nothing. Different wheels need a new version.
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
             && [ "${{ inputs.dry_run }}" = "false" ] \
             && [ "${{ github.ref }}" = "refs/heads/main" ]; then
@@ -386,12 +387,19 @@ jobs:
           else
             PY="$GITHUB_WORKSPACE/smoke/bin/python"
           fi
-          "$PY" -m pip install --quiet pytest pytest-asyncio
+          # numpy: test_reactor_robot_smoke.py builds its frames with it.
+          "$PY" -m pip install --quiet pytest pytest-asyncio numpy
 
           # From the repository root, so `reactor_robot` resolves to the
           # installed package. pytest finds its configuration in
-          # sdks/robot/python/pyproject.toml.
-          "$PY" -m pytest -v sdks/robot/python/tests/test_reactor_robot_operator.py
+          # sdks/robot/python/pyproject.toml. TestRealLibrary calls the
+          # bundled library through most of its bindings (connect, capture,
+          # callbacks, media, episodes, episode runs). macOS and Windows
+          # get no robot-echo integration run, so this is where a ctypes
+          # signature that is wrong on one platform shows.
+          "$PY" -m pytest -v \
+            sdks/robot/python/tests/test_reactor_robot_operator.py \
+            sdks/robot/python/tests/test_reactor_robot_smoke.py::TestRealLibrary
 
       - uses: actions/upload-artifact@v7
         with:
@@ -494,13 +502,21 @@ jobs:
         run: |
           set -euo pipefail
 
+          # A published version is immutable: PyPI never takes its wheels
+          # again, so the GitHub assets and the tag stay as they are too.
+          # Different wheels need a new version.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::notice::Release $TAG exists, replacing its assets"
-            gh release upload "$TAG" dist/* --clobber
+            echo "::notice::Release $TAG already exists; leaving its tag and assets unchanged"
             exit 0
           fi
 
+          # --target: the tag names the commit this run built and tested.
+          # Without it, gh tags the head of the default branch, which can
+          # have moved on while the wheels and the integration tests ran.
+          # The notes leave out `reactor-sdk[robot]` until a reactor-sdk
+          # release declares that extra; add it back then.
           gh release create "$TAG" dist/* \
+            --target "${GITHUB_SHA}" \
             --title "Robot Python SDK ${VERSION}" \
             --notes "$(cat <<EOF
           \`reactor-robot-sdk\` ${VERSION}: platform wheels for the Robot Python SDK
@@ -509,8 +525,6 @@ jobs:
           \`\`\`
           pip install reactor-robot-sdk==${VERSION}
           \`\`\`
-
-          Or, with the Python SDK: \`pip install "reactor-sdk[robot]"\`.
 
           Each wheel bundles \`libreactor_robot\` for its platform, and only that
           library: it does not depend on \`reactor-sdk\` or carry \`libreactor_ffi\`.
