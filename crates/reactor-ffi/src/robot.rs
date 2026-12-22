@@ -57,10 +57,12 @@ use reactor_robot::{
     DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
 };
 
-use crate::callbacks::{CallbackGate, Quiescence};
-use crate::http::ReqwestHttpClient;
-use crate::peer::{self, ReactorWebRtcPeerTransport};
-use crate::{runtime, spawn_tracked, TaskSet};
+use reactor_ffi_support::callbacks::{CallbackGate, Quiescence};
+use reactor_ffi_support::error::{fail, Failure};
+use reactor_ffi_support::http::ReqwestHttpClient;
+use reactor_ffi_support::peer::{self, ReactorWebRtcPeerTransport};
+use reactor_ffi_support::runtime::{runtime, spawn_tracked, TaskSet};
+use reactor_ffi_support::strings::c_string;
 
 mod actions;
 mod run;
@@ -378,22 +380,6 @@ impl Registration {
             drop(robot.set(self.fields.clone()));
         }
     }
-}
-
-/// A status and its message.
-pub(crate) type Failure = (c_int, String);
-
-/// Store `message` in `error_out` when the caller asked for it, and return
-/// `status`.
-pub(crate) unsafe fn fail(error_out: *mut *mut c_char, (status, message): Failure) -> c_int {
-    if !error_out.is_null() {
-        // A message with an interior NUL loses the rest rather than the whole.
-        let message = message.split('\0').next().unwrap_or_default();
-        *error_out = CString::new(message)
-            .map(CString::into_raw)
-            .unwrap_or(std::ptr::null_mut());
-    }
-    status
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> Failure {
@@ -1851,11 +1837,6 @@ pub struct ReactorRobotConnectionEvent {
 /// The callback each step of the connection is handed to.
 pub type ReactorRobotOnConnectionFn =
     unsafe extern "C" fn(*const ReactorRobotConnectionEvent, *mut c_void);
-
-/// `text` as a C string, with any NUL dropped.
-fn c_string(text: &str) -> CString {
-    CString::new(text.replace('\0', "")).unwrap_or_default()
-}
 
 /// Set the callback that plays the policy's actions, one row at a time,
 /// each when it is due on the robot's clock, replacing the one set before.

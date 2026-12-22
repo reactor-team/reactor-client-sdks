@@ -1723,19 +1723,34 @@ name = "reactor-ffi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "env_logger",
  "futures",
  "jni",
  "log",
  "mime_guess",
  "prost",
  "reactor-core",
+ "reactor-ffi-support",
  "reactor-robot",
+ "reactor-webrtc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "reactor-ffi-support"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "env_logger",
+ "futures",
+ "jni",
+ "log",
+ "reactor-core",
  "reactor-webrtc",
  "reqwest",
  "rustls",
  "rustls-webpki",
- "serde",
  "serde_json",
  "tokio",
  "webpki-roots 1.0.10",

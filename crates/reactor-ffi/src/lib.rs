@@ -29,7 +29,7 @@
 //!   binding releases its callback context on — a ctypes trampoline, a
 //!   `cgo.Handle`, a JNI `GlobalRef`. A non-zero return means a callback could not
 //!   be waited for and the context must be kept alive instead. See
-//!   [`callbacks::CallbackGate`].
+//!   [`CallbackGate`].
 //! * **Blocking is tolerated.** Callbacks run on threads dedicated to them, never on
 //!   a libwebrtc media thread or a tokio worker, so a host that takes its time
 //!   delays only its own stream. Three threads, because their backpressure differs:
@@ -39,11 +39,9 @@
 //!   buffer). Media frames are copied out of libwebrtc's buffers to make that
 //!   hand-off possible.
 
-mod audio_input;
-mod callbacks;
-mod http;
+#[cfg(test)]
+mod audio_tests;
 pub mod operator;
-mod peer;
 pub mod robot;
 mod step;
 
@@ -67,17 +65,21 @@ use reactor_core::runtime::TokioPlatform;
 use reactor_core::stage_times::{StageTimes, DELIVERY};
 use reactor_core::state::ReactorStatus;
 use reactor_core::{SharedHttp, SharedPlatform};
+use reactor_ffi_support::audio_input;
+use reactor_ffi_support::callbacks::{CallbackGate, HostSender, HostThread, Overflow, Quiescence};
+use reactor_ffi_support::error::{error_details_ptr, error_json};
+use reactor_ffi_support::http::ReqwestHttpClient;
+use reactor_ffi_support::peer::{self, ReactorWebRtcPeerTransport};
+use reactor_ffi_support::runtime::{runtime, spawn_tracked, TaskSet};
+use reactor_ffi_support::strings::opt_string;
 use reactor_webrtc::AdmMode;
 
-use self::callbacks::{CallbackGate, HostSender, HostThread, Overflow, Quiescence};
-use self::http::ReqwestHttpClient;
 pub use self::operator::{
     reactor_operator_commands, reactor_operator_connect, reactor_operator_destroy,
     reactor_operator_end_episode, reactor_operator_on_episode, reactor_operator_on_frame,
     reactor_operator_send_command, reactor_operator_start_episode, reactor_operator_watch,
     ReactorOperator,
 };
-use self::peer::ReactorWebRtcPeerTransport;
 pub use self::robot::{
     reactor_capture_frame, reactor_capture_free, reactor_capture_state_json,
     reactor_capture_time_us, reactor_episode_run_free, reactor_episode_run_wait,
@@ -116,22 +118,7 @@ pub extern "system" fn JNI_OnLoad(
     _reserved: *mut std::ffi::c_void,
 ) -> jni::sys::jint {
     // SAFETY: `vm` is the process JavaVM the Android runtime passes on load.
-    unsafe { reactor_webrtc::platform::android_init(vm as *mut std::ffi::c_void) };
-    jni::sys::JNI_VERSION_1_6
-}
-
-// ── Global tokio runtime ─────────────────────────────────────────────────────
-
-static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-
-pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
-        let _ = env_logger::builder().try_init();
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build tokio runtime")
-    })
+    unsafe { reactor_ffi_support::platform::android_on_load(vm) }
 }
 
 // ── C types exposed in reactor_ffi.h ─────────────────────────────────────────
@@ -347,34 +334,15 @@ impl HostThreads {
     }
 }
 
-/// Background tasks this handle owns, so `reactor_destroy` can stop them.
-///
-/// Without this the handle leaks: the peer-event pump holds an `Arc<Reactor>`, and
-/// `Reactor` owns the `Dispatcher` whose sender feeds the event pump, so neither
-/// stream ever ends and neither task ever exits. The heartbeat and the client-stats
-/// reporter leak the same way — they stop on a session epoch change, which
-/// destroying a handle does not cause.
-type TaskSet = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
-
 pub struct ReactorHandle {
     reactor: Arc<Reactor>,
     gate: Arc<CallbackGate>,
+    /// Background tasks this handle owns, so `reactor_destroy` can stop them.
+    /// See [`TaskSet`] for why they are tracked.
     tasks: TaskSet,
     /// Owned outright rather than shared, so `reactor_destroy` is what joins these
     /// threads — not whichever tokio task happened to hold the last reference.
     hosts: HostThreads,
-}
-
-/// Spawn a task the handle will stop on destroy.
-///
-/// Finished handles are reaped first: `connect` and `reconnect` each add a
-/// heartbeat and a client-stats reporter, and a long-lived client should not
-/// accumulate them.
-fn spawn_tracked(tasks: &TaskSet, future: impl std::future::Future<Output = ()> + Send + 'static) {
-    let handle = runtime().spawn(future);
-    let mut tasks = tasks.lock().unwrap();
-    tasks.retain(|t| !t.is_finished());
-    tasks.push(handle);
 }
 
 /// Run *body* as one of *handle*'s tasks and resolve *completion* with its
@@ -466,20 +434,6 @@ impl Completion {
             }
         }
     }
-}
-
-/// A last-resort error payload, for the case where serialising the real one fails.
-///
-/// Reaching this means something is very wrong, but a host waiting on a completion
-/// must still be given a well-formed object — dropping the call would leave it
-/// awaiting forever, which is a worse failure than a vague error.
-fn fallback_error_json(message: &str) -> String {
-    serde_json::json!({
-        "code": reactor_core::error::codes::INTERNAL_ERROR,
-        "message": message,
-        "recoverable": false,
-    })
-    .to_string()
 }
 
 // ── extern "C" API ───────────────────────────────────────────────────────────
@@ -892,7 +846,7 @@ pub unsafe extern "C" fn reactor_create(
 /// AEC/NS/AGC), anything else = the default, which is synthetic.
 ///
 /// Nothing opens the microphone unless `1` asks for it. See
-/// [`peer::default_adm_mode`](crate::peer) for why that is the default.
+/// [`peer::default_adm_mode`] for why that is the default.
 ///
 /// # Safety
 ///
@@ -1088,15 +1042,6 @@ impl CreateConfig {
             options.step_timeout =
                 std::time::Duration::try_from_secs_f64(seconds).unwrap_or(std::time::Duration::MAX);
         }
-    }
-}
-
-/// A nullable C string, copied.
-unsafe fn opt_string(s: *const c_char) -> Option<String> {
-    if s.is_null() {
-        None
-    } else {
-        Some(CStr::from_ptr(s).to_string_lossy().into_owned())
     }
 }
 
@@ -2190,22 +2135,6 @@ pub unsafe extern "C" fn reactor_step_frame_encodings(handle: *mut ReactorHandle
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// Serialise a `CoreError` into the JSON payload every completion reports.
-fn error_json(err: &CoreError, operation: &str) -> Option<CString> {
-    let details = err.details(Some(operation));
-    let json =
-        serde_json::to_string(&details).unwrap_or_else(|_| fallback_error_json(&details.message));
-    CString::new(json).ok()
-}
-
-/// [`error_json`] on the heap, for a synchronous caller with no completion
-/// callback to hand it to instead.
-fn error_details_ptr(err: &CoreError, operation: &str) -> *mut c_char {
-    error_json(err, operation)
-        .map(|cs| cs.into_raw())
-        .unwrap_or(std::ptr::null_mut())
-}
-
 /// Current status: `"disconnected"`, `"connecting"`, `"waiting"` or `"ready"`.
 ///
 /// The returned pointer is a static string literal — never null, valid for the
@@ -2658,6 +2587,7 @@ pub unsafe extern "C" fn reactor_clear_step_inputs(handle: *mut ReactorHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reactor_ffi_support::error::fallback_error_json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The binding's mark ends the delivering frame's stage once; a mark with

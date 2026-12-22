@@ -40,16 +40,19 @@ use reactor_robot::{
     JoinedActions, Operator, OperatorConfig, OperatorError,
 };
 
-use crate::callbacks::{CallbackGate, Quiescence};
-use crate::http::ReqwestHttpClient;
-use crate::peer::{self, ReactorWebRtcPeerTransport};
+use reactor_ffi_support::callbacks::{CallbackGate, Quiescence};
+use reactor_ffi_support::error::{fail, Failure};
+use reactor_ffi_support::http::ReqwestHttpClient;
+use reactor_ffi_support::peer::{self, ReactorWebRtcPeerTransport};
+use reactor_ffi_support::runtime::{runtime, spawn_tracked, TaskSet};
+use reactor_ffi_support::strings::c_string;
+
 use crate::robot::{
-    episode_failure, fail, invalid, required_str, stop_tasks, ActionsView, Failure,
-    ReactorRobotActions, StartConfig, REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR,
+    episode_failure, invalid, required_str, stop_tasks, ActionsView, ReactorRobotActions,
+    StartConfig, REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR,
     REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK,
     REACTOR_ROBOT_UNKNOWN_TRACK,
 };
-use crate::{runtime, spawn_tracked, TaskSet};
 
 /// An operator joined to a robot's session.
 pub struct ReactorOperator {
@@ -215,10 +218,6 @@ struct JoinedView {
     tracks: Vec<CString>,
     frames: Vec<ReactorViewFrame>,
     missing: (Vec<CString>, Vec<*const c_char>),
-}
-
-fn c_string(s: &str) -> CString {
-    CString::new(s.replace('\0', "")).unwrap_or_default()
 }
 
 impl JoinedView {

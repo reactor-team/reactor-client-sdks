@@ -175,6 +175,7 @@ jobs:
               - 'scripts/build-swift-xcframework.sh'
               - 'scripts/swift-package-check.sh'
               - 'crates/reactor-ffi/**'
+              - 'crates/reactor-ffi-support/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'

@@ -1,0 +1,62 @@
+[package]
+name        = "reactor-ffi-support"
+description = "Internal helpers shared by the Reactor C libraries: callback threading, HTTP client, WebRTC peer transport, per-library async runtime"
+version.workspace   = true
+edition.workspace   = true
+license.workspace   = true
+repository.workspace = true
+# Internal: linked into the C libraries, never published on its own.
+publish = false
+
+[lib]
+name = "reactor_ffi_support"
+
+[features]
+# Hidden accessors on `ReactorWebRtcPeerTransport`, for the loopback tests of a
+# C library that drive a connection by hand. Turned on only from
+# `[dev-dependencies]`, so no library build has them.
+test-hooks = []
+
+[dependencies]
+reactor-core   = { workspace = true, features = ["tokio-platform"] }
+reactor-webrtc = { workspace = true }
+async-trait    = { workspace = true }
+serde_json     = { workspace = true }
+futures        = { workspace = true }
+log            = { workspace = true }
+env_logger     = { workspace = true }
+tokio          = { workspace = true }
+# Set consumer floors for the TLS verifier and bundled roots.
+rustls         = { workspace = true }
+rustls-webpki  = { workspace = true }
+webpki-roots   = { workspace = true }
+
+# TLS is pure Rust on every platform. Two reasons, and the mobile targets have
+# always had the first one:
+#
+# 1. libwebrtc bundles BoringSSL. Linking OpenSSL beside it puts two forks of the
+#    same library in one process, which is a well-known source of symbol conflicts.
+#    rustls's crypto provider uses prefixed symbols, so it does not collide.
+# 2. Packaging. On Linux, native-tls means OpenSSL, which auditwheel then vendors
+#    into every wheel — shipping a pinned copy of OpenSSL that we would own the
+#    patching of. With rustls there is nothing to vendor.
+#
+# Desktop uses the platform trust store rather than bundled roots, because it is
+# replacing native-tls, which did too: switching to webpki-roots would silently stop
+# trusting enterprise CAs and break anyone behind a MITM proxy.
+#
+# tvOS goes with iOS, and not only for symmetry: rustls-native-certs reads the
+# macOS keychain on macOS and OpenSSL's certificate files on every other Unix,
+# and tvOS has neither. On the desktop arm it would compile, find no roots at
+# runtime, and fail every TLS handshake.
+
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+jni     = "0.21"
+
+# Desktop also gets http2/stream/charset.
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))'.dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "stream", "http2", "charset", "rustls-tls-native-roots"] }

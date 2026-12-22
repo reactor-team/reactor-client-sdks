@@ -1,6 +1,6 @@
 //! Assemble capture PCM into the 10 ms blocks required by WebRTC's ADM.
 
-pub(crate) fn supported_format(sample_rate: u32, channels: u32) -> bool {
+pub fn supported_format(sample_rate: u32, channels: u32) -> bool {
     matches!(
         sample_rate,
         8_000 | 16_000 | 24_000 | 32_000 | 44_100 | 48_000

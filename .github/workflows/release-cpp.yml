@@ -41,6 +41,7 @@ on:
       - "sdks/cpp/CMakeLists.txt"
       - "sdks/cpp/cmake/**"
       - "crates/reactor-ffi/**"
+      - "crates/reactor-ffi-support/**"
       - ".github/workflows/release-cpp.yml"
       - "scripts/build-manylinux-cpp.sh"
 
