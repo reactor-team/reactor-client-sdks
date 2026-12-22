@@ -76,6 +76,7 @@ typedef struct ReactorRobot        ReactorRobot;
 typedef struct ReactorRobotConnect ReactorRobotConnect;
 typedef struct ReactorCapture      ReactorCapture;
 typedef struct ReactorEpisodeRun   ReactorEpisodeRun;
+typedef struct ReactorEpisodesRun  ReactorEpisodesRun;
 typedef struct ReactorRobotSet     ReactorRobotSet;
 
 #define REACTOR_ROBOT_OK               0
@@ -527,6 +528,64 @@ int reactor_episode_run_wait(ReactorEpisodeRun *run, char **result_json_out, cha
 void reactor_episode_run_free(ReactorEpisodeRun *run);
 
 /*
+ * Called before each episode of reactor_robot_episodes_run(), with its index
+ * from 0.  Return 0 to go on; anything else stops the run before that
+ * episode starts.  To say why, store in *error_out a NUL-terminated message
+ * kept readable until the callback returns; it is copied.
+ */
+typedef int (*reactor_robot_before_each_fn)(size_t index, const char **error_out, void *user_data);
+
+/*
+ * Prepare to run count episodes of robot in a row, each started with
+ * start_json (NULL, or a JSON object as reactor_robot_start_episode() reads
+ * it) and run for at most max_steps steps when it is 0 or more, or with no
+ * limit of the robot's own when it is negative.  Stores the run in *run_out;
+ * nothing is sent until reactor_episodes_run_wait().  The run holds the
+ * robot on its own, as a ReactorEpisodeRun does; release it with
+ * reactor_episodes_run_free(); it may outlive the robot.
+ *
+ * before_each, when not NULL, is called with user_data and the index of each
+ * episode before it starts, to set the scene: on the thread that waits, so
+ * the episode starts once it returns, and outside any lock or task of this
+ * library, so it may call this library's blocking functions on the robot.
+ * It runs only while the robot's callbacks may: never once
+ * reactor_robot_destroy() began, which waits for one in flight.  It and
+ * user_data must stay callable until reactor_episodes_run_wait() returns.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or run_out, or a
+ * start_json that does not parse; *run_out is then untouched.
+ */
+int reactor_robot_episodes_run(
+    ReactorRobot                 *robot,
+    const char                   *start_json,
+    size_t                        count,
+    int64_t                       max_steps,
+    reactor_robot_before_each_fn  before_each,
+    void                         *user_data,
+    ReactorEpisodesRun          **run_out,
+    char                        **error_out
+);
+
+/*
+ * Run the episodes in a row, and store how each turned out in
+ * *results_json_out, a JSON array to release with reactor_robot_free_string():
+ * one object per episode, in order, as reactor_episode_run_wait() reports
+ * one.  Before each, before_each is called; the episode then starts and runs
+ * as reactor_episode_run_wait() runs it.  The first error stops the run: the
+ * episodes after it are not run, and one whose before_each stopped the run
+ * is never started.
+ * REACTOR_ROBOT_CANCELLED when before_each returned anything but 0 (the
+ * message names the episode and holds before_each's own, if any);
+ * REACTOR_ROBOT_NOT_CONNECTED when the robot was destroyed before an
+ * episode's before_each; otherwise as reactor_robot_start_episode() and
+ * reactor_episode_run_wait().  *results_json_out is untouched on error.
+ * Do not call from inside a callback of this library.
+ */
+int reactor_episodes_run_wait(ReactorEpisodesRun *run, char **results_json_out, char **error_out);
+
+/* Release a run of episodes.  NULL is accepted. */
+void reactor_episodes_run_free(ReactorEpisodesRun *run);
+
+/*
  * Store in *steps_json_out the steps of episode episode_id the model still
  * keeps, read from the step results of the newest session robot connected
  * to: a JSON array, in order, of each step's step.json with its "number" in
@@ -875,8 +934,141 @@ int reactor_operator_commands(ReactorOperator *op, char **commands_json_out, cha
 int reactor_operator_send_command(ReactorOperator *op, const char *command, const char *data_json, char **reply_json_out, char **error_out);
 
 /*
+ * The episodes that start from the moment a stream is made, each with its
+ * actions, for the host to pull.
+ *
+ *   - An episode is handed over when its start arrives: only the starts
+ *     heard after the stream was made.
+ *   - The actions of the episode running go to it, in the order they
+ *     arrived.  Actions of an episode whose start the stream did not hear
+ *     (one that ran when it was made) are left out; so are actions of the
+ *     episode that arrive after its end.
+ *   - Each episode holds up to maxsize actions not taken yet, and drops the
+ *     oldest when one more arrives.
+ *   - The stream holds up to maxsize episodes not taken yet.  When one more
+ *     starts, the oldest episode not taken yet is discarded, with its
+ *     actions.  Only the newest episode can still be running, so a discarded
+ *     episode has always closed: at its end, or at the next start.  The
+ *     episode running and the episodes already taken are never discarded.
+ *   - An episode closes at its end, with how it ended; at the next start,
+ *     with no end; or when the stream closes or the operator is destroyed,
+ *     with no end.  Closing the stream detaches it.
+ *
+ * The stream is fed on the thread of the actions callback, from the queue
+ * that hands that callback the actions and the episode callback the
+ * boundaries, in the order the model sent them, whether those callbacks are
+ * set or not.  Nothing waits on a clock.
+ */
+typedef struct ReactorOperatorEpisodes ReactorOperatorEpisodes;
+typedef struct ReactorOperatorEpisode  ReactorOperatorEpisode;
+
+/*
+ * Something changed that a take on the stream, or on one of its episodes,
+ * may give: an episode handed over, actions for one, an episode closed, the
+ * stream closed.  Runs on the thread of the actions callback, or on the
+ * thread that closes, with no lock held; must return quickly, may be called
+ * with nothing new to take, and may take with a timeout of 0, never more.
+ */
+typedef void (*reactor_operator_episodes_ready_fn)(void *user_data);
+
+/*
+ * Start a stream of the episodes that start from now on, and store it in
+ * *episodes_out; release it with reactor_operator_episodes_free(); it may
+ * outlive the operator.  ready, when not NULL, is called with user_data as
+ * reactor_operator_episodes_ready_fn says; it and user_data stay callable
+ * until reactor_operator_episodes_free() returns 0.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL op or episodes_out, or a maxsize
+ * of 0; *episodes_out is then untouched.
+ */
+int reactor_operator_episodes(
+    ReactorOperator                     *op,
+    size_t                               maxsize,
+    reactor_operator_episodes_ready_fn   ready,
+    void                                *user_data,
+    ReactorOperatorEpisodes            **episodes_out,
+    char                               **error_out
+);
+
+/*
+ * Take the oldest episode handed over and not taken yet, waiting up to
+ * timeout_ms milliseconds (negative: for as long as it takes; 0: only look).
+ * On REACTOR_ROBOT_OK, stores the episode in *episode_out (release with
+ * reactor_operator_episode_free()) and, when started_json_out is not NULL,
+ * its start there, as reactor_operator_on_episode() hands one over (release
+ * with reactor_robot_free_string()); or NULL in both once the stream closed
+ * and every episode was taken: nothing more will come.
+ * REACTOR_ROBOT_PENDING when the wait ended at its timeout; nothing stored.
+ * With a timeout other than 0, do not call from inside a callback of this
+ * library.
+ */
+int reactor_operator_episodes_next(
+    ReactorOperatorEpisodes  *episodes,
+    int64_t                   timeout_ms,
+    ReactorOperatorEpisode  **episode_out,
+    char                    **started_json_out,
+    char                    **error_out
+);
+
+/*
+ * Stop receiving episodes: the stream detaches, the episodes not taken yet
+ * are dropped, and the episode running closes with no end; the actions it
+ * holds can still be taken.  The ready callback is called once more, by the
+ * first close only: closing a closed stream calls it no more, so a ready
+ * callback may close its own stream.  Idempotent; NULL is accepted.
+ */
+void reactor_operator_episodes_close(ReactorOperatorEpisodes *episodes);
+
+/*
+ * Close the stream, as reactor_operator_episodes_close() does, and release
+ * it.  Episodes taken from it stay valid and must still be freed.
+ * 0: the ready callback is not running and will never start, so release its
+ * context.  -1: it is still running (wedged, or this was called from inside
+ * it); keep the context alive.  The ready callback is never called again
+ * once this is called, not even from its own close, so a ready callback may
+ * free its own stream; that call returns -1.  NULL returns 0.
+ */
+int reactor_operator_episodes_free(ReactorOperatorEpisodes *episodes);
+
+/*
+ * Take the oldest actions of the episode not taken yet, waiting up to
+ * timeout_ms milliseconds (negative: for as long as it takes; 0: only look).
+ * On REACTOR_ROBOT_OK, stores in *actions_out the actions, joined as the
+ * actions callback hands them over, and valid until released with
+ * reactor_operator_actions_free(); or NULL once the episode closed and every
+ * actions it held was taken: nothing more will come.
+ * REACTOR_ROBOT_PENDING when the wait ended at its timeout; nothing stored.
+ * With a timeout other than 0, do not call from inside a callback of this
+ * library.
+ */
+int reactor_operator_episode_next(
+    ReactorOperatorEpisode   *episode,
+    int64_t                   timeout_ms,
+    ReactorOperatorActions  **actions_out,
+    char                    **error_out
+);
+
+/* Release actions reactor_operator_episode_next() handed out.  NULL is
+ * accepted. */
+void reactor_operator_actions_free(ReactorOperatorActions *actions);
+
+/*
+ * Store in *ended_json_out how the episode ended, as
+ * reactor_operator_on_episode() hands an end over (release with
+ * reactor_robot_free_string()); or NULL until the model announced its end,
+ * and for good when the stream or the operator closed, or the next episode
+ * started, before its end was heard.
+ */
+int reactor_operator_episode_ended(ReactorOperatorEpisode *episode, char **ended_json_out, char **error_out);
+
+/* Release an episode; actions taken from it stay valid until released.
+ * NULL is accepted. */
+void reactor_operator_episode_free(ReactorOperatorEpisode *episode);
+
+/*
  * Leave the session and release an operator; the session goes on.  Blocks
- * while a callback in flight returns, then while the operator leaves.
+ * while a callback in flight returns, then while the operator leaves.  Every
+ * episode stream ends, its episode running closed with no end; the streams
+ * and their episodes stay valid and must still be freed.
  * 0: no callback runs or will start, so release your callback context.
  * -1: a callback is still running (wedged, or this was called from inside
  * it); keep the context alive.  NULL returns 0.

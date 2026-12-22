@@ -21,6 +21,10 @@
 //! episode with [`reactor_operator_start_episode`], and end the one running,
 //! with how it turned out, with [`reactor_operator_end_episode`].
 //!
+//! [`reactor_operator_episodes`] starts a stream of the episodes that start
+//! from then on, each with its actions, which the host pulls with
+//! [`reactor_operator_episodes_next`] and [`reactor_operator_episode_next`].
+//!
 //! An operator sends the model's other commands with
 //! [`reactor_operator_send_command`]: only those the model's `joined` lists
 //! for its role, which [`reactor_operator_commands`] returns.
@@ -52,6 +56,15 @@ use crate::robot::{
     StartConfig, REACTOR_ROBOT_COMMAND_NOT_ALLOWED, REACTOR_ROBOT_CORE_ERROR,
     REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK,
     REACTOR_ROBOT_UNKNOWN_TRACK,
+};
+
+mod episodes;
+
+pub use episodes::{
+    reactor_operator_actions_free, reactor_operator_episode_ended, reactor_operator_episode_free,
+    reactor_operator_episode_next, reactor_operator_episodes, reactor_operator_episodes_close,
+    reactor_operator_episodes_free, reactor_operator_episodes_next, ReactorOperatorEpisode,
+    ReactorOperatorEpisodes, ReactorOperatorEpisodesReadyFn,
 };
 
 /// An operator joined to a robot's session.
@@ -887,7 +900,9 @@ pub unsafe extern "C" fn reactor_operator_send_command(
 }
 
 /// Leave the session and release an operator, and with it the right to call
-/// back into the host. The session goes on.
+/// back into the host. The session goes on. Every stream of
+/// [`reactor_operator_episodes`] ends, its episode running closed with no
+/// end; the streams and their episodes stay valid and must still be freed.
 ///
 /// Returns 0 when no callback is running and none will start: only then may
 /// the host release what its callback pointers refer to. Returns -1 when a
@@ -912,6 +927,9 @@ pub unsafe extern "C" fn reactor_operator_destroy(operator: *mut ReactorOperator
     // The gate first: after this no callback starts, and those running are done
     // or given up on.
     let quiescence = operator.gate.retire();
+    // Every episode stream ends: the episode running in each closes with no
+    // end. Their ready callbacks have gates of their own.
+    operator.operator.close_episodes();
     runtime().block_on(operator.operator.disconnect());
     stop_tasks(&operator.tasks);
     drop(operator);

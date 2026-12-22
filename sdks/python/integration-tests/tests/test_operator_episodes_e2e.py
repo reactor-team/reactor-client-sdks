@@ -213,3 +213,69 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
     ), "the robot hears the operator's start before any chunk of that episode"
     assert robot_actions, "the robot got the chunks of its episodes"
     assert {a.episode_id for a in robot_actions} <= {first.id, second.id}
+
+
+async def test_run_episodes_runs_each_in_the_library_and_stops_at_the_first_error() -> None:
+    """`Robot.run_episodes` runs its loop in libreactor_robot: `before_each`
+    runs on the caller's thread before each episode, may call the robot's
+    own blocking functions, and what it raises stops the loop."""
+    await pace_session_create(ROBOT_EPISODES_API_URL)
+    robot = await Robot(
+        MODEL_NAME, API_KEY, api_url=ROBOT_EPISODES_API_URL, local=ROBOT_LOCAL, cameras=[CAMERA]
+    ).connect()
+    robot.on_actions(lambda _a: None)
+    scenes: list[int] = []
+
+    def before_each(index: int) -> None:
+        # A blocking call of the library from inside its own loop: episode
+        # 1_000_000 never ran, so nothing is sent.
+        assert robot.end_episode(1_000_000) is False
+        scenes.append(index)
+
+    def stop_at_one(index: int) -> None:
+        scenes.append(index)
+        if index == 1:
+            raise LookupError("the cube fell off the table")
+
+    try:
+
+        async def stream() -> None:
+            seq = 0
+            while True:
+                with robot.capture() as cap:
+                    cap.frame(CAMERA, _frame(seq), width=WIDTH, height=HEIGHT)
+                    cap.state({"seq": seq})
+                    robot.send(cap)
+                seq += 1
+                await asyncio.sleep(1 / HZ)
+
+        streamer = asyncio.create_task(stream())
+        try:
+            results = await asyncio.wait_for(
+                asyncio.to_thread(
+                    robot.run_episodes, "pick the cube", 2, before_each, WANTED_ACTIONS
+                ),
+                timeout=TIMEOUT_S,
+            )
+            assert scenes == [0, 1]
+            assert [r.episode.task for r in results] == ["pick the cube"] * 2
+            assert results[1].episode.id > results[0].episode.id
+            assert all(r.reached_max_steps for r in results), results
+            assert all(r.steps >= WANTED_ACTIONS for r in results), results
+
+            scenes.clear()
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(robot.run_episodes, None, 3, stop_at_one, WANTED_ACTIONS),
+                    timeout=TIMEOUT_S,
+                )
+            except LookupError as error:
+                assert "fell off" in str(error)
+            else:
+                raise AssertionError("before_each's error stops run_episodes")
+            assert scenes == [0, 1], "no episode after the error is set up"
+        finally:
+            streamer.cancel()
+            await asyncio.gather(streamer, return_exceptions=True)
+    finally:
+        await asyncio.to_thread(robot.close)

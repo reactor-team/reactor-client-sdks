@@ -11,7 +11,9 @@ The tests at the end run against the real library and skip without a build.
 from __future__ import annotations
 
 import asyncio
+import collections
 import ctypes
+import gc
 import json
 import threading
 from pathlib import Path
@@ -72,6 +74,16 @@ class FakeOperatorLib:
             "get_robot_status": {"type": "robot_status", "data": {"connections": 2}}
         }
         self.command_status = _ffi.ROBOT_OK
+        # The episode streams, by handle, and their episodes.
+        self.streams: dict[int, FakeStream] = {}
+        self.episodes: dict[int, FakeEpisode] = {}
+        self.stream_maxsize: int | None = None
+        self.stream_free_status = 0
+        self.freed_streams: list[int] = []
+        self.freed_episodes: list[int] = []
+        self.freed_actions = 0
+        self._kept_actions: dict[int, Any] = {}
+        self._next_id = 1000
 
     def deliver(
         self, step: int, frames: dict[str, bytes], missing: list[str], episode_id: int = 0
@@ -79,6 +91,17 @@ class FakeOperatorLib:
         """Hand the operator's callback the actions of `step`, joined to
         `frames` (camera to pixels) and naming `missing`, as the library's
         thread does: on another thread, with every pointer borrowed."""
+        raw, keep = self._joined(step, frames, missing, episode_id)
+        thread = threading.Thread(target=self.on_actions, args=(ctypes.pointer(raw), None))
+        thread.start()
+        thread.join()
+        del keep
+
+    def _joined(
+        self, step: int, frames: dict[str, bytes], missing: list[str], episode_id: int
+    ) -> tuple[_ffi.ReactorOperatorActions, list[Any]]:
+        """The native joined actions of `step`, and what its pointers point
+        into."""
         stamp = 1_000_000 + 33_000 * step
         chunk = (ctypes.c_double * 2)(float(step), 0.5)
         names = (ctypes.c_char_p * 2)(b"j0", b"j1")
@@ -110,10 +133,8 @@ class FakeOperatorLib:
             missing=native_missing if missing else None,
             missing_count=len(missing),
         )
-        thread = threading.Thread(target=self.on_actions, args=(ctypes.pointer(raw), None))
-        thread.start()
-        thread.join()
-        del keep
+        keep += [native_frames, native_missing]
+        return raw, keep
 
     def frame(self, track: str, data: bytes, stamp: int) -> None:
         """Hand the operator's frame callback a frame of `track`, as the
@@ -259,7 +280,148 @@ class FakeOperatorLib:
 
     def reactor_operator_destroy(self, operator: Any) -> int:
         self.destroyed.append(_value(operator))
+        # As the library does: every episode stream ends.
+        for stream in self.streams.values():
+            self._close_stream(stream, drop_waiting=False)
         return self.destroy_status
+
+    # -- the episode stream: the library's, so the fake only plays back what
+    # a test hands it, already grouped, and calls the ready callback as the
+    # library's thread does.
+
+    def reactor_operator_episodes(
+        self, operator: Any, maxsize: Any, ready: Any, user_data: Any, out: Any, error_out: Any
+    ) -> int:
+        assert _value(operator) == 7
+        self.stream_maxsize = _value(maxsize)
+        self._next_id += 1
+        self.streams[self._next_id] = FakeStream(ready)
+        out._obj.value = self._next_id
+        return _ffi.ROBOT_OK
+
+    def reactor_operator_episodes_next(
+        self, episodes: Any, timeout_ms: Any, episode_out: Any, started_out: Any, error_out: Any
+    ) -> int:
+        assert _value(timeout_ms) == 0, "the binding never blocks the event loop"
+        stream = self.streams[_value(episodes)]
+        if stream.waiting:
+            handle = stream.waiting.popleft()
+            episode_out._obj.value = handle
+            self._string(started_out, json.dumps(self.episodes[handle].started).encode())
+            return _ffi.ROBOT_OK
+        if stream.closed:
+            episode_out._obj.value = None
+            started_out._obj.value = None
+            return _ffi.ROBOT_OK
+        self.error_message = b"no episode yet"
+        return self._fail(error_out, _ffi.ROBOT_PENDING)
+
+    def reactor_operator_episodes_close(self, episodes: Any) -> None:
+        self._close_stream(self.streams[_value(episodes)], drop_waiting=True)
+
+    def reactor_operator_episodes_free(self, episodes: Any) -> int:
+        self.freed_streams.append(_value(episodes))
+        self._close_stream(self.streams[_value(episodes)], drop_waiting=True)
+        return self.stream_free_status
+
+    def reactor_operator_episode_next(
+        self, episode: Any, timeout_ms: Any, actions_out: Any, error_out: Any
+    ) -> int:
+        assert _value(timeout_ms) == 0, "the binding never blocks the event loop"
+        held = self.episodes[_value(episode)]
+        if held.actions:
+            step = held.actions.popleft()
+            raw, keep = self._joined(step, {"scene": b"\x01" * 4}, [], held.started["episode_id"])
+            self._kept_actions[ctypes.addressof(raw)] = (raw, keep)
+            actions_out._obj.contents = raw
+            return _ffi.ROBOT_OK
+        if held.closed:
+            return _ffi.ROBOT_OK  # actions_out stays NULL
+        self.error_message = b"no actions yet"
+        return self._fail(error_out, _ffi.ROBOT_PENDING)
+
+    def reactor_operator_actions_free(self, actions: Any) -> None:
+        address = ctypes.addressof(actions.contents)
+        assert address in self._kept_actions, "only actions the library handed out are freed"
+        del self._kept_actions[address]
+        self.freed_actions += 1
+
+    def reactor_operator_episode_ended(self, episode: Any, out: Any, error_out: Any) -> int:
+        held = self.episodes[_value(episode)]
+        if held.ended is None:
+            out._obj.value = None
+        else:
+            self._string(out, json.dumps(held.ended).encode())
+        return _ffi.ROBOT_OK
+
+    def reactor_operator_episode_free(self, episode: Any) -> None:
+        self.freed_episodes.append(_value(episode))
+
+    def _close_stream(self, stream: FakeStream, drop_waiting: bool) -> None:
+        if drop_waiting:
+            stream.waiting.clear()
+        for handle in stream.handles:
+            self.episodes[handle].closed = True
+        stream.closed = True
+        self._wake(stream)
+
+    def _wake(self, stream: FakeStream) -> None:
+        # The library calls the ready callback on its own thread.
+        thread = threading.Thread(target=stream.ready, args=(None,))
+        thread.start()
+        thread.join()
+
+    def start(self, episode_id: int, task: str | None = None) -> None:
+        """Hand every open stream the start of episode `episode_id`."""
+        for stream in self.streams.values():
+            if stream.closed:
+                continue
+            self._next_id += 1
+            self.episodes[self._next_id] = FakeEpisode(self.started_json(episode_id, task))
+            stream.handles.append(self._next_id)
+            stream.waiting.append(self._next_id)
+            self._wake(stream)
+
+    def give(self, episode_id: int, *steps: int) -> None:
+        """Give episode `episode_id` of every stream the actions of `steps`."""
+        for stream in self.streams.values():
+            for handle in stream.handles:
+                held = self.episodes[handle]
+                if held.started["episode_id"] == episode_id and not held.closed:
+                    held.actions.extend(steps)
+                    self._wake(stream)
+
+    def finish(self, episode_id: int, result: str | None = None) -> None:
+        """Close episode `episode_id` of every stream: with its end when
+        `result` is given, else with none."""
+        for stream in self.streams.values():
+            for handle in stream.handles:
+                held = self.episodes[handle]
+                if held.started["episode_id"] == episode_id and not held.closed:
+                    held.closed = True
+                    if result is not None:
+                        held.ended = self.ended_json(episode_id, result)
+                    self._wake(stream)
+
+
+class FakeStream:
+    """An episode stream of the fake: its ready callback, and its episodes."""
+
+    def __init__(self, ready: Any) -> None:
+        self.ready = ready
+        self.handles: list[int] = []
+        self.waiting: collections.deque[int] = collections.deque()
+        self.closed = False
+
+
+class FakeEpisode:
+    """An episode of a fake stream: its start, its actions, how it ended."""
+
+    def __init__(self, started: dict[str, Any]) -> None:
+        self.started = started
+        self.actions: collections.deque[int] = collections.deque()
+        self.ended: dict[str, Any] | None = None
+        self.closed = False
 
 
 @pytest.fixture
@@ -817,19 +979,14 @@ class TestEpisodes:
     ) -> None:
         async def run() -> list[tuple[int, list[int], str | None]]:
             stream = operator.episodes()
-            # One of an episode that ran before: left out.
-            await asyncio.to_thread(lib.deliver, 0, {}, [], 1)
-            await asyncio.to_thread(lib.boundary, lib.started_json(2))
-            for step in (1, 2):
-                await asyncio.to_thread(lib.deliver, step, {}, [], 2)
-            await asyncio.to_thread(lib.boundary, lib.ended_json(2, "success"))
-            # A third episode whose end the operator never hears: the next
-            # start ends it without a result.
-            await asyncio.to_thread(lib.boundary, lib.started_json(3))
-            await asyncio.to_thread(lib.deliver, 3, {}, [], 3)
-            await asyncio.to_thread(lib.boundary, lib.started_json(4))
-            await asyncio.to_thread(lib.deliver, 4, {}, [], 4)
-            await asyncio.sleep(0)
+            lib.start(2, task="pick the cube")
+            lib.give(2, 1, 2)
+            lib.finish(2, "success")
+            lib.start(3)
+            lib.give(3, 3)
+            lib.finish(3)  # the next start closed it, with no end
+            lib.start(4)
+            lib.give(4, 4)
             operator.close()
             got = []
             async for ep in stream:
@@ -839,6 +996,55 @@ class TestEpisodes:
             return got
 
         assert asyncio.run(run()) == [(2, [1, 2], "success"), (3, [3], None), (4, [4], None)]
+        assert lib.stream_maxsize == 64
+        assert lib.freed_actions == 4
+        assert lib._kept_actions == {}
+
+    def test_each_episode_carries_its_start_and_its_actions_their_frames(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        async def run() -> tuple[OperatorEpisode, OperatorActions]:
+            stream = operator.episodes(maxsize=5)
+            lib.start(1, task="pick the cube")
+            lib.give(1, 7)
+            ep = await anext(stream)
+            return ep, await anext(ep)
+
+        ep, actions = asyncio.run(run())
+        assert lib.stream_maxsize == 5
+        assert ep.episode == Episode(id=1, task="pick the cube", seed=None, metadata={})
+        assert ep.ended is None
+        assert (actions.step, actions.episode_id) == (7, 1)
+        assert actions.frames["scene"].data == b"\x01" * 4
+
+    def test_a_take_waiting_on_the_loop_wakes_when_the_library_says_so(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        async def run() -> list[tuple[int, list[int], str | None]]:
+            stream = operator.episodes()
+
+            async def consume() -> list[tuple[int, list[int], str | None]]:
+                got = []
+                async for ep in stream:
+                    steps = [a.step async for a in ep]
+                    got.append((ep.episode.id, steps, ep.ended.result if ep.ended else None))
+                return got
+
+            consumer = asyncio.ensure_future(consume())
+            # Everything arrives while the consumer waits, from the library's
+            # thread; nothing waits on a clock.
+            for feed in (
+                lambda: lib.start(1),
+                lambda: lib.give(1, 0),
+                lambda: lib.give(1, 1),
+                lambda: lib.finish(1, "failure"),
+                operator.close,
+            ):
+                await asyncio.sleep(0)
+                await asyncio.to_thread(feed)
+            return await asyncio.wait_for(consumer, timeout=5)
+
+        assert asyncio.run(run()) == [(1, [0, 1], "failure")]
 
     def test_a_close_ends_every_episode_not_yet_taken_and_keeps_the_end_announced(
         self, lib: FakeOperatorLib, operator: Operator
@@ -846,16 +1052,13 @@ class TestEpisodes:
         async def run() -> list[tuple[int, list[int], str | None]]:
             stream = operator.episodes()
             # A whole episode, start to end, before anything takes it.
-            await asyncio.to_thread(lib.boundary, lib.started_json(1))
-            for step in (0, 1):
-                await asyncio.to_thread(lib.deliver, step, {}, [], 1)
-            await asyncio.to_thread(lib.boundary, lib.ended_json(1, "success"))
+            lib.start(1)
+            lib.give(1, 0, 1)
+            lib.finish(1, "success")
             # And one still running when the operator closes.
-            await asyncio.to_thread(lib.boundary, lib.started_json(2))
-            await asyncio.to_thread(lib.deliver, 2, {}, [], 2)
-            await asyncio.sleep(0)
+            lib.start(2)
+            lib.give(2, 2)
             operator.close()
-            await asyncio.sleep(0)
 
             async def drain() -> list[tuple[int, list[int], str | None]]:
                 got = []
@@ -879,15 +1082,69 @@ class TestEpisodes:
                 operator.episodes(maxsize=0)
 
             asyncio.run(bad())
+        assert lib.streams == {}, "nothing reached the library"
 
         async def run() -> list[OperatorEpisode]:
             stream = operator.episodes()
             await stream.aclose()
-            await asyncio.to_thread(lib.boundary, lib.started_json(1))
-            await asyncio.sleep(0)
+            lib.start(1)
             return [ep async for ep in stream]
 
         assert asyncio.run(run()) == []
+        assert len(lib.freed_streams) == 1
+
+    def test_an_episode_and_its_stream_are_released_once_dropped(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        async def run() -> None:
+            stream = operator.episodes()
+            lib.start(1)
+            ep = await anext(stream)
+            del stream
+            gc.collect()
+            # The episode keeps its stream, and its wake-ups.
+            assert lib.freed_streams == []
+            del ep
+            gc.collect()
+
+        asyncio.run(run())
+        assert len(lib.freed_episodes) == 1
+        assert len(lib.freed_streams) == 1
+
+    def test_a_closed_operator_gives_an_ended_stream(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        operator.close()
+
+        async def run() -> list[OperatorEpisode]:
+            return [ep async for ep in operator.episodes()]
+
+        assert asyncio.run(run()) == []
+        assert lib.streams == {}
+
+    def test_a_library_without_the_episode_stream_is_refused(
+        self, operator: Operator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_ffi, "has_operator_episode_streams", lambda _lib: False)
+
+        async def run() -> None:
+            operator.episodes()
+
+        with pytest.raises(RuntimeError, match="no operator episode functions"):
+            asyncio.run(run())
+
+    def test_a_stream_freed_while_its_ready_callback_runs_keeps_it_alive(
+        self, lib: FakeOperatorLib, operator: Operator
+    ) -> None:
+        lib.stream_free_status = -1
+
+        async def run() -> Any:
+            stream = operator.episodes()
+            await stream.aclose()
+            return stream._trampoline
+
+        trampoline = asyncio.run(run())
+        assert trampoline in reactor_sdk.robot._robot._WEDGED
 
     def test_a_close_with_a_delivery_still_running_keeps_the_episode_callback_alive(
         self, lib: FakeOperatorLib, operator: Operator
@@ -922,6 +1179,34 @@ class TestRealLibrary:
         assert _ffi.has_operator_episodes(_ffi.get_robot_lib())
         assert _ffi.has_operator_commands(_ffi.get_robot_lib())
         assert _ffi.has_operator_frames(_ffi.get_robot_lib())
+
+    def test_the_episode_stream_refuses_null_handles(self) -> None:
+        lib = _ffi.get_robot_lib()
+        assert _ffi.has_operator_episode_streams(lib)
+        error = ctypes.c_void_p()
+        episodes = ctypes.c_void_p()
+        status = lib.reactor_operator_episodes(
+            None, 1, None, None, ctypes.byref(episodes), ctypes.byref(error)
+        )
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_sdk.robot._errors._check(lib, status, error)
+        assert episodes.value is None
+        episode, started = ctypes.c_void_p(), ctypes.c_void_p()
+        status = lib.reactor_operator_episodes_next(
+            None, 0, ctypes.byref(episode), ctypes.byref(started), ctypes.byref(error)
+        )
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_sdk.robot._errors._check(lib, status, error)
+        actions = ctypes.POINTER(_ffi.ReactorOperatorActions)()
+        status = lib.reactor_operator_episode_next(
+            None, 0, ctypes.byref(actions), ctypes.byref(error)
+        )
+        with pytest.raises(InvalidArgumentError, match="null"):
+            reactor_sdk.robot._errors._check(lib, status, error)
+        lib.reactor_operator_episodes_close(None)
+        assert lib.reactor_operator_episodes_free(None) == 0
+        lib.reactor_operator_episode_free(None)
+        lib.reactor_operator_actions_free(None)
 
     def test_an_end_with_an_unknown_result_is_an_invalid_argument(self) -> None:
         lib = _ffi.get_robot_lib()

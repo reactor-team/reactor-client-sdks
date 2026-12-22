@@ -108,6 +108,8 @@ class FakeRobotLib:
         self.runs: dict[int, tuple[int, int]] = {}
         self.freed_runs: list[int] = []
         self.on_wait: Any = None
+        self.episodes_runs: dict[int, tuple[bytes | None, int, int, Any]] = {}
+        self.freed_episodes_runs: list[int] = []
         self.results_status = _ffi.ROBOT_OK
         self.recorded: list[tuple[int, str]] = []
         # What reactor_robot_executed answers: the step reported, or a failure.
@@ -311,6 +313,53 @@ class FakeRobotLib:
     def reactor_episode_run_free(self, run: Any) -> None:
         self.freed_runs.append(_value(run))
         del self.runs[_value(run)]
+
+    def reactor_robot_episodes_run(
+        self, robot, start_json, count, max_steps, before_each, user_data, run_out, error_out
+    ) -> int:
+        assert _value(robot) == 42
+        self._next += 1
+        self.episodes_runs[self._next] = (
+            start_json,
+            _value(count),
+            _value(max_steps),
+            before_each,
+        )
+        run_out._obj.value = self._next
+        return _ffi.ROBOT_OK
+
+    def reactor_episodes_run_wait(self, run, results_out, error_out) -> int:
+        """The library's loop: before_each, then each episode started and
+        run, through the fake's own entry points; the first error stops it."""
+        start_json, count, max_steps, before_each = self.episodes_runs[_value(run)]
+        results = []
+        for index in range(count):
+            if before_each:
+                message = ctypes.c_void_p()
+                if before_each(index, ctypes.pointer(message), None) != 0:
+                    self.error_message = f"before_each({index}) stopped the run".encode()
+                    return self._fail(error_out, _ffi.ROBOT_CANCELLED)
+            episode_id = ctypes.c_uint64()
+            status = self.reactor_robot_start_episode(
+                42, start_json, ctypes.byref(episode_id), error_out
+            )
+            if status != _ffi.ROBOT_OK:
+                return status
+            one = self.reactor_robot_episode_run(42, episode_id, max_steps)
+            result = ctypes.c_void_p()
+            try:
+                status = self.reactor_episode_run_wait(one, ctypes.byref(result), error_out)
+            finally:
+                self.reactor_episode_run_free(one)
+            if status != _ffi.ROBOT_OK:
+                return status
+            results.append(json.loads(ctypes.string_at(result.value)))
+        self._json_out(results_out, results)
+        return _ffi.ROBOT_OK
+
+    def reactor_episodes_run_free(self, run: Any) -> None:
+        self.freed_episodes_runs.append(_value(run))
+        del self.episodes_runs[_value(run)]
 
     # -- step results --------------------------------------------------------
 

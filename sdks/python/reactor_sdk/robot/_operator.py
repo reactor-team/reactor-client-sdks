@@ -124,9 +124,6 @@ class Operator:
         self._streams: weakref.WeakKeyDictionary[_ActionsStream, asyncio.AbstractEventLoop] = (
             weakref.WeakKeyDictionary()
         )
-        self._episode_streams: weakref.WeakKeyDictionary[
-            _EpisodesStream, asyncio.AbstractEventLoop
-        ] = weakref.WeakKeyDictionary()
         weak = weakref.ref(self)
 
         def deliver(raw: Any, _user_data: Any) -> None:
@@ -622,7 +619,12 @@ class Operator:
         start this iterator heard, such as those of an episode that ran when
         it was made, are left out. Each episode holds up to `maxsize` actions
         not yet taken, and drops the oldest when one more arrives. The
-        iterator ends once the operator is closed, and `aclose()` stops it
+        iterator holds up to `maxsize` episodes not yet taken, too: when one
+        more starts, the oldest episode not yet taken is discarded with its
+        actions. Only the newest episode can still be running, so a discarded
+        episode has always ended or been closed by the next start; the
+        episode running and the episodes already taken are never discarded.
+        The iterator ends once the operator is closed, and `aclose()` stops it
         earlier.
 
         Raises:
@@ -631,20 +633,18 @@ class Operator:
             ValueError: `maxsize` is below one.
         """
         self._require_episodes("episodes()")
+        if not _ffi.has_operator_episode_streams(self._lib):
+            raise RuntimeError(
+                "episodes(): the loaded libreactor_robot has no operator episode functions; "
+                "rebuild it with `cargo build -p reactor-robot-lib --release`"
+            )
         if maxsize < 1:
             raise ValueError("episodes(): maxsize must be at least 1")
         loop = asyncio.get_running_loop()
-        stream = _EpisodesStream(maxsize, self._detach_episodes)
+        # Under the lock, as close() releases the handle under it; a closed
+        # operator gives a stream that has ended.
         with self._lock:
-            if self._handle is None:
-                stream._close()
-            else:
-                self._episode_streams[stream] = loop
-        return stream
-
-    def _detach_episodes(self, stream: _EpisodesStream) -> None:
-        with self._lock:
-            self._episode_streams.pop(stream, None)
+            return _EpisodesStream(self._lib, self._handle, maxsize, loop)
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
         """Run the actions, episode and frame callbacks waiting for a thread,
@@ -695,27 +695,14 @@ class Operator:
     def _deliver(self, actions: OperatorActions) -> None:
         with self._lock:
             streams = list(self._streams.items())
-            episode_streams = list(self._episode_streams.items())
         for stream, stream_loop in streams:
             try:
                 stream_loop.call_soon_threadsafe(stream._put, actions)
             except RuntimeError:
                 _log.debug("actions arrived after an iterator's event loop closed")
-        for episodes, stream_loop in episode_streams:
-            try:
-                stream_loop.call_soon_threadsafe(episodes._put, actions)
-            except RuntimeError:
-                _log.debug("actions arrived after an iterator's event loop closed")
         self._route_call(self._route, actions)
 
     def _deliver_episode(self, boundary: Episode | EpisodeEnded) -> None:
-        with self._lock:
-            episode_streams = list(self._episode_streams.items())
-        for episodes, stream_loop in episode_streams:
-            try:
-                stream_loop.call_soon_threadsafe(episodes._boundary, boundary)
-            except RuntimeError:
-                _log.debug("an episode boundary arrived after an iterator's event loop closed")
         self._route_call(self._episode_route, boundary)
 
     def _route_call(
@@ -744,12 +731,11 @@ class Operator:
             self._watched = ()
             streams = list(self._streams.items())
             self._streams.clear()
-            episode_streams = list(self._episode_streams.items())
-            self._episode_streams.clear()
         if handle is None:
             return
         # Actions queued for a thread or a loop and not run yet are dropped;
-        # a callback already running finishes.
+        # a callback already running finishes. Destroying the operator ends
+        # its episode streams in the library, which wakes their iterators.
         self._calls.close()
         self._frames.close()
         if self._lib.reactor_operator_destroy(ctypes.c_void_p(handle)) != 0:
@@ -765,11 +751,6 @@ class Operator:
                 loop.call_soon_threadsafe(stream._close)
             except RuntimeError:
                 stream._closed = True
-        for episodes, loop in episode_streams:
-            try:
-                loop.call_soon_threadsafe(episodes._close)
-            except RuntimeError:
-                episodes._closed = True
 
     def __del__(self) -> None:
         try:

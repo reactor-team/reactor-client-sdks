@@ -35,7 +35,12 @@
 //! [`Operator::end_episode`], saying how it turned out; the robot hears that
 //! end as it hears any other, and drops every chunk of the episode after it
 //! ([`episode`](crate::episode)).
+//!
+//! [`Operator::episodes`] hands over each episode that starts, with its
+//! actions, fed from the same ordered queue as the callbacks
+//! ([`OperatorEpisodes`]).
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as SyncMutex};
 
 use futures::lock::Mutex;
@@ -54,8 +59,10 @@ use crate::join_role::{self, send_allowed, CommandError, JoinError, Joined, OPER
 use crate::status::{RobotStatus, StatusDelivery};
 
 mod delivery;
+mod episodes;
 mod frames;
 
+pub use episodes::{EpisodesWaker, OperatorEpisode, OperatorEpisodes, Pulled};
 use frames::Frames;
 
 /// How many frames wait for the operator's callback. When one more arrives,
@@ -525,6 +532,52 @@ impl Operator {
         *self.frames.callbacks.episode.lock().unwrap() = Some(Arc::new(callback));
     }
 
+    /// A stream of the episodes that start from this call on, each with its
+    /// actions; see [`OperatorEpisodes`] for its rules.
+    ///
+    /// Each episode is handed over as it starts; its actions, those computed
+    /// in it, in the order they arrived, until its end, which is then in
+    /// [`OperatorEpisode::ended`]. Actions of no episode whose start the
+    /// stream heard, such as those of an episode that ran when it was made,
+    /// are left out. Each episode holds up to `maxsize` actions not taken
+    /// yet, and drops the oldest when one more arrives. The stream holds up
+    /// to `maxsize` episodes not taken yet: when one more starts, the oldest
+    /// not taken is discarded with its actions. That one has always closed
+    /// already; the episode running and the episodes taken are never
+    /// discarded. The stream ends once
+    /// the operator is dropped, and [`OperatorEpisodes::close`] ends it
+    /// earlier.
+    ///
+    /// It is fed on the thread of [`Operator::on_actions`], from the queue
+    /// that hands that callback the actions and [`Operator::on_episode`] the
+    /// boundaries, whether those callbacks are set or not: it hears what they
+    /// hear, in the same order.
+    pub fn episodes(&self, maxsize: NonZeroUsize) -> OperatorEpisodes {
+        self.frames.callbacks.episodes.open(maxsize, None)
+    }
+
+    /// As [`Operator::episodes`], with `waker` called each time something
+    /// changed that a take on the stream, or on one of its episodes, may
+    /// give ([`EpisodesWaker`]).
+    pub fn episodes_with_waker(
+        &self,
+        maxsize: NonZeroUsize,
+        waker: impl Fn() + Send + Sync + 'static,
+    ) -> OperatorEpisodes {
+        self.frames
+            .callbacks
+            .episodes
+            .open(maxsize, Some(Arc::new(waker)))
+    }
+
+    /// Ends every stream of [`Operator::episodes`], as dropping the operator
+    /// does: the episode running in each closes with no end, and each stream
+    /// ends once it handed out the episodes it holds. A stream made after
+    /// this starts ended. Idempotent.
+    pub fn close_episodes(&self) {
+        self.frames.callbacks.episodes.close_all();
+    }
+
     /// Starts an episode with `start`'s task, seed and metadata, and returns
     /// it as the model announced it.
     ///
@@ -627,6 +680,7 @@ impl Drop for Operator {
     fn drop(&mut self) {
         self.frames.delivery.close();
         self.frames.actions.close();
+        self.close_episodes();
     }
 }
 

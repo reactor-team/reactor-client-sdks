@@ -487,6 +487,21 @@ def has_robot_episode_runs(lib: object) -> bool:
     return all(hasattr(lib, name) for name in ROBOT_EPISODE_RUN_FUNCTIONS)
 
 
+#: The robot's episodes in a row, added after `ROBOT_EPISODE_RUN_FUNCTIONS`:
+#: a library may have those and lack these, so they are bound on their own
+#: and `has_robot_episodes_runs()` says whether they are there.
+ROBOT_EPISODES_RUN_FUNCTIONS = (
+    "reactor_robot_episodes_run",
+    "reactor_episodes_run_wait",
+    "reactor_episodes_run_free",
+)
+
+
+def has_robot_episodes_runs(lib: object) -> bool:
+    """Whether `lib` exports the robot's functions that run episodes in a row."""
+    return all(hasattr(lib, name) for name in ROBOT_EPISODES_RUN_FUNCTIONS)
+
+
 def has_robot_on_episode(lib: object) -> bool:
     """Whether `lib` exports ``reactor_robot_on_episode``, the robot's callback
     for each episode boundary of its session."""
@@ -579,6 +594,7 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     _bind_robot_accessors(lib)
     _bind_robot_episodes(lib)
     _bind_robot_episode_runs(lib)
+    _bind_robot_episodes_runs(lib)
     if has_robot_on_episode(lib):
         lib.reactor_robot_on_episode.restype = ctypes.c_int
         lib.reactor_robot_on_episode.argtypes = [
@@ -721,6 +737,31 @@ def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:
     ]
 
 
+def _bind_robot_episodes_runs(lib: ctypes.CDLL) -> None:
+    if not has_robot_episodes_runs(lib):
+        return
+    error_out = ctypes.POINTER(ctypes.c_void_p)
+    lib.reactor_robot_episodes_run.restype = ctypes.c_int
+    lib.reactor_robot_episodes_run.argtypes = [
+        ctypes.c_void_p,  # robot
+        ctypes.c_char_p,  # start_json (NULL = nothing asked of the episodes)
+        ctypes.c_size_t,  # count
+        ctypes.c_int64,  # max_steps (negative = no limit of the robot's own)
+        ctypes.c_void_p,  # before_each (ROBOT_BEFORE_EACH_FN, NULL = none)
+        ctypes.c_void_p,  # user_data
+        ctypes.POINTER(ctypes.c_void_p),  # run_out (free with reactor_episodes_run_free)
+        error_out,
+    ]
+    lib.reactor_episodes_run_wait.restype = ctypes.c_int
+    lib.reactor_episodes_run_wait.argtypes = [
+        ctypes.c_void_p,  # run
+        ctypes.POINTER(ctypes.c_void_p),  # results_json_out (free with reactor_robot_free_string)
+        error_out,
+    ]
+    lib.reactor_episodes_run_free.restype = None
+    lib.reactor_episodes_run_free.argtypes = [ctypes.c_void_p]
+
+
 #: The operator's functions, which `reactor_sdk.robot.Operator` is built on. Added
 #: without an ABI bump, so bound only when present; `has_operator()` is what a
 #: caller asks before using one. They return the `ROBOT_*` statuses.
@@ -766,6 +807,7 @@ def _bind_operator(lib: ctypes.CDLL) -> None:
     lib.reactor_operator_destroy.restype = ctypes.c_int
     lib.reactor_operator_destroy.argtypes = [ctypes.c_void_p]
     _bind_operator_episodes(lib)
+    _bind_operator_episode_streams(lib)
     _bind_operator_commands(lib)
     _bind_operator_frames(lib)
 
@@ -783,6 +825,73 @@ OPERATOR_EPISODE_FUNCTIONS = (
 def has_operator_episodes(lib: object) -> bool:
     """Whether `lib` exports every operator episode function."""
     return all(hasattr(lib, name) for name in OPERATOR_EPISODE_FUNCTIONS)
+
+
+#: The operator's episode stream, added after its episode functions and
+#: without an ABI bump, so bound only when present;
+#: `has_operator_episode_streams()` is what a caller asks before using one.
+OPERATOR_EPISODE_STREAM_FUNCTIONS = (
+    "reactor_operator_episodes",
+    "reactor_operator_episodes_next",
+    "reactor_operator_episodes_close",
+    "reactor_operator_episodes_free",
+    "reactor_operator_episode_next",
+    "reactor_operator_episode_ended",
+    "reactor_operator_episode_free",
+    "reactor_operator_actions_free",
+)
+
+
+def has_operator_episode_streams(lib: object) -> bool:
+    """Whether `lib` exports every function of the operator's episode stream."""
+    return all(hasattr(lib, name) for name in OPERATOR_EPISODE_STREAM_FUNCTIONS)
+
+
+def _bind_operator_episode_streams(lib: ctypes.CDLL) -> None:
+    if not has_operator_episode_streams(lib):
+        return
+    string_out = ctypes.POINTER(ctypes.c_void_p)
+
+    lib.reactor_operator_episodes.restype = ctypes.c_int
+    lib.reactor_operator_episodes.argtypes = [
+        ctypes.c_void_p,  # operator
+        ctypes.c_size_t,  # maxsize
+        ctypes.c_void_p,  # ready (OPERATOR_EPISODES_READY_FN, NULL = none)
+        ctypes.c_void_p,  # user_data
+        ctypes.POINTER(ctypes.c_void_p),  # episodes_out (free with reactor_operator_episodes_free)
+        string_out,  # error_out
+    ]
+    lib.reactor_operator_episodes_next.restype = ctypes.c_int
+    lib.reactor_operator_episodes_next.argtypes = [
+        ctypes.c_void_p,  # episodes
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes, 0 = only look)
+        ctypes.POINTER(ctypes.c_void_p),  # episode_out (NULL once the stream ended)
+        string_out,  # started_json_out (NULL = not wanted)
+        string_out,  # error_out
+    ]
+    lib.reactor_operator_episodes_close.restype = None
+    lib.reactor_operator_episodes_close.argtypes = [ctypes.c_void_p]
+    # 0 = quiesced, -1 = the ready callback is still running.
+    lib.reactor_operator_episodes_free.restype = ctypes.c_int
+    lib.reactor_operator_episodes_free.argtypes = [ctypes.c_void_p]
+    lib.reactor_operator_episode_next.restype = ctypes.c_int
+    lib.reactor_operator_episode_next.argtypes = [
+        ctypes.c_void_p,  # episode
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes, 0 = only look)
+        # actions_out (NULL once the episode ended; free with reactor_operator_actions_free)
+        ctypes.POINTER(ctypes.POINTER(ReactorOperatorActions)),
+        string_out,  # error_out
+    ]
+    lib.reactor_operator_episode_ended.restype = ctypes.c_int
+    lib.reactor_operator_episode_ended.argtypes = [
+        ctypes.c_void_p,  # episode
+        string_out,  # ended_json_out (NULL until it ended)
+        string_out,  # error_out
+    ]
+    lib.reactor_operator_episode_free.restype = None
+    lib.reactor_operator_episode_free.argtypes = [ctypes.c_void_p]
+    lib.reactor_operator_actions_free.restype = None
+    lib.reactor_operator_actions_free.argtypes = [ctypes.POINTER(ReactorOperatorActions)]
 
 
 #: The operator's command functions, added after its episode functions and
@@ -1272,6 +1381,11 @@ ROBOT_READ_STATE_FN = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p
 )
 
+# (size_t index, const char** error_out, void*) -> int: 0 = go on, else stop
+ROBOT_BEFORE_EACH_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p
+)
+
 
 class ReactorViewFrame(ctypes.Structure):
     """A frame of a watched output: a camera's view inside
@@ -1318,6 +1432,9 @@ OPERATOR_ON_EPISODE_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p
 
 # (const ReactorViewFrame*, void*) -> void
 OPERATOR_ON_FRAME_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorViewFrame), ctypes.c_void_p)
+
+# (void*) -> void: something changed that a take on the stream may give
+OPERATOR_EPISODES_READY_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 
 
 class ReactorCallbacks(ctypes.Structure):
