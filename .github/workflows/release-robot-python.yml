@@ -434,16 +434,19 @@ jobs:
           sha256: ${{ env.MISE_SHA256 }}
       - name: Install clang for the libwebrtc C++ glue
         uses: ./.github/actions/setup-libwebrtc-cxx
-      # One runtime per variant of integration-tests/robot-echo; no echo
-      # runtime (LOCAL_RUNTIMES=0).
-      - name: Start the local robot runtimes
+      # One runtime per variant of integration-tests/robot-echo, and one echo
+      # runtime (18080) for test_two_libraries_e2e, which connects a
+      # reactor_sdk client beside a robot in one process.
+      - name: Start the local runtimes
         env:
-          LOCAL_RUNTIMES: "0"
+          LOCAL_RUNTIMES: "1"
           ROBOT_RUNTIMES: streamed:18082 cameras:18083 episodes:18084 history:18085 executed:18086
         run: mise run integration:runtime:start
-      - name: Integration tests (real libreactor_robot, robot-echo)
+      - name: Integration tests (real libreactor_robot and libreactor_ffi, robot-echo and echo)
         env:
           REACTOR_LOCAL: "true"
+          # The echo model, for test_two_libraries_e2e's reactor_sdk client.
+          REACTOR_API_URL: http://localhost:18080
           REACTOR_ROBOT_API_URL: http://localhost:18082
           REACTOR_ROBOT_CAMERAS_API_URL: http://localhost:18083
           REACTOR_ROBOT_EPISODES_API_URL: http://localhost:18084

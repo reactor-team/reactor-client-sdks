@@ -84,6 +84,8 @@ WORKFLOW_PATHS: dict[str, dict[str, tuple[list[str] | str, str]]] = {
     "release-js.yml": {"push": (WASM, EXACT), "pull_request": (WASM, SUBSET)},
     "release-python.yml": {"push": (LIBFFI, EXACT), "pull_request": (LIBFFI, SUBSET)},
     "js-consumer-tests.yml": {"pull_request": (WASM, SUBSET)},
+    # The wheel carries libreactor_robot only.
+    "release-robot-python.yml": {"push": (LIBROBOT, EXACT), "pull_request": (LIBROBOT, EXACT)},
 }
 
 
