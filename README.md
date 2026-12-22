@@ -44,6 +44,10 @@ dedicated track.
 
 - 📚 **[Full documentation](https://docs.reactor.inc/overview)** — platform
   concepts, model reference, and the API across every language.
+- 🤖 **Using with AI agents** — connect your coding agent to
+  [Reactor MCP](https://docs.reactor.inc/resources/mcp-server)
+  (`https://mcp.reactor.inc/mcp`) to read your projects, deployments, logs and
+  usage, and to Reactor Docs MCP (`https://docs.reactor.inc/mcp`) for docs search.
 
 ## Contributing
 
