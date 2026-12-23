@@ -10,7 +10,7 @@ import logging
 import queue
 import threading
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import _ffi
@@ -47,6 +47,10 @@ class Actions:
             session as `Episode.id` is, or None from a model that runs no
             episodes. The robot never hands on a chunk of an episode other
             than the one running.
+        capture_to_action_ms: Milliseconds from the capture on the robot to the
+            runtime sending the chunk, across the robot's clock and the
+            runtime's by the clock offset the robot reported. None before the
+            robot reported one, and from a runtime that does not send it.
     """
 
     step: int
@@ -58,6 +62,8 @@ class Actions:
     generate_ms: float
     observation_age_ms: float
     episode_id: int | None
+    # Keyword-only, so subclasses may add fields without defaults after it.
+    capture_to_action_ms: float | None = field(default=None, kw_only=True)
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -86,6 +92,9 @@ class Actions:
             generate_ms=float(raw.generate_ms),
             observation_age_ms=float(raw.observation_age_ms),
             episode_id=int(raw.episode_id) or None,
+            capture_to_action_ms=(
+                float(raw.capture_to_action_ms) if raw.has_capture_to_action_ms else None
+            ),
         )
 
 

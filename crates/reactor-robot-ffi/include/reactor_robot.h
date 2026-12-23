@@ -49,6 +49,8 @@ extern "C" {
  *    row the robot played, any other value for one it did not.
  *    reactor_episodes_run_wait() takes a timeout_ms, and stores the episodes
  *    that finished also when the run stopped on an error.
+ *    ReactorRobotActions ends with capture_to_action_ms and
+ *    has_capture_to_action_ms.
  */
 #define REACTOR_ROBOT_ABI_VERSION 7
 
@@ -143,6 +145,14 @@ typedef struct ReactorRobotActions {
     double             observation_age_ms;
     uint64_t           episode_id;         /* from 1 in the session; 0 when the
                                               model runs no episodes */
+    double             capture_to_action_ms;     /* from the capture on the robot
+                                                    to the chunk sent, across both
+                                                    clocks; valid only when
+                                                    has_capture_to_action_ms */
+    int                has_capture_to_action_ms; /* 1 when the runtime sent it; 0
+                                                    before the robot reported its
+                                                    clock offset, or from a
+                                                    runtime that does not */
 } ReactorRobotActions;
 
 typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, void *user_data);

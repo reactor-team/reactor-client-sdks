@@ -47,6 +47,8 @@ class ReactorRobotActions(ctypes.Structure):
         ("generate_ms", ctypes.c_double),
         ("observation_age_ms", ctypes.c_double),
         ("episode_id", ctypes.c_uint64),  # from 1; 0 when the model runs no episodes
+        ("capture_to_action_ms", ctypes.c_double),  # valid when has_capture_to_action_ms
+        ("has_capture_to_action_ms", ctypes.c_int),  # 1 when the runtime sent it
     ]
 
 

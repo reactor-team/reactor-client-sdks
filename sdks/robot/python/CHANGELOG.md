@@ -27,6 +27,13 @@ experimental: before 1.0, a minor release may change its API.
   `Robot::run_episodes` takes a `CancelToken` and fails with
   `RunEpisodesStopped`, which carries the finished episodes and the episode it
   aborted.
+- `Actions.capture_to_action_ms` carries the latency the runtime sends with
+  each `actions` message: milliseconds from the capture on the robot to the
+  chunk sent, across both clocks. It is None before the robot reported its
+  clock offset, and from a runtime that does not send it. The SDK used to
+  drop it. `OperatorActions` has it too. The native `ReactorRobotActions`
+  ends with `capture_to_action_ms` and `has_capture_to_action_ms`, and Rust
+  `Actions` has `capture_to_action_ms: Option<f64>`.
 
 ### Changed
 

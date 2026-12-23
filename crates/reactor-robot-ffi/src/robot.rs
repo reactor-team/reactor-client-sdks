@@ -207,6 +207,13 @@ pub struct ReactorRobotActions {
     /// The episode the step ran in, numbered from 1 in the session; 0 from a
     /// model that runs no episodes.
     pub episode_id: u64,
+    /// Milliseconds from the capture on the robot to the runtime sending the
+    /// chunk, across both clocks; valid only when `has_capture_to_action_ms`
+    /// is 1.
+    pub capture_to_action_ms: f64,
+    /// 1 when the runtime sent `capture_to_action_ms`; 0 before the robot
+    /// reported its clock offset, or from a runtime that does not send it.
+    pub has_capture_to_action_ms: c_int,
 }
 
 /// The callback actions are handed to.

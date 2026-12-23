@@ -459,6 +459,7 @@ class FakeRobotLib:
         names: list[str] | None = None,
         extra: dict[str, Any] | None = None,
         episode_id: int = 0,
+        capture_to_action_ms: float | None = None,
     ) -> None:
         """Hand one actions message to the callback, from another thread, and
         wait for the callback to return, as the library's thread does."""
@@ -479,6 +480,8 @@ class FakeRobotLib:
                 generate_ms=3.5,
                 observation_age_ms=7.25,
                 episode_id=episode_id,
+                capture_to_action_ms=capture_to_action_ms or 0.0,
+                has_capture_to_action_ms=int(capture_to_action_ms is not None),
             )
             self.callback(ctypes.pointer(raw), None)
 

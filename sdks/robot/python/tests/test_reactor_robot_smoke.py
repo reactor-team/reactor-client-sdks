@@ -222,6 +222,17 @@ class TestActions:
         assert robot.dispatch() == 2
         assert [a.episode_id for a in seen] == [3, None]
 
+    def test_capture_to_action_ms_is_carried_when_sent_and_none_when_not(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[Actions] = []
+        robot.on_actions(seen.append)
+        lib.deliver(0, 1, [[0.0]], capture_to_action_ms=47.9)
+        lib.deliver(1, 2, [[0.0]])
+
+        assert robot.dispatch() == 2
+        assert [a.capture_to_action_ms for a in seen] == [47.9, None]
+
     def test_dispatch_with_nothing_waiting_returns_zero(self, robot: Robot) -> None:
         assert robot.dispatch(timeout=0.01) == 0
 

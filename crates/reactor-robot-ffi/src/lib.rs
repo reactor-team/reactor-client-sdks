@@ -72,6 +72,8 @@ pub use self::robot::{
 /// `REACTOR_ROBOT_ROW_PLAYED` for a row the robot played.
 /// `reactor_episodes_run_wait` takes a `timeout_ms`, and stores the episodes
 /// that finished also when the run stopped on an error.
+/// `ReactorRobotActions` ends with `capture_to_action_ms` and
+/// `has_capture_to_action_ms`.
 pub const ABI_VERSION: u32 = 7;
 
 /// The ABI version, so a binding can refuse a library it was not built for.

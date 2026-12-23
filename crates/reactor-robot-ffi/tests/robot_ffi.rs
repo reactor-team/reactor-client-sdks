@@ -51,6 +51,7 @@ unsafe extern "C" fn record(actions: *const ReactorRobotActions, user_data: *mut
         "generate_ms": a.generate_ms,
         "observation_age_ms": a.observation_age_ms,
         "episode_id": a.episode_id,
+        "capture_to_action_ms": (a.has_capture_to_action_ms != 0).then_some(a.capture_to_action_ms),
     }));
     seen.inside.store(true, Ordering::SeqCst);
     while seen.block.load(Ordering::SeqCst) && !seen.release.load(Ordering::SeqCst) {
@@ -91,6 +92,8 @@ fn the_actions_reach_the_c_callback_with_every_field_and_the_user_data() {
     assert_eq!(got[1]["observation_age_ms"], 6.0);
     // A model without episodes names none: 0.
     assert_eq!(got[1]["episode_id"], 0);
+    // Not sent: absent, as from a runtime that does not send it.
+    assert_eq!(got[1]["capture_to_action_ms"], Value::Null);
 
     // Unnamed columns arrive as a null pointer.
     let mut unnamed = actions(2);
@@ -100,6 +103,18 @@ fn the_actions_reach_the_c_callback_with_every_field_and_the_user_data() {
         seen.calls.load(Ordering::SeqCst) == 3
     });
     assert_eq!(seen.actions.lock().unwrap()[2]["names"], Value::Null);
+
+    // The latency, once the runtime sends it, is carried with its flag set.
+    let mut timed = actions(3);
+    timed["data"]["capture_to_action_ms"] = json!(47.5);
+    transport.broadcast(timed);
+    wait_for("the timed actions", || {
+        seen.calls.load(Ordering::SeqCst) == 4
+    });
+    assert_eq!(
+        seen.actions.lock().unwrap()[3]["capture_to_action_ms"],
+        json!(47.5)
+    );
 
     unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
 }
