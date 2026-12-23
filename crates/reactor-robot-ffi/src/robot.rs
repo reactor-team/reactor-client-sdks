@@ -70,8 +70,8 @@ mod run;
 
 pub(crate) use actions::ActionsView;
 pub use episodes::{
-    reactor_episodes_run_free, reactor_episodes_run_wait, reactor_robot_episodes_run,
-    ReactorEpisodesRun, ReactorRobotBeforeEachFn,
+    reactor_episodes_run_cancel, reactor_episodes_run_free, reactor_episodes_run_wait,
+    reactor_robot_episodes_run, ReactorEpisodesRun, ReactorRobotBeforeEachFn,
 };
 use run::RunExit;
 pub use run::{

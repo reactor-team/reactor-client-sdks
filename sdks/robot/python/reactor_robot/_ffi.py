@@ -439,6 +439,7 @@ def has_robot_episode_runs(lib: object) -> bool:
 ROBOT_EPISODES_RUN_FUNCTIONS = (
     "reactor_robot_episodes_run",
     "reactor_episodes_run_wait",
+    "reactor_episodes_run_cancel",
     "reactor_episodes_run_free",
 )
 
@@ -701,9 +702,12 @@ def _bind_robot_episodes_runs(lib: ctypes.CDLL) -> None:
     lib.reactor_episodes_run_wait.restype = ctypes.c_int
     lib.reactor_episodes_run_wait.argtypes = [
         ctypes.c_void_p,  # run
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
         ctypes.POINTER(ctypes.c_void_p),  # results_json_out (free with reactor_robot_free_string)
         error_out,
     ]
+    lib.reactor_episodes_run_cancel.restype = None
+    lib.reactor_episodes_run_cancel.argtypes = [ctypes.c_void_p]
     lib.reactor_episodes_run_free.restype = None
     lib.reactor_episodes_run_free.argtypes = [ctypes.c_void_p]
 

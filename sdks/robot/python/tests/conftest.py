@@ -67,6 +67,17 @@ class FakeRobotLib:
         self.on_wait: Any = None
         self.episodes_runs: dict[int, tuple[bytes | None, int, int, Any]] = {}
         self.freed_episodes_runs: list[int] = []
+        # Each run's progress across waits: the episodes that finished, the
+        # episode in progress, and whether it was cancelled.
+        self.episodes_progress: dict[int, dict[str, Any]] = {}
+        self.cancelled_episodes_runs: list[int] = []
+        # Ctrl-C arrives while the run waits with episode `interrupt_in` (from
+        # 1) in progress: the wait raises KeyboardInterrupt, as the signal
+        # handler does once the library returns.
+        self.interrupt_in: int | None = None
+        # The run's episode `fail_in` (from 1) fails with this status.
+        self.fail_in: int | None = None
+        self.episodes_waits: list[int] = []
         self.results_status = _ffi.ROBOT_OK
         self.recorded: list[tuple[int, str]] = []
         # What reactor_robot_executed answers: the step reported, or a failure.
@@ -285,23 +296,52 @@ class FakeRobotLib:
         run_out._obj.value = self._next
         return _ffi.ROBOT_OK
 
-    def reactor_episodes_run_wait(self, run, results_out, error_out) -> int:
+    def reactor_episodes_run_wait(self, run, timeout_ms, results_out, error_out) -> int:
         """The library's loop: before_each, then each episode started and
-        run, through the fake's own entry points; the first error stops it."""
+        run, through the fake's own entry points. The first error, or a
+        cancel, stops it and aborts the episode in progress; the episodes
+        that finished are stored either way."""
         start_json, count, max_steps, before_each = self.episodes_runs[_value(run)]
-        results = []
-        for index in range(count):
+        self.episodes_waits.append(_value(timeout_ms))
+        progress = self.episodes_progress.setdefault(
+            _value(run), {"results": [], "running": None, "cancelled": False}
+        )
+        results = progress["results"]
+
+        def stopped(status: int) -> int:
+            if progress["running"] is not None:
+                ended = ctypes.c_int()
+                self.reactor_robot_end_episode(
+                    42, progress["running"], 1, ctypes.byref(ended), None
+                )
+            self._json_out(results_out, results)
+            return status
+
+        if progress["cancelled"]:
+            self.error_message = b"the run of episodes was cancelled"
+            self._fail(error_out, _ffi.ROBOT_CANCELLED)
+            return stopped(_ffi.ROBOT_CANCELLED)
+        for index in range(len(results), count):
             if before_each:
                 message = ctypes.c_void_p()
                 if before_each(index, ctypes.pointer(message), None) != 0:
                     self.error_message = f"before_each({index}) stopped the run".encode()
-                    return self._fail(error_out, _ffi.ROBOT_CANCELLED)
+                    self._fail(error_out, _ffi.ROBOT_CANCELLED)
+                    return stopped(_ffi.ROBOT_CANCELLED)
             episode_id = ctypes.c_uint64()
             status = self.reactor_robot_start_episode(
                 42, start_json, ctypes.byref(episode_id), error_out
             )
             if status != _ffi.ROBOT_OK:
-                return status
+                return stopped(status)
+            progress["running"] = episode_id.value
+            if self.interrupt_in == index + 1:
+                self.interrupt_in = None
+                raise KeyboardInterrupt
+            if self.fail_in == index + 1:
+                self.error_message = f"episode {index + 1} failed".encode()
+                self._fail(error_out, _ffi.ROBOT_CORE_ERROR)
+                return stopped(_ffi.ROBOT_CORE_ERROR)
             one = self.reactor_robot_episode_run(42, episode_id, max_steps)
             result = ctypes.c_void_p()
             try:
@@ -309,14 +349,20 @@ class FakeRobotLib:
             finally:
                 self.reactor_episode_run_free(one)
             if status != _ffi.ROBOT_OK:
-                return status
+                return stopped(status)
+            progress["running"] = None
             results.append(json.loads(ctypes.string_at(result.value)))
         self._json_out(results_out, results)
         return _ffi.ROBOT_OK
 
+    def reactor_episodes_run_cancel(self, run: Any) -> None:
+        self.cancelled_episodes_runs.append(_value(run))
+        self.episodes_progress[_value(run)]["cancelled"] = True
+
     def reactor_episodes_run_free(self, run: Any) -> None:
         self.freed_episodes_runs.append(_value(run))
         del self.episodes_runs[_value(run)]
+        self.episodes_progress.pop(_value(run), None)
 
     # -- step results --------------------------------------------------------
 

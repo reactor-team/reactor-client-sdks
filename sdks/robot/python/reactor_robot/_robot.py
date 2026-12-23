@@ -97,6 +97,13 @@ _STOP_SETS: Any = object()
 # ---------------------------------------------------------------------------
 
 
+def _free_error(lib: Any, error: ctypes.c_void_p) -> None:
+    """Release the message a call stored in `error`, if any, and clear it."""
+    if error.value:
+        lib.reactor_robot_free_string(error)
+        error.value = None
+
+
 def _check_hz(hz: float | None) -> float | None:
     """`hz` when it is a rate above zero, or None."""
     if hz is None:
@@ -1695,8 +1702,23 @@ class Robot:
         the scene; the episode starts once it returns. Each then runs as
         `run_episode` runs it, for at most `max_steps` steps.
 
+        However the run stops early, by an error or by Ctrl-C, it first ends
+        the episode in progress as aborted, so no episode it started is left
+        running on the model. The exception raised then has the episodes that
+        finished before it as its ``finished`` attribute, a list of
+        `EpisodeSummary`::
+
+            try:
+                results = robot.run_episodes("pick the cube", 10, reset_scene)
+            except Exception as error:
+                results = error.finished
+
+        Ctrl-C (`KeyboardInterrupt`) cancels the run, and is raised again once
+        the episode in progress was aborted.
+
         Raises:
             ValueError: `count` is negative.
+            KeyboardInterrupt: Ctrl-C cancelled the run.
             Exception: The first error of `before_each`, `start_episode` or
                 `run_episode`; the episodes after it are not run, and one
                 `before_each` interrupted is never started.
@@ -1746,23 +1768,60 @@ class Robot:
             )
         _check(lib, status, error)
         # Waited on without the lock, as run_episode does: the run holds the
-        # robot on its own, and close() from another thread ends the wait.
+        # robot on its own, and close() from another thread ends the wait. In
+        # short slices, as run() does, so Ctrl-C reaches this thread: it
+        # cancels the run, which aborts the episode in progress.
         results = ctypes.c_void_p()
         try:
-            status = lib.reactor_episodes_run_wait(
-                ctypes.c_void_p(run.value), ctypes.byref(results), ctypes.byref(error)
-            )
+            try:
+                while True:
+                    status = lib.reactor_episodes_run_wait(
+                        ctypes.c_void_p(run.value),
+                        ctypes.c_int64(int(_RUN_POLL_S * 1000)),
+                        ctypes.byref(results),
+                        ctypes.byref(error),
+                    )
+                    if status != _ffi.ROBOT_PENDING:
+                        break
+                    _free_error(lib, error)
+            except KeyboardInterrupt as interrupt:
+                lib.reactor_episodes_run_cancel(ctypes.c_void_p(run.value))
+                _free_error(lib, error)
+                status = lib.reactor_episodes_run_wait(
+                    ctypes.c_void_p(run.value),
+                    ctypes.c_int64(-1),
+                    ctypes.byref(results),
+                    ctypes.byref(error),
+                )
+                _free_error(lib, error)
+                interrupt.finished = self._finished_episodes(lib, results, task)  # type: ignore[attr-defined]
+                raise
         finally:
             lib.reactor_episodes_run_free(ctypes.c_void_p(run.value))
+        finished = self._finished_episodes(lib, results, task)
         if raised:
-            if error.value:
-                lib.reactor_robot_free_string(error)
+            _free_error(lib, error)
+            raised[0].finished = finished  # type: ignore[attr-defined]
             raise raised[0]
-        _check(lib, status, error)
+        try:
+            _check(lib, status, error)
+        except RobotError as failure:
+            failure.finished = finished  # type: ignore[attr-defined]
+            raise
+        return finished
+
+    def _finished_episodes(
+        self, lib: Any, results: ctypes.c_void_p, task: str | None
+    ) -> list[EpisodeSummary]:
+        """The episodes a run of episodes stored in `results`, which it frees;
+        none when it stored nothing."""
+        if not results.value:
+            return []
         try:
             raw = json.loads(ctypes.string_at(cast(int, results.value)).decode())
         finally:
             lib.reactor_robot_free_string(results)
+            results.value = None
         return [
             EpisodeSummary(
                 episode=Episode(

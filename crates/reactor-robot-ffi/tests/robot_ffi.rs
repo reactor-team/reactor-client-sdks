@@ -1431,8 +1431,8 @@ fn the_episode_callback_hears_each_boundary_another_client_sends_once() {
 // ── Episodes in a row ────────────────────────────────────────────────────
 
 use reactor_robot_ffi::{
-    reactor_episodes_run_free, reactor_episodes_run_wait, reactor_robot_episodes_run,
-    ReactorEpisodesRun,
+    reactor_episodes_run_cancel, reactor_episodes_run_free, reactor_episodes_run_wait,
+    reactor_robot_episodes_run, ReactorEpisodesRun,
 };
 
 /// What a C `before_each` does, and what it saw.
@@ -1484,8 +1484,13 @@ unsafe extern "C" fn play_episode(boundary_json: *const c_char, user_data: *mut 
 }
 
 /// Runs `count` episodes of `robot` in a row, with `scene` as `before_each`,
-/// and returns the status and the results or error message.
-unsafe fn run_episodes(robot: *mut ReactorRobot, count: usize, scene: &Scene) -> (c_int, String) {
+/// and returns the status, the results (the episodes that finished, also on
+/// error) and the error message, empty on success.
+unsafe fn run_episodes(
+    robot: *mut ReactorRobot,
+    count: usize,
+    scene: &Scene,
+) -> (c_int, String, String) {
     let start = CString::new(r#"{"task": "pick the cube"}"#).unwrap();
     let mut run: *mut ReactorEpisodesRun = ptr::null_mut();
     assert_eq!(
@@ -1502,14 +1507,14 @@ unsafe fn run_episodes(robot: *mut ReactorRobot, count: usize, scene: &Scene) ->
         REACTOR_ROBOT_OK
     );
     let (mut results, mut error): (*mut c_char, *mut c_char) = (ptr::null_mut(), ptr::null_mut());
-    let status = reactor_episodes_run_wait(run, &mut results, &mut error);
+    let status = reactor_episodes_run_wait(run, -1, &mut results, &mut error);
     reactor_episodes_run_free(run);
+    let results = take_message(results);
     if status == REACTOR_ROBOT_OK {
         assert!(error.is_null());
-        (status, take_message(results))
+        (status, results, String::new())
     } else {
-        assert!(results.is_null());
-        (status, take_message(error))
+        (status, results, take_message(error))
     }
 }
 
@@ -1554,8 +1559,8 @@ fn episodes_run_in_a_row_through_the_c_abi_with_the_scene_set_before_each() {
         stop_at: None,
         calls: Mutex::default(),
     };
-    let (status, results) = unsafe { run_episodes(robot, 3, &scene) };
-    assert_eq!(status, REACTOR_ROBOT_OK, "{results}");
+    let (status, results, message) = unsafe { run_episodes(robot, 3, &scene) };
+    assert_eq!(status, REACTOR_ROBOT_OK, "{message}");
     let results: Vec<Value> = serde_json::from_str(&results).unwrap();
     assert_eq!(
         results
@@ -1596,12 +1601,16 @@ fn a_before_each_that_returns_non_zero_stops_the_run_before_its_episode_starts()
         stop_at: Some(1),
         calls: Mutex::default(),
     };
-    let (status, message) = unsafe { run_episodes(robot, 3, &scene) };
+    let (status, results, message) = unsafe { run_episodes(robot, 3, &scene) };
     assert_eq!(status, REACTOR_ROBOT_CANCELLED);
     assert_eq!(
         message,
         "before_each(1) stopped the run: the scene could not be reset"
     );
+    // Episode 1 finished before the run stopped: it is kept.
+    let results: Vec<Value> = serde_json::from_str(&results).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["episode_id"], json!(1));
     assert_eq!(*scene.calls.lock().unwrap(), [(0, false), (1, false)]);
     assert_eq!(sent_commands(&transport), ["start_episode", "end_episode"]);
     unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
@@ -1661,7 +1670,7 @@ fn the_episodes_run_entry_points_refuse_what_they_cannot_take() {
         );
         let mut results: *mut c_char = ptr::null_mut();
         assert_eq!(
-            reactor_episodes_run_wait(ptr::null_mut(), &mut results, ptr::null_mut()),
+            reactor_episodes_run_wait(ptr::null_mut(), -1, &mut results, ptr::null_mut()),
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
         reactor_episodes_run_free(ptr::null_mut());
@@ -1682,12 +1691,18 @@ fn the_episodes_run_entry_points_refuse_what_they_cannot_take() {
         );
         let mut error: *mut c_char = ptr::null_mut();
         assert_eq!(
-            reactor_episodes_run_wait(run, &mut results, &mut error),
+            reactor_episodes_run_wait(run, -1, &mut results, &mut error),
             REACTOR_ROBOT_CANCELLED
         );
         assert_eq!(
             take_message(error),
             "before_each(0) stopped the run: it returned -1"
+        );
+        assert_eq!(take_message(results), "[]", "no episode finished");
+        // Waited on to its end, it is not run again.
+        assert_eq!(
+            reactor_episodes_run_wait(run, -1, &mut results, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
         );
         reactor_episodes_run_free(run);
         assert!(transport.sent.lock().unwrap().is_empty());
@@ -1707,7 +1722,7 @@ fn the_episodes_run_entry_points_refuse_what_they_cannot_take() {
             REACTOR_ROBOT_OK
         );
         assert_eq!(
-            reactor_episodes_run_wait(run, &mut results, ptr::null_mut()),
+            reactor_episodes_run_wait(run, -1, &mut results, ptr::null_mut()),
             REACTOR_ROBOT_OK
         );
         assert_eq!(take_message(results), "[]");
@@ -1746,12 +1761,111 @@ fn a_destroyed_robot_calls_no_before_each_and_stops_the_run() {
         let (mut results, mut error): (*mut c_char, *mut c_char) =
             (ptr::null_mut(), ptr::null_mut());
         assert_eq!(
-            reactor_episodes_run_wait(run, &mut results, &mut error),
+            reactor_episodes_run_wait(run, -1, &mut results, &mut error),
             REACTOR_ROBOT_NOT_CONNECTED
         );
         assert!(take_message(error).contains("destroyed"));
+        assert_eq!(take_message(results), "[]");
         reactor_episodes_run_free(run);
     }
     assert!(scene.calls.lock().unwrap().is_empty());
     assert!(transport.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_run_waited_on_in_slices_and_cancelled_ends_its_episode_as_aborted() {
+    let (robot, transport, _seen) = playing();
+    unsafe {
+        let mut run: *mut ReactorEpisodesRun = ptr::null_mut();
+        // No step limit: only the cancel ends the episode.
+        assert_eq!(
+            reactor_robot_episodes_run(
+                robot,
+                ptr::null(),
+                3,
+                -1,
+                None,
+                ptr::null_mut(),
+                &mut run,
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_OK
+        );
+        let (mut results, mut error): (*mut c_char, *mut c_char) =
+            (ptr::null_mut(), ptr::null_mut());
+        // Each short wait moves the run on and returns PENDING, results
+        // untouched, until episode 1 runs.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !transport.episodes.lock().unwrap().1 {
+            assert!(Instant::now() < deadline, "timed out waiting for episode 1");
+            assert_eq!(
+                reactor_episodes_run_wait(run, 10, &mut results, &mut error),
+                REACTOR_ROBOT_PENDING
+            );
+            assert!(results.is_null());
+            take_message(error);
+            error = ptr::null_mut();
+        }
+        reactor_episodes_run_cancel(run);
+        assert_eq!(
+            reactor_episodes_run_wait(run, -1, &mut results, &mut error),
+            REACTOR_ROBOT_CANCELLED
+        );
+        assert!(take_message(error).contains("cancelled"));
+        assert_eq!(take_message(results), "[]");
+        reactor_episodes_run_free(run);
+        reactor_episodes_run_cancel(ptr::null_mut());
+    }
+    assert_eq!(sent_commands(&transport), ["start_episode", "end_episode"]);
+    assert_eq!(
+        transport.sent.lock().unwrap()[1]["data"],
+        json!({"episode_id": 1.0, "result": "aborted"})
+    );
+    assert!(!transport.episodes.lock().unwrap().1, "episode 1 ended");
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+}
+
+#[test]
+fn a_cancel_from_another_thread_ends_a_run_another_thread_waits_on() {
+    let (robot, transport, _seen) = playing();
+    unsafe {
+        let mut run: *mut ReactorEpisodesRun = ptr::null_mut();
+        assert_eq!(
+            reactor_robot_episodes_run(
+                robot,
+                ptr::null(),
+                3,
+                -1,
+                None,
+                ptr::null_mut(),
+                &mut run,
+                ptr::null_mut()
+            ),
+            REACTOR_ROBOT_OK
+        );
+        let address = run as usize;
+        let canceller = {
+            let transport = Arc::clone(&transport);
+            thread::spawn(move || {
+                wait_for("episode 1", || transport.episodes.lock().unwrap().1);
+                reactor_episodes_run_cancel(address as *mut ReactorEpisodesRun);
+            })
+        };
+        let (mut results, mut error): (*mut c_char, *mut c_char) =
+            (ptr::null_mut(), ptr::null_mut());
+        assert_eq!(
+            reactor_episodes_run_wait(run, -1, &mut results, &mut error),
+            REACTOR_ROBOT_CANCELLED
+        );
+        canceller.join().unwrap();
+        take_message(error);
+        assert_eq!(take_message(results), "[]");
+        reactor_episodes_run_free(run);
+    }
+    assert_eq!(sent_commands(&transport), ["start_episode", "end_episode"]);
+    assert_eq!(
+        transport.sent.lock().unwrap()[1]["data"]["result"],
+        json!("aborted")
+    );
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
 }

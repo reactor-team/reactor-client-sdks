@@ -178,6 +178,10 @@ for r in results:
 - The run blocks without holding the robot: keep sending captures from another
   thread, or from an actions callback on an event loop, since they are what make
   the policy step. From async code, use `asyncio.to_thread`.
+- When the run stops early, on an error or on Ctrl-C, it first ends the episode
+  in progress as aborted, so none is left running on the model. The exception
+  keeps the episodes that finished before as `error.finished`. Ctrl-C cancels
+  the run and is raised again once the episode in progress was aborted.
 
 An episode belongs to the session, not to the robot: an operator or an
 evaluation script may start and end one too. `on_episode` hears each boundary,

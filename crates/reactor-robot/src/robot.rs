@@ -63,7 +63,7 @@ use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFF
 use crate::config::{Mode, RobotConfig};
 use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeSummary,
-    RunEpisodesError, Spawner,
+    RunEpisodesError, RunEpisodesStopped, Spawner,
 };
 use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback, RowOutcome};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
@@ -1310,26 +1310,81 @@ impl Robot {
     /// returns. Each episode then runs as [`Robot::run_episode`] runs it, for
     /// at most `max_steps` steps.
     ///
+    /// `cancel` stops the run: the episode in progress stops at once, and no
+    /// other starts. A `before_each` or a `start_episode` in flight finishes
+    /// first. However the run stops early, by an error or a cancel, it ends
+    /// the episode in progress as aborted, so no episode it started is left
+    /// running on the model.
+    ///
     /// # Errors
     ///
-    /// The first error of `before_each` ([`RunEpisodesError::BeforeEach`]),
+    /// A [`RunEpisodesStopped`] with the episodes that finished before the run
+    /// stopped, the episode it aborted, if any, and what stopped it: the
+    /// first error of `before_each` ([`RunEpisodesError::BeforeEach`]),
     /// [`Robot::start_episode`] or [`Robot::run_episode`]
-    /// ([`RunEpisodesError::Episode`]); the episodes after it are not run, and
-    /// the one whose `before_each` failed is never started.
+    /// ([`RunEpisodesError::Episode`]), or `cancel`
+    /// ([`RunEpisodesError::Cancelled`]). The episodes after it are not run,
+    /// and the one whose `before_each` failed is never started.
     pub async fn run_episodes<E>(
         &self,
         start: &EpisodeStart,
         count: usize,
         mut before_each: impl FnMut(usize) -> Result<(), E>,
         max_steps: Option<u64>,
-    ) -> Result<Vec<EpisodeSummary>, RunEpisodesError<E>> {
-        let mut results = Vec::with_capacity(count);
+        cancel: &CancelToken,
+    ) -> Result<Vec<EpisodeSummary>, RunEpisodesStopped<E>> {
+        let mut finished = Vec::with_capacity(count);
+        let stopped = |error, finished, aborted| {
+            Err(RunEpisodesStopped {
+                error,
+                finished,
+                aborted,
+            })
+        };
         for index in 0..count {
-            before_each(index).map_err(|error| RunEpisodesError::BeforeEach { index, error })?;
-            let episode = self.start_episode(start).await?;
-            results.push(self.run_episode(episode.id, max_steps).await?);
+            if cancel.is_cancelled() {
+                return stopped(RunEpisodesError::Cancelled, finished, None);
+            }
+            if let Err(error) = before_each(index) {
+                let error = RunEpisodesError::BeforeEach { index, error };
+                return stopped(error, finished, None);
+            }
+            if cancel.is_cancelled() {
+                return stopped(RunEpisodesError::Cancelled, finished, None);
+            }
+            // Not raced with the cancel: an episode the model started is
+            // known, so it is aborted below rather than left running.
+            let episode = match self.start_episode(start).await {
+                Ok(episode) => episode,
+                Err(error) => return stopped(error.into(), finished, None),
+            };
+            let run = self.run_episode(episode.id, max_steps);
+            futures::pin_mut!(run);
+            let error = match select(run, cancel.cancelled()).await {
+                Either::Left((Ok(summary), _)) => {
+                    finished.push(summary);
+                    continue;
+                }
+                Either::Left((Err(error), _)) => RunEpisodesError::Episode(error),
+                Either::Right(((), _)) => RunEpisodesError::Cancelled,
+            };
+            let aborted = self.abort_episode(episode.id).await;
+            return stopped(error, finished, aborted);
         }
-        Ok(results)
+        Ok(finished)
+    }
+
+    /// Ends episode `id` as aborted, for a run of episodes that stopped
+    /// early, and returns `Some(id)` when this call ended it.
+    async fn abort_episode(&self, id: u64) -> Option<u64> {
+        match self.end_episode(id, true).await {
+            Ok(Some(_)) => Some(id),
+            Ok(None) => None,
+            Err(error) => {
+                log::warn!("could not abort episode {id} of the stopped run: {error}");
+                None
+            }
+        }
     }
 
     /// The episode running, as the robot last heard from the model; `None`

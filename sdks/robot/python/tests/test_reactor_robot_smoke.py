@@ -794,10 +794,10 @@ class TestRunEpisodes:
         seen: list[tuple[Any, ...]] = []
         wait = lib.reactor_episodes_run_wait
 
-        def record(run: Any, results_out: Any, error_out: Any) -> int:
+        def record(run: Any, timeout_ms: Any, results_out: Any, error_out: Any) -> int:
             start, count, max_steps, before_each = lib.episodes_runs[run.value]
             seen.append((json.loads(start), count, max_steps, bool(before_each)))
-            return wait(run, results_out, error_out)
+            return wait(run, timeout_ms, results_out, error_out)
 
         lib.reactor_episodes_run_wait = record  # type: ignore[method-assign]
         robot.run_episodes(None, 2)
@@ -871,6 +871,50 @@ class TestRunEpisodes:
         # The exception before_each raised, as it raised it.
         assert type(raised.value) is RuntimeError
         assert lib.episodes_runs == {}
+
+    def test_an_error_in_episode_3_of_5_keeps_episodes_1_and_2_on_the_exception(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        lib.fail_in = 3
+        with pytest.raises(RobotError, match="episode 3 failed") as raised:
+            robot.run_episodes("pick", 5, max_steps=4)
+        finished = raised.value.finished  # type: ignore[attr-defined]
+        assert [s.episode.id for s in finished] == [1, 2]
+        assert all(s.episode.task == "pick" for s in finished)
+        # The library ended episode 3, in progress, as aborted.
+        assert lib.episode_calls[-1] == ("end", (3, 1))
+        assert lib.running_episode is None
+        assert lib.episodes_runs == {}
+
+    def test_the_run_is_waited_on_in_short_slices(self, robot: Robot, lib: FakeRobotLib) -> None:
+        robot.run_episodes(None, 1)
+        assert lib.episodes_waits and all(0 < t <= 100 for t in lib.episodes_waits)
+
+    def test_ctrl_c_cancels_the_run_aborts_the_episode_and_is_raised_again(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        lib.interrupt_in = 2
+        with pytest.raises(KeyboardInterrupt) as raised:
+            robot.run_episodes(None, 3, max_steps=4)
+        assert lib.cancelled_episodes_runs, "the run was cancelled"
+        # The episode in progress was aborted before Ctrl-C was raised again;
+        # the one that finished before is kept.
+        assert lib.episode_calls[-1] == ("end", (2, 1))
+        assert [s.episode.id for s in raised.value.finished] == [1]  # type: ignore[attr-defined]
+        # After the cancel, the wait went on to the end.
+        assert lib.episodes_waits[-1] < 0
+        assert lib.episodes_runs == {}
+
+    def test_an_exception_of_before_each_has_the_finished_episodes(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        def before_each(index: int) -> None:
+            if index == 2:
+                raise RuntimeError("the scene could not be reset")
+
+        with pytest.raises(RuntimeError) as raised:
+            robot.run_episodes(None, 3, before_each)
+        assert [s.episode.id for s in raised.value.finished] == [1, 2]  # type: ignore[attr-defined]
 
     def test_a_keyboard_interrupt_in_before_each_stops_the_runs_too(
         self, robot: Robot, lib: FakeRobotLib
@@ -1038,9 +1082,10 @@ class TestRealLibrary:
             reactor_robot._robot._check(lib, status, error)
         assert run.value is None
         results = ctypes.c_void_p()
-        status = lib.reactor_episodes_run_wait(None, ctypes.byref(results), ctypes.byref(error))
+        status = lib.reactor_episodes_run_wait(None, -1, ctypes.byref(results), ctypes.byref(error))
         with pytest.raises(InvalidArgumentError, match="null"):
             reactor_robot._robot._check(lib, status, error)
+        lib.reactor_episodes_run_cancel(None)
         lib.reactor_episodes_run_free(None)
 
     def test_the_clock_never_goes_back(self) -> None:

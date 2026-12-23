@@ -16,6 +16,17 @@ experimental: before 1.0, a minor release may change its API.
   playback stats count it as failed. Before, the library could not tell, and
   counted and reported the row as played. Playback still goes on with the
   next row.
+- `Robot.run_episodes()` no longer loses the episodes that finished, nor
+  leaves the episode in progress running on the model, when it stops early.
+  On an error, or on Ctrl-C, it first ends the episode in progress as aborted;
+  the exception raised has the episodes that finished as its `finished`
+  attribute. Ctrl-C now reaches the run while it waits on the library, cancels
+  it, and is raised again once the episode was aborted. The native library
+  adds `reactor_episodes_run_cancel`, and `reactor_episodes_run_wait` takes a
+  `timeout_ms` and stores the finished episodes also on error. In Rust,
+  `Robot::run_episodes` takes a `CancelToken` and fails with
+  `RunEpisodesStopped`, which carries the finished episodes and the episode it
+  aborted.
 
 ### Changed
 

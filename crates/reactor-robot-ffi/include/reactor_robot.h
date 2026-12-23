@@ -47,6 +47,8 @@ extern "C" {
 /*
  * 7: reactor_robot_execute_fn returns an int: REACTOR_ROBOT_ROW_PLAYED for a
  *    row the robot played, any other value for one it did not.
+ *    reactor_episodes_run_wait() takes a timeout_ms, and stores the episodes
+ *    that finished also when the run stopped on an error.
  */
 #define REACTOR_ROBOT_ABI_VERSION 7
 
@@ -579,7 +581,8 @@ typedef int (*reactor_robot_before_each_fn)(size_t index, const char **error_out
  * library, so it may call this library's blocking functions on the robot.
  * It runs only while the robot's callbacks may: never once
  * reactor_robot_destroy() began, which waits for one in flight.  It and
- * user_data must stay callable until reactor_episodes_run_wait() returns.
+ * user_data must stay callable until the run's last
+ * reactor_episodes_run_wait() returns, or reactor_episodes_run_free().
  * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or run_out, or a
  * start_json that does not parse; *run_out is then untouched.
  */
@@ -595,23 +598,49 @@ int reactor_robot_episodes_run(
 );
 
 /*
- * Run the episodes in a row, and store how each turned out in
- * *results_json_out, a JSON array to release with reactor_robot_free_string():
- * one object per episode, in order, as reactor_episode_run_wait() reports
- * one.  Before each, before_each is called; the episode then starts and runs
- * as reactor_episode_run_wait() runs it.  The first error stops the run: the
- * episodes after it are not run, and one whose before_each stopped the run
- * is never started.
+ * Run the episodes in a row for at most timeout_ms milliseconds (negative: for
+ * as long as it takes; 0: only look), and store how each that finished turned
+ * out in *results_json_out, a JSON array to release with
+ * reactor_robot_free_string(): one object per episode, in order, as
+ * reactor_episode_run_wait() reports one.  Before each, before_each is called
+ * on the thread that waits; the episode then starts and runs as
+ * reactor_episode_run_wait() runs it.  The first error stops the run: the
+ * episodes after it are not run, and one whose before_each stopped the run is
+ * never started.  reactor_episodes_run_cancel() stops it too.  However the run
+ * stops early, it ends the episode in progress as aborted.
+ *
+ * The run moves on only while a thread waits on it: wait in short slices to
+ * stay responsive, as a binding that handles Ctrl-C does.
+ *
+ * REACTOR_ROBOT_PENDING at the timeout: the run goes on with the next wait,
+ * and *results_json_out is untouched.
  * REACTOR_ROBOT_CANCELLED when before_each returned anything but 0 (the
- * message names the episode and holds before_each's own, if any);
- * REACTOR_ROBOT_NOT_CONNECTED when the robot was destroyed before an
- * episode's before_each; otherwise as reactor_robot_start_episode() and
- * reactor_episode_run_wait().  *results_json_out is untouched on error.
+ * message names the episode and holds before_each's own, if any) or the run
+ * was cancelled; REACTOR_ROBOT_NOT_CONNECTED when the robot was destroyed
+ * before an episode's before_each; otherwise as reactor_robot_start_episode()
+ * and reactor_episode_run_wait().  On all of these, *results_json_out holds
+ * the episodes that finished before the run stopped, perhaps none.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL run or results_json_out, or a run
+ * already waited on to its end; *results_json_out is then untouched.
  * Do not call from inside a callback of this library.
  */
-int reactor_episodes_run_wait(ReactorEpisodesRun *run, char **results_json_out, char **error_out);
+int reactor_episodes_run_wait(ReactorEpisodesRun *run, int64_t timeout_ms, char **results_json_out, char **error_out);
 
-/* Release a run of episodes.  NULL is accepted. */
+/*
+ * Cancel a run of episodes, from any thread, also while another waits on it:
+ * the episode in progress stops and no other starts.  A before_each or a
+ * start_episode in flight finishes first.  The run then ends the episode in
+ * progress as aborted, and its wait returns REACTOR_ROBOT_CANCELLED with the
+ * episodes that finished before; wait on it to its end to know the episode
+ * was ended.  A run that already ended keeps its outcome.  NULL is accepted.
+ */
+void reactor_episodes_run_cancel(ReactorEpisodesRun *run);
+
+/*
+ * Release a run of episodes.  NULL is accepted.  A run not waited on to its
+ * end is cancelled and finishes in the background: it ends the episode in
+ * progress as aborted, and calls before_each no more.
+ */
 void reactor_episodes_run_free(ReactorEpisodesRun *run);
 
 /*

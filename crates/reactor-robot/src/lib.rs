@@ -141,7 +141,7 @@ pub use clock_offset::{
 pub use config::{Mode, RobotConfig};
 pub use episode::{
     Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
-    EpisodeState, EpisodeSummary, EpisodeTracker, RunEpisodesError, Spawner,
+    EpisodeState, EpisodeSummary, EpisodeTracker, RunEpisodesError, RunEpisodesStopped, Spawner,
     EPISODE_ANNOUNCE_TIMEOUT,
 };
 pub use execute::{
