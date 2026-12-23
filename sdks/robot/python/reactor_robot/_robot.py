@@ -32,6 +32,7 @@ from ._errors import (
     CaptureSkippedError,
     InvalidArgumentError,
     NotConnectedError,
+    RobotClosedError,
     RobotError,
     UnknownCameraError,  # noqa: F401 - re-exported from its old home
     UnknownTrackError,  # noqa: F401 - re-exported from its old home
@@ -1299,7 +1300,7 @@ class Robot:
         """The robot's handle for the length of the block; see `_take`.
 
         Raises:
-            RuntimeError: The robot is closed or not connected.
+            RobotClosedError: The robot is closed or not connected.
         """
         with self._maybe_lease() as handle:
             yield self._require_handle(what, handle)
@@ -1426,7 +1427,7 @@ class Robot:
         close meanwhile leaves it to `work`, and never waits for it.
 
         Raises:
-            RuntimeError: The robot is closed or not connected.
+            RobotClosedError: The robot is closed or not connected.
         """
         token, handle = self._take()
         try:
@@ -1441,7 +1442,7 @@ class Robot:
         if handle is _UNSET:
             handle = self._handle
         if handle is None:
-            raise RuntimeError(f"{what}: the robot is closed or not connected")
+            raise RobotClosedError(f"{what}: the robot is closed or not connected")
         return cast(int, handle)
 
     @property
@@ -1470,7 +1471,7 @@ class Robot:
         """The media the robot received since it connected.
 
         Raises:
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
             RobotError: The library predates this accessor.
         """
         self._require_accessors("media_received")
@@ -1502,7 +1503,7 @@ class Robot:
         """Start a capture stamped now on the robot's clock.
 
         Raises:
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         with self._lease("capture()") as handle:
             ptr = self._lib.reactor_robot_capture_begin(ctypes.c_void_p(handle))
@@ -1536,8 +1537,8 @@ class Robot:
             UnknownCameraError: A frame of a camera the robot did not publish;
                 nothing was sent.
             RobotError: The state was refused; the frames were queued.
-            RuntimeError: The robot is closed, or the capture was already sent
-                or released.
+            RobotClosedError: The robot is closed.
+            RuntimeError: The capture was already sent or released.
         """
         if capture._robot is not self:
             raise ValueError("send(): the capture belongs to another robot")
@@ -1668,7 +1669,7 @@ class Robot:
             RobotError: The model refused: an episode already runs, or a field
                 it cannot take; or the robot's role may not start episodes.
             TypeError: `metadata` is not JSON-serializable.
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
             RobotError: The library predates episodes.
         """
         self._require_episodes("start_episode()")
@@ -1730,7 +1731,7 @@ class Robot:
         Raises:
             InvalidArgumentError: `max_steps` is negative.
             RobotError: The library predates episode runs.
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         if not _ffi.has_robot_episode_runs(self._lib):
             raise RobotError(
@@ -1793,7 +1794,7 @@ class Robot:
                 none, or they aged out), or a request failed.
 
         Raises:
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
         lib = self._lib
@@ -1837,7 +1838,7 @@ class Robot:
                 writing failed; `path` may then hold part of the recording.
 
         Raises:
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
         lib = self._lib
@@ -1912,7 +1913,7 @@ class Robot:
         Raises:
             ValueError: `count` is negative.
             InvalidArgumentError: `max_steps` is negative.
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         if count < 0:
             raise ValueError(f"run_episodes(): count must be 0 or more, got {count}")
@@ -2059,7 +2060,7 @@ class Robot:
 
         Raises:
             RobotError: The library predates episodes.
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         self._require_episodes("end_episode()")
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
@@ -2140,7 +2141,7 @@ class Robot:
             RobotError: The model takes no report (its robot role may not
                 send ``executed``), the data channel refused it, or the library
                 predates ``executed()``.
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         if isinstance(rows, bool) or not isinstance(rows, int):
             raise TypeError(f"executed(): rows must be an int, not {rows!r}")
@@ -2641,7 +2642,7 @@ class Robot:
                 runs.
             UnknownCameraError: A reader of a camera the robot did not publish.
             NotConnectedError: The robot lost its session.
-            RuntimeError: The robot is closed or not connected.
+            RobotClosedError: The robot is closed or not connected.
         """
         rate = _check_hz(hz) if hz is not None else self._hz
         lib = self._lib

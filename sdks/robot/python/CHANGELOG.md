@@ -50,6 +50,14 @@ experimental: before 1.0, a minor release may change its API.
   `Robot.dropped_actions` counts those dropped. `on_actions(..., maxsize=n)`
   keeps the newest `n` (oldest dropped), and `maxsize=None` keeps the old
   unbounded queue. `Operator.actions()` keeps its bound of 64.
+- `CaptureSkippedError`, `CaptureFailedError` and `CaptureOtherEpisodeError`
+  are subclasses of `RobotError`, so `except RobotError` catches them. A
+  skipped capture is a normal outcome in streamed mode, as the model steps on
+  the newest observation.
+- A call on a robot that is closed, or never connected, raises the new
+  `RobotClosedError`, a subclass of `RobotError` and of `RuntimeError`, which
+  it raised before. One `except RobotError` now covers a closed robot and a
+  disconnected one (`NotConnectedError`).
 
 ### Changed
 
