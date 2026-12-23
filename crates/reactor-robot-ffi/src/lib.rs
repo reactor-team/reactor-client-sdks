@@ -52,8 +52,38 @@ pub use self::robot::{
     reactor_robot_stop, ReactorCapture, ReactorEpisodeRun, ReactorEpisodesRun,
     ReactorPendingOutcome, ReactorRobot, ReactorRobotActionRow, ReactorRobotActions,
     ReactorRobotConnect, ReactorRobotConnectionEvent, ReactorRobotFrame, ReactorRobotHold,
-    ReactorRobotSet,
+    ReactorRobotSet, REACTOR_ROBOT_ROW_PLAYED,
 };
+
+/// The version of the C ABI `libreactor_robot` exposes, reported by
+/// [`reactor_robot_abi_version`] and defined as `REACTOR_ROBOT_ABI_VERSION`
+/// in `reactor_robot.h`.
+///
+/// Bump it when an existing declaration changes or is removed: a parameter
+/// added or removed, a type changed, a return value repurposed, a function
+/// taken out. Do **not** bump it when a function is added: a binding built
+/// against the older version calls every function it knows about exactly as
+/// before.
+///
+/// It continues the numbering of `libreactor_ffi`'s `REACTOR_ABI_VERSION`,
+/// which carried these functions up to version 6.
+///
+/// 7: the execute callback (`reactor_robot_execute_fn`) returns an `int`,
+/// `REACTOR_ROBOT_ROW_PLAYED` for a row the robot played.
+pub const ABI_VERSION: u32 = 7;
+
+/// The ABI version, so a binding can refuse a library it was not built for.
+///
+/// The ABI parity check compares the hand-written copies of this ABI by
+/// function name; arity and types are not checked. A callback whose return
+/// type changed still links and still resolves, and then reads a value the
+/// other side never wrote. This is the guard that turns that into a message.
+///
+/// Takes no handle and no lock: it is readable before anything is created.
+#[no_mangle]
+pub extern "C" fn reactor_robot_abi_version() -> u32 {
+    ABI_VERSION
+}
 
 /// Release a string this library returned: an `error_out` message, or the
 /// JSON or text a `reactor_robot_*` or `reactor_operator_*` call returns for
@@ -68,5 +98,38 @@ pub use self::robot::{
 pub unsafe extern "C" fn reactor_robot_free_string(s: *mut c_char) {
     if !s.is_null() {
         drop(CString::from_raw(s));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The version exists twice: here as a constant, and in the header as the
+    /// REACTOR_ROBOT_ABI_VERSION macro a binding compiles against. This test
+    /// keeps the two copies one number.
+    #[test]
+    fn the_headers_macro_matches_the_version_this_library_reports() {
+        const MARKER: &str = "#define REACTOR_ROBOT_ABI_VERSION ";
+        let header = include_str!("../include/reactor_robot.h");
+        assert_eq!(
+            header.matches(MARKER).count(),
+            1,
+            "reactor_robot.h must define REACTOR_ROBOT_ABI_VERSION exactly once"
+        );
+        let declared: u32 = header
+            .split(MARKER)
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .expect("unreachable: the marker was just counted")
+            .trim()
+            .parse()
+            .expect("REACTOR_ROBOT_ABI_VERSION must be an integer");
+        assert_eq!(
+            declared, ABI_VERSION,
+            "reactor_robot.h defines REACTOR_ROBOT_ABI_VERSION as {declared}, lib.rs \
+             reports {ABI_VERSION}. Bump both, or neither."
+        );
+        assert_eq!(reactor_robot_abi_version(), ABI_VERSION);
     }
 }

@@ -36,7 +36,7 @@ use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
     ActionRow, Actions, Clock, ExecutedError, ExecutedReport, Executor, Next, Playback, Robot,
-    RobotConfig,
+    RobotConfig, RowOutcome,
 };
 use serde_json::{json, Value};
 
@@ -159,6 +159,7 @@ fn the_executor_reports_each_chunk_after_its_last_row_without_the_rows_that_fail
             if row.index == 1 {
                 panic!("the robot refused the row");
             }
+            RowOutcome::Played
         }),
     );
     let reports = Arc::clone(&events);
@@ -187,6 +188,48 @@ fn the_executor_reports_each_chunk_after_its_last_row_without_the_rows_that_fail
     if events.contains(&"row 1".to_string()) {
         assert_eq!(stats.failed, 1);
     }
+}
+
+#[test]
+fn the_executor_counts_a_row_whose_callback_failed_as_not_played_and_leaves_it_out_of_the_report() {
+    let clock = Clock::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let rows = Arc::clone(&events);
+    let executor = Executor::start(
+        clock,
+        Arc::new(move |row: ActionRow| {
+            rows.lock().unwrap().push(format!("row {}", row.index));
+            if row.index == 1 {
+                RowOutcome::Failed
+            } else {
+                RowOutcome::Played
+            }
+        }),
+    );
+    let reports = Arc::clone(&events);
+    executor.on_done(Arc::new(move |report: ExecutedReport| {
+        reports
+            .lock()
+            .unwrap()
+            .push(format!("done {} {}", report.step, report.rows));
+    }));
+
+    // Captured 30 ms ahead, so every row is still to come.
+    executor.offer(chunk(6, clock.now_us() + 30_000, 3, 15.0));
+    wait_until("the report", || {
+        events.lock().unwrap().iter().any(|e| e.starts_with("done"))
+    });
+
+    let events = events.lock().unwrap().clone();
+    let stats = executor.stats();
+    let handed = events.iter().filter(|e| e.starts_with("row")).count() as u64;
+    // Each row was handed on or skipped as late; a loaded machine may make
+    // some late, but row 1, when handed on, failed.
+    assert_eq!(handed + stats.late, 3, "{events:?}");
+    let failed = u64::from(events.contains(&"row 1".to_string()));
+    assert_eq!(stats.failed, failed, "{events:?}");
+    assert_eq!(stats.played, handed - failed, "{events:?}");
+    assert_eq!(events.last().unwrap(), &format!("done 6 {}", stats.played));
 }
 
 /// A local runtime's HTTP API and signaling, serving one session of a model
@@ -456,6 +499,35 @@ async fn execute_reports_each_chunk_it_played_with_the_rows_played_not_received(
     assert_eq!(transport.executed()[1].0, 4);
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(transport.executed().len(), 2);
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_whose_execute_callback_failed_is_not_reported_nor_counted_as_played() {
+    let (robot, transport) = robot(config(), true);
+    connect(&robot).await;
+    let handed = Arc::new(Mutex::new(Vec::new()));
+    let rows = Arc::clone(&handed);
+    robot.execute(move |row| {
+        rows.lock().unwrap().push(row.index);
+        if row.index == 1 {
+            RowOutcome::Failed
+        } else {
+            RowOutcome::Played
+        }
+    });
+
+    // Three rows from now, 20 ms apart.
+    transport.broadcast(actions(2, robot.clock().now_us(), 3));
+    wait_for("the report", || transport.executed().len() == 1).await;
+
+    let handed = handed.lock().unwrap().clone();
+    let stats = robot.playback_stats().unwrap();
+    let failed = u64::from(handed.contains(&1));
+    assert_eq!(stats.failed, failed, "{handed:?}");
+    assert_eq!(stats.played, handed.len() as u64 - failed, "{handed:?}");
+    assert_eq!(stats.played + stats.failed + stats.late, 3);
+    assert_eq!(transport.executed()[0], (2, stats.played));
     robot.disconnect().await;
 }
 

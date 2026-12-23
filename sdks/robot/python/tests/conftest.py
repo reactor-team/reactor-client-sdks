@@ -445,8 +445,10 @@ class FakeRobotLib:
         thread.start()
         thread.join()
 
-    def play(self, step: int, index: int, values: list[float], rows: int = 2) -> None:
-        """Hand one row to the execute callback, from another thread."""
+    def play(self, step: int, index: int, values: list[float], rows: int = 2) -> int:
+        """Hand one row to the execute callback, from another thread, and
+        return what it answered: `_ffi.ROW_PLAYED` or another value."""
+        answered: list[int] = []
 
         def run() -> None:
             raw_values = (ctypes.c_double * len(values))(*values)
@@ -461,9 +463,10 @@ class FakeRobotLib:
                 dt_ms=20.0,
                 episode_id=0,
             )
-            self.execute_callback(ctypes.pointer(raw), None)
+            answered.append(self.execute_callback(ctypes.pointer(raw), None))
 
         self._on_thread(run)
+        return answered[0]
 
     def hold(self, reason: bytes, last_step: int, detail: bytes | None) -> None:
         """Hand one hold to the hold callback, from another thread."""

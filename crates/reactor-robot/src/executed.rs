@@ -10,10 +10,11 @@
 //!
 //! `rows` counts the rows the robot played, not the rows it received: a row
 //! skipped because its time had passed, one dropped because a newer chunk
-//! replaced its own, and one whose callback panicked are not counted. A model
-//! whose policy steps on the robot's report (`trigger = "executed"`) waits for
-//! it before it takes its next observation, and reads the rows on that
-//! observation; any other model reads the rows and never waits. The model
+//! replaced its own, and one whose callback failed or panicked are not
+//! counted. A model whose policy steps on the robot's report (`trigger =
+//! "executed"`) waits for it before it takes its next observation, and reads
+//! the rows on that observation; any other model reads the rows and never
+//! waits. The model
 //! counts a report only for the newest chunk it sent, and ignores one for any
 //! other step.
 //!

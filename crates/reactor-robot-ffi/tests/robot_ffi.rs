@@ -1200,7 +1200,7 @@ unsafe fn text(s: *const c_char) -> Option<String> {
     (!s.is_null()).then(|| CStr::from_ptr(s).to_str().unwrap().to_owned())
 }
 
-unsafe extern "C" fn play_row(row: *const ReactorRobotActionRow, user_data: *mut c_void) {
+unsafe extern "C" fn play_row(row: *const ReactorRobotActionRow, user_data: *mut c_void) -> c_int {
     let followed = &*(user_data as *const Followed);
     let r = &*row;
     let values = std::slice::from_raw_parts(r.values, r.columns).to_vec();
@@ -1210,6 +1210,7 @@ unsafe extern "C" fn play_row(row: *const ReactorRobotActionRow, user_data: *mut
         .lock()
         .unwrap()
         .push((r.step, r.index, values, r.due_us));
+    REACTOR_ROBOT_ROW_PLAYED
 }
 
 unsafe extern "C" fn heard_hold(hold: *const ReactorRobotHold, user_data: *mut c_void) {

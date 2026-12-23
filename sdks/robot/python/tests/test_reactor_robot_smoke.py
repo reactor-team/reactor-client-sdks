@@ -395,6 +395,19 @@ class TestPlaybackHoldsAndConnection:
         lib.play(0, 0, [0.0])
         assert "arm fault" in caplog.text
 
+    def test_a_row_the_callback_raised_on_is_reported_to_the_library_as_not_played(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        def play(row: ActionRow) -> None:
+            if row.index == 1:
+                raise ValueError("arm fault")
+
+        robot.execute(play)
+        # The library counts a row whose callback answers anything but
+        # ROW_PLAYED as failed, and leaves it out of the executed report.
+        assert lib.play(4, 0, [0.0]) == _ffi.ROW_PLAYED
+        assert lib.play(4, 1, [0.0]) != _ffi.ROW_PLAYED
+
     def test_holds_without_a_loop_reach_the_callback_on_the_library_thread(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:

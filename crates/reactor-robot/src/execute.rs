@@ -117,8 +117,8 @@ pub struct PlaybackStats {
     pub chunks: u64,
     /// Rows played: handed on when due, less those that failed.
     pub played: u64,
-    /// Rows handed on whose callback panicked, or due while no callback
-    /// was set, so they did not play.
+    /// Rows handed on whose callback returned [`RowOutcome::Failed`] or
+    /// panicked, so they did not play.
     pub failed: u64,
     /// Rows skipped because their time passed before the player reached
     /// them.
@@ -279,8 +279,27 @@ impl Playback {
     }
 }
 
-/// The callback each row is handed to.
-pub type RowCallback = Arc<dyn Fn(ActionRow) + Send + Sync + 'static>;
+/// What became of a row handed to the execute callback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RowOutcome {
+    /// The robot played the row.
+    #[default]
+    Played,
+    /// The robot did not play the row: it counts in
+    /// [`PlaybackStats::failed`], not as played, and its chunk's
+    /// [`ExecutedReport`] leaves it out.
+    Failed,
+}
+
+/// A callback that returns nothing played every row it was handed.
+impl From<()> for RowOutcome {
+    fn from((): ()) -> Self {
+        RowOutcome::Played
+    }
+}
+
+/// The callback each row is handed to; it says whether the row played.
+pub type RowCallback = Arc<dyn Fn(ActionRow) -> RowOutcome + Send + Sync + 'static>;
 
 /// The callback each chunk's report is handed to, once it is done.
 pub type DoneCallback = Arc<dyn Fn(ExecutedReport) + Send + Sync + 'static>;
@@ -293,8 +312,9 @@ pub type DoneCallback = Arc<dyn Fn(ExecutedReport) + Send + Sync + 'static>;
 /// callback that takes longer than `dt_ms` makes the rows after it late, and
 /// they are skipped. An executor never runs without a callback, so a chunk
 /// offered as soon as it exists has every row that is due handed on. A
-/// callback that panics loses that row; the next one plays as usual. It
-/// counts as [`PlaybackStats::failed`], not as played.
+/// callback that returns [`RowOutcome::Failed`], or panics, loses that row;
+/// the next one plays as usual. It counts as [`PlaybackStats::failed`], not
+/// as played, and the chunk's [`ExecutedReport`] leaves it out.
 ///
 /// Once every row of a chunk was reached, the thread hands the chunk's
 /// [`ExecutedReport`] to the callback set with [`Executor::on_done`], on the
@@ -414,10 +434,19 @@ fn play(shared: &Shared, clock: Clock) {
                 drop(state);
                 let (step, index) = (row.step(), row.index);
                 let handed = row.clone();
-                let played = catch_unwind(AssertUnwindSafe(|| callback(handed))).is_ok();
-                if !played {
-                    log::warn!("the execute callback panicked on row {index} of step {step}");
-                }
+                let played = match catch_unwind(AssertUnwindSafe(|| callback(handed))) {
+                    Ok(RowOutcome::Played) => true,
+                    // The callback says why, if it wants to: the host's error
+                    // is its own to log.
+                    Ok(RowOutcome::Failed) => {
+                        log::debug!("the execute callback failed row {index} of step {step}");
+                        false
+                    }
+                    Err(_) => {
+                        log::warn!("the execute callback panicked on row {index} of step {step}");
+                        false
+                    }
+                };
                 state = shared.state.lock().unwrap();
                 if !played {
                     state.playback.fail(&row);

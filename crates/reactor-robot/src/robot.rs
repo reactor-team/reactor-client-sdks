@@ -65,7 +65,7 @@ use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeSummary,
     RunEpisodesError, Spawner,
 };
-use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
+use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback, RowOutcome};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::hold::{Hold, HoldMonitor};
@@ -782,10 +782,16 @@ impl Robot {
     /// late. It plays the same chunks [`Robot::on_actions`] receives, and
     /// each before that callback runs.
     ///
+    /// The callback returns what became of the row: nothing, or
+    /// [`RowOutcome::Played`], when the robot played it;
+    /// [`RowOutcome::Failed`] when it did not, which counts the row as
+    /// failed, not played. Playback goes on with the next row either way.
+    ///
     /// Once every row of a chunk was reached, the robot reports to the model
     /// how many of them played, with `executed {step, rows}`, unless
     /// [`RobotConfig::auto_executed`] is off. Rows skipped as late, dropped
-    /// by a newer chunk, or whose callback panicked are not counted; a chunk
+    /// by a newer chunk, or whose callback failed or panicked are not
+    /// counted; a chunk
     /// replaced before its end is not reported ([`executed`](crate::executed)).
     /// A model whose role list does not offer `executed` gets no report.
     ///
@@ -793,8 +799,11 @@ impl Robot {
     /// connections; what was queued is dropped at [`Robot::disconnect`] and
     /// whenever the session stops being ready, and the next connection's
     /// steps start afresh.
-    pub fn execute(&self, callback: impl Fn(ActionRow) + Send + Sync + 'static) {
-        let callback: RowCallback = Arc::new(callback);
+    pub fn execute<R>(&self, callback: impl Fn(ActionRow) -> R + Send + Sync + 'static)
+    where
+        R: Into<RowOutcome>,
+    {
+        let callback: RowCallback = Arc::new(move |row| callback(row).into());
         let mut slot = self.executor.lock().unwrap();
         if let Some(executor) = slot.as_ref() {
             executor.set(callback);

@@ -9,6 +9,24 @@ experimental: before 1.0, a minor release may change its API.
 
 ## [Unreleased]
 
+### Fixed
+
+- A row whose `Robot.execute` callback raised now counts as not played, as the
+  docstring said: the robot's `executed` report leaves it out, and the
+  playback stats count it as failed. Before, the library could not tell, and
+  counted and reported the row as played. Playback still goes on with the
+  next row.
+
+### Changed
+
+- `libreactor_robot` has an ABI version of its own, 7:
+  `reactor_robot_abi_version()` and `REACTOR_ROBOT_ABI_VERSION` in
+  `reactor_robot.h`. `reactor_robot` refuses a library of another version at
+  load with `AbiMismatchError`. Version 7 changes the execute callback,
+  `reactor_robot_execute_fn`: it returns an `int`, `REACTOR_ROBOT_ROW_PLAYED`
+  (0) for a row the robot played and any other value for one it did not. In
+  Rust, `Robot::execute` takes a callback that returns `()` or a `RowOutcome`.
+
 ## [0.1.0]
 
 ### Added

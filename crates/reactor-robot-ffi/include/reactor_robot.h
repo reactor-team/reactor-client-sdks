@@ -30,6 +30,28 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
+/* ── ABI version ──────────────────────────────────────────────────────────── */
+
+/*
+ * The version of this ABI, as a monotonic integer.
+ *
+ * REACTOR_ROBOT_ABI_VERSION is what the header you compile against says;
+ * reactor_robot_abi_version() is what the library you load says.  Compare
+ * them at startup and refuse to run when they differ: a declaration that
+ * changed still links and still resolves, and then misbehaves at the call.
+ *
+ * It is bumped when an existing declaration below changes or is removed, not
+ * when a function is added.  It continues the numbering of REACTOR_ABI_VERSION
+ * in reactor_ffi.h, whose library carried these functions up to version 6.
+ */
+/*
+ * 7: reactor_robot_execute_fn returns an int: REACTOR_ROBOT_ROW_PLAYED for a
+ *    row the robot played, any other value for one it did not.
+ */
+#define REACTOR_ROBOT_ABI_VERSION 7
+
+uint32_t reactor_robot_abi_version(void);
+
 /* ── Strings ──────────────────────────────────────────────────────────────── */
 
 /*
@@ -353,7 +375,12 @@ typedef struct ReactorRobotActionRow {
     uint64_t      episode_id;       /* 0 when the model runs no episodes */
 } ReactorRobotActionRow;
 
-typedef void (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void *user_data);
+/* What a reactor_robot_execute_fn returns for a row the robot played.  Any
+ * other value says the row did not play: it counts as failed, not played, and
+ * the chunk's executed report leaves it out. */
+#define REACTOR_ROBOT_ROW_PLAYED 0
+
+typedef int (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void *user_data);
 
 /*
  * Set the callback that plays the actions, one row at a time, each when it is
@@ -361,7 +388,9 @@ typedef void (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void 
  * before.  A row whose time passed is skipped; a chunk of a later step
  * replaces the rows not yet played; a chunk of an older step is ignored.  It
  * runs on a thread of the SDK of its own, one row at a time, each chunk before
- * the actions callback gets it: hand the row to the robot and return.  Once
+ * the actions callback gets it: hand the row to the robot and return
+ * REACTOR_ROBOT_ROW_PLAYED, or any other value when the robot could not play
+ * it; playback goes on with the next row either way.  Once
  * every row of a chunk was reached, the robot reports how many played with
  * executed {step, rows}, when its role may send it.  The rows still queued are
  * dropped when the connection is lost.

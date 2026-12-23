@@ -146,6 +146,7 @@ pub use episode::{
 };
 pub use execute::{
     due_us, ActionRow, DoneCallback, Executor, Next, Offer, Playback, PlaybackStats, RowCallback,
+    RowOutcome,
 };
 pub use executed::{ExecutedError, ExecutedReport, EXECUTED};
 pub use future::{CancelToken, Cancelled, FutureError, RobotFuture};

@@ -956,15 +956,19 @@ class Robot:
 
         self._trampoline = _ffi.ROBOT_ON_ACTIONS_FN(deliver)
 
-        def play(raw: Any, _user_data: Any) -> None:
-            # On the library's playback thread: never raise into it.
+        def play(raw: Any, _user_data: Any) -> int:
+            # On the library's playback thread: never raise into it. A row the
+            # callback raised on, or that no callback took, did not play.
             try:
                 robot = weak()
                 callback = None if robot is None else robot._execute
-                if callback is not None:
-                    callback(ActionRow._from_native(raw.contents))
+                if callback is None:
+                    return _ffi.ROW_FAILED
+                callback(ActionRow._from_native(raw.contents))
             except Exception:
                 _log.exception("error in the execute callback")
+                return _ffi.ROW_FAILED
+            return _ffi.ROW_PLAYED
 
         def hold(raw: Any, _user_data: Any) -> None:
             try:
@@ -1959,8 +1963,10 @@ class Robot:
         caller's nor the one `on_actions` uses, one row at a time, in order:
         it should hand the row to the robot and return, as one that takes
         longer than ``dt_ms`` makes the rows after it late. An exception it
-        raises is logged, and that row counts as not played. It plays the same
-        chunks `on_actions` gets, each before that callback.
+        raises is logged, and that row counts as not played: the
+        ``executed`` report leaves it out, and playback goes on with the next
+        row. It plays the same chunks `on_actions` gets, each before that
+        callback.
 
         Once every row of a chunk was reached, the robot reports to the model
         how many played, with ``executed {step, rows}``, when its role may
