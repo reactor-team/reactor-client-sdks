@@ -43,6 +43,13 @@ experimental: before 1.0, a minor release may change its API.
   at all. A `close()` while a call is in progress on another thread no longer
   frees the native robot under that call: the robot is released once the call
   returns.
+- `Robot.on_actions` without an event loop no longer queues chunks for
+  `dispatch()` without limit. After a stall, `dispatch()` delivered every
+  queued chunk, oldest first, so the robot acted on stale chunks. By default
+  only the newest chunk waits now: a newer one replaces it, and
+  `Robot.dropped_actions` counts those dropped. `on_actions(..., maxsize=n)`
+  keeps the newest `n` (oldest dropped), and `maxsize=None` keeps the old
+  unbounded queue. `Operator.actions()` keeps its bound of 64.
 
 ### Changed
 

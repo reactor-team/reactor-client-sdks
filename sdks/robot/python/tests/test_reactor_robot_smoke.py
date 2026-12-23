@@ -187,11 +187,51 @@ class TestCaptureAndSend:
 
 
 class TestActions:
+    def test_by_default_only_the_newest_chunk_waits_for_dispatch(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[int] = []
+        robot.on_actions(lambda a: seen.append(a.step))
+        for step in range(3):
+            lib.deliver(step, step + 1, [[0.0]])
+
+        assert robot.dispatch() == 1
+        assert seen == [2], "after a stall the robot acts on the newest chunk only"
+        assert robot.dropped_actions == 2
+
+    def test_with_maxsize_the_newest_chunks_wait_and_the_oldest_are_dropped(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[int] = []
+        robot.on_actions(lambda a: seen.append(a.step), maxsize=2)
+        for step in range(5):
+            lib.deliver(step, step + 1, [[0.0]])
+
+        assert robot.dispatch() == 2
+        assert seen == [3, 4]
+        assert robot.dropped_actions == 3
+
+    def test_maxsize_none_keeps_every_chunk(self, lib: FakeRobotLib, robot: Robot) -> None:
+        seen: list[int] = []
+        robot.on_actions(lambda a: seen.append(a.step), maxsize=None)
+        for step in range(4):
+            lib.deliver(step, step + 1, [[0.0]])
+
+        assert robot.dispatch() == 4
+        assert seen == [0, 1, 2, 3]
+        assert robot.dropped_actions == 0
+
+    def test_a_maxsize_that_cannot_be_is_refused(self, robot: Robot) -> None:
+        with pytest.raises(ValueError, match="maxsize"):
+            robot.on_actions(print, maxsize=0)
+        with pytest.raises(TypeError, match="maxsize"):
+            robot.on_actions(print, maxsize=1.5)  # type: ignore[arg-type]
+
     def test_without_a_loop_actions_run_on_the_thread_that_dispatches(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
         seen: list[tuple[Actions, str]] = []
-        robot.on_actions(lambda a: seen.append((a, threading.current_thread().name)))
+        robot.on_actions(lambda a: seen.append((a, threading.current_thread().name)), maxsize=None)
 
         lib.deliver(0, 1010, [[1.0, 2.0], [3.0, 4.0]], names=["x", "y"], extra={"k": 1})
         lib.deliver(1, 1020, [[5.0, 6.0]])
@@ -218,7 +258,7 @@ class TestActions:
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
         seen: list[Actions] = []
-        robot.on_actions(seen.append)
+        robot.on_actions(seen.append, maxsize=None)
         lib.deliver(0, 1, [[0.0]], episode_id=3)
         lib.deliver(1, 2, [[0.0]], episode_id=0)
 
@@ -229,7 +269,7 @@ class TestActions:
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
         seen: list[Actions] = []
-        robot.on_actions(seen.append)
+        robot.on_actions(seen.append, maxsize=None)
         lib.deliver(0, 1, [[0.0]], capture_to_action_ms=47.9)
         lib.deliver(1, 2, [[0.0]])
 
@@ -274,7 +314,7 @@ class TestActions:
             if actions.step == 0:
                 raise ValueError("boom")
 
-        robot.on_actions(on_actions)
+        robot.on_actions(on_actions, maxsize=None)
         lib.deliver(0, 1, [[0.0]])
         lib.deliver(1, 2, [[0.0]])
 
@@ -303,7 +343,7 @@ class TestActions:
             finally:
                 running.release()
 
-        robot.on_actions(on_actions)
+        robot.on_actions(on_actions, maxsize=None)
         lib.deliver(0, 1, [[0.0]])
         lib.deliver(1, 2, [[0.0]])
         first = threading.Thread(target=robot.dispatch)

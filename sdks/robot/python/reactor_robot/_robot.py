@@ -988,9 +988,12 @@ class Robot:
         self._lock = threading.Lock()
         self._route: tuple[ActionsCallback, asyncio.AbstractEventLoop | None] | None = None
         # The actions on their way to the callback, on its loop or for
-        # dispatch(); close() drops what it still holds.
+        # dispatch(), where only the newest waits by default (`on_actions`);
+        # close() drops what it still holds.
         self._calls = _Dispatcher(
-            "actions callback", "actions arrived after the event loop closed; dropping them"
+            "actions callback",
+            "actions arrived after the event loop closed; dropping them",
+            maxsize=1,
         )
         # The captures sent whose outcome the library has not handed back
         # yet, by the key passed to it as user_data. Held weakly: a future
@@ -2171,6 +2174,7 @@ class Robot:
         callback: Any = _UNSET,
         *,
         loop: asyncio.AbstractEventLoop | None = None,
+        maxsize: int | None = 1,
     ) -> Any:
         """Set the callback that receives the actions, replacing the one before;
         None stops delivery. Actions arriving while none is set are dropped.
@@ -2185,11 +2189,32 @@ class Robot:
         as `run` does. Either way it gets the actions once each, in the order
         they arrived, one call at a time. An exception it raises is logged.
 
+        Without a loop, only the newest chunk waits for `dispatch` by default:
+        a newer one replaces it, so after a stall the robot acts on the newest
+        chunk, never on stale ones. `dropped_actions` counts those replaced.
+        Code that wants every chunk passes a larger `maxsize`, which keeps the
+        newest `maxsize` chunks and drops the oldest, or None, which keeps
+        them all.
+
+        Args:
+            callback: The callback, or None to stop delivery.
+            loop: The event loop to run it on.
+            maxsize: How many chunks wait for `dispatch` at most; 1 or more,
+                or None for no limit.
+
         Raises:
-            TypeError: `callback` is neither callable nor None.
+            TypeError: `callback` is neither callable nor None, or `maxsize`
+                is not an int.
+            ValueError: `maxsize` is below 1.
         """
+        if maxsize is not None:
+            if isinstance(maxsize, bool) or not isinstance(maxsize, int):
+                raise TypeError(f"on_actions(): maxsize must be an int or None, not {maxsize!r}")
+            if maxsize < 1:
+                raise ValueError(f"on_actions(): maxsize must be 1 or more, not {maxsize}")
         if callback is _UNSET:
-            return lambda fn: self.on_actions(fn, loop=loop)
+            return lambda fn: self.on_actions(fn, loop=loop, maxsize=maxsize)
+        self._calls.set_maxsize(maxsize)
         if callback is None:
             self._route = None
             return None
@@ -2718,6 +2743,12 @@ class Robot:
             return False
         _check(lib, status, error)
         return True
+
+    @property
+    def dropped_actions(self) -> int:
+        """Chunks that waited for `dispatch` and were dropped unrun, as newer
+        ones replaced them beyond the `maxsize` of `on_actions`."""
+        return self._calls.dropped
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
         """Run the actions callbacks waiting for a thread, on this one.

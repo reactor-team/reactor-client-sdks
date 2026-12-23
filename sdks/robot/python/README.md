@@ -97,6 +97,10 @@ with Robot("my-policy", api_key="...") as robot:   # connects; closes on the way
   running event loop, it runs on that loop and may be `async def`; otherwise it
   runs on whichever thread calls `dispatch()`. Either way: once per step, in
   order, one at a time.
+- Without a loop, only the newest chunk waits for `dispatch()`: a newer one
+  replaces it, so after a stall the robot never acts on stale chunks, and
+  `robot.dropped_actions` counts those replaced. `on_actions(cb, maxsize=n)`
+  keeps the newest `n` instead, and `maxsize=None` keeps them all.
 - `send()` consumes the capture, whether or not it succeeds. Leaving the `with`
   block closes it to more frames; leaving it on an exception releases it unsent.
 

@@ -7,7 +7,6 @@ import asyncio
 import collections
 import json
 import logging
-import queue
 import threading
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
@@ -153,6 +152,9 @@ class _Dispatcher:
     Each queued call carries the generation it was queued in; `close` moves
     to the next and drops what waits, so nothing queued before it runs after.
 
+    The calls waiting for `dispatch` are kept up to `maxsize` (None: no
+    limit): one more drops the oldest, counted in `dropped`.
+
     `what` names the callbacks in what it logs, and `late` is what it logs
     for an argument that arrives once the loop it was meant for closed.
     """
@@ -161,16 +163,41 @@ class _Dispatcher:
         self,
         what: str = "callback",
         late: str = "a callback's argument arrived after the event loop closed; dropping it",
+        maxsize: int | None = None,
     ) -> None:
         self._what = what
         self._late = late
         self._generation = 0
-        self._pending: queue.SimpleQueue[_Call] = queue.SimpleQueue()
+        # The calls waiting for dispatch(), and their bound; under `_ready`.
+        self._pending: collections.deque[_Call] = collections.deque()
+        self._maxsize = maxsize
+        self._dropped = 0
+        self._ready = threading.Condition(threading.Lock())
         # Held by the thread running dispatch(), so callbacks run one at a time.
         self._dispatch_lock = threading.Lock()
         # Touched only on the loop the calls were posted to.
         self._on_loop: collections.deque[_Call] = collections.deque()
         self._drain: asyncio.Task[None] | None = None
+
+    @property
+    def dropped(self) -> int:
+        """Calls dropped from the `dispatch` queue, as newer ones replaced
+        them, since it was made."""
+        with self._ready:
+            return self._dropped
+
+    def set_maxsize(self, maxsize: int | None) -> None:
+        """Keep at most `maxsize` calls waiting for `dispatch` (None: no
+        limit); the oldest waiting beyond it are dropped now."""
+        with self._ready:
+            self._maxsize = maxsize
+            self._trim()
+
+    def _trim(self) -> None:
+        """Drop the oldest calls waiting beyond the bound; under `_ready`."""
+        while self._maxsize is not None and len(self._pending) > self._maxsize:
+            self._pending.popleft()
+            self._dropped += 1
 
     def post(
         self,
@@ -182,12 +209,23 @@ class _Dispatcher:
         it before, or for `dispatch` without one. From any thread."""
         generation = self._generation
         if loop is None:
-            self._pending.put((generation, callback, argument))
+            with self._ready:
+                self._pending.append((generation, callback, argument))
+                self._trim()
+                self._ready.notify()
             return
         try:
             loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, argument)
         except RuntimeError:
             _log.debug(self._late)
+
+    def _take(self, timeout: float | None) -> _Call | None:
+        """The oldest call waiting for `dispatch`, waiting up to `timeout`
+        seconds (None: for ever) for one; None when none came."""
+        with self._ready:
+            if not self._pending and timeout != 0:
+                self._ready.wait_for(lambda: bool(self._pending), timeout)
+            return self._pending.popleft() if self._pending else None
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
         """Run the calls waiting for a thread, on this one: wait up to
@@ -196,14 +234,8 @@ class _Dispatcher:
         take turns."""
         with self._dispatch_lock:
             ran = 0
-            try:
-                if timeout == 0:
-                    item = self._pending.get_nowait()
-                else:
-                    item = self._pending.get(timeout=timeout)
-            except queue.Empty:
-                return 0
-            while True:
+            item = self._take(timeout)
+            while item is not None:
                 generation, callback, argument = item
                 if generation == self._generation:
                     try:
@@ -214,20 +246,15 @@ class _Dispatcher:
                     except Exception:
                         _log.exception("error in %s %r", self._what, callback)
                     ran += 1
-                try:
-                    item = self._pending.get_nowait()
-                except queue.Empty:
-                    return ran
+                item = self._take(0)
+            return ran
 
     def close(self) -> None:
         """Drop every call queued and not run yet, for a thread or a loop; a
         call already running finishes."""
         self._generation += 1
-        while True:
-            try:
-                self._pending.get_nowait()
-            except queue.Empty:
-                break
+        with self._ready:
+            self._pending.clear()
 
     def _enqueue_on_loop(self, generation: int, callback: _Callback, argument: Any) -> None:
         """On the loop: queue the call for the one task that runs callbacks
