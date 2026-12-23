@@ -65,7 +65,7 @@ For an evaluation, `run_episodes` runs a number of episodes in a row, each
 until the model, an operator or its own step limit ends it, and returns how
 each turned out::
 
-    results = robot.run_episodes("pick the cube", 10, reset_scene, max_steps=200)
+    results = robot.run_episodes("pick the cube", 10, reset_scene, max_steps=200).result()
 
 An `Operator` joins the session a robot started and watches what the model
 shows: a camera by its name, which resumes the camera's view
@@ -110,9 +110,9 @@ dataset or an MCAP file::
 
     with robot.episode(task="pick the cube") as ep:
         ...
-    for step in ep.steps():
+    for step in ep.steps().result():
         print(step.step, step.capture_time_us, step.chunk)
-    ep.record("episodes/0001")
+    ep.record("episodes/0001").result()
 
 Have the SDK play each chunk on the robot's clock with `execute`, hear why
 the robot holds with `on_hold`, and follow its connection, which it gets back

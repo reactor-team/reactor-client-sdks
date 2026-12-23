@@ -12,8 +12,11 @@ The tests at the end run against the real library and skip without a build.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import ctypes
 import json
+import os
+import signal
 import threading
 from pathlib import Path
 from typing import Any
@@ -615,6 +618,85 @@ class TestPlaybackHoldsAndConnection:
 # ── episodes ───────────────────────────────────────────────────────────────
 
 
+class TestNoLockAcrossTheNetwork:
+    """A call that waits on the network holds no lock of the robot, so stop()
+    and the robot's other calls never wait for it."""
+
+    def test_stop_returns_at_once_from_another_thread_while_end_episode_waits(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.end_gate = threading.Event()
+        ending = robot.end_episode(1)
+        assert lib.ending.wait(5), "end_episode is in the library"
+        stopped = threading.Event()
+
+        def stop() -> None:
+            robot.stop()
+            stopped.set()
+
+        threading.Thread(target=stop).start()
+        # end_episode still waits: stop() did not wait for it.
+        assert stopped.wait(5)
+        assert lib.stops == 1
+        assert not ending.done()
+        # The robot's other calls go on too.
+        robot.send_observation(state={"q": [0.0]})
+        lib.end_gate.set()
+        assert ending.result(5) is False
+
+    def test_stop_from_a_signal_handler_returns_while_end_episode_waits(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.end_gate = threading.Event()
+        previous = signal.signal(signal.SIGUSR1, lambda *_: robot.stop())
+        try:
+            ending = robot.end_episode(1)
+            assert lib.ending.wait(5)
+            # The handler runs on this thread, before kill() returns to Python.
+            os.kill(os.getpid(), signal.SIGUSR1)
+            assert lib.stops == 1
+        finally:
+            signal.signal(signal.SIGUSR1, previous)
+            lib.end_gate.set()
+        assert ending.result(5) is False
+
+    def test_stop_never_waits_for_the_robots_lock(self, lib: FakeRobotLib, robot: Robot) -> None:
+        # A signal handler interrupts its thread anywhere, even while that
+        # thread holds the robot's lock: stop() must not take it.
+        with robot._lock:
+            robot.stop()
+        assert lib.stops == 1
+
+    def test_close_while_a_call_holds_the_robot_releases_it_once_the_call_returns(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.end_gate = threading.Event()
+        ending = robot.end_episode(1)
+        assert lib.ending.wait(5)
+        robot.close()
+        # The library still uses the robot: it is not destroyed under it.
+        assert lib.destroyed == []
+        lib.end_gate.set()
+        assert ending.result(5) is False
+        # The call that gave the robot back last released it, on a thread of
+        # its own: once that thread ends, the robot is destroyed.
+        for thread in threading.enumerate():
+            if thread.name == "reactor-robot-close":
+                thread.join(5)
+        assert lib.destroyed == [42]
+
+    def test_the_episode_calls_return_futures(self, lib: FakeRobotLib, robot: Robot) -> None:
+        episode = robot.start_episode()
+        for future in (
+            robot.end_episode(episode),
+            robot.episode_steps(episode),
+            robot.run_episode(episode),
+            robot.run_episodes(None, 1),
+        ):
+            assert isinstance(future, reactor_robot.RobotFuture)
+            future.result(5)
+
+
 class TestEpisodes:
     def test_the_block_starts_the_episode_with_its_fields_and_ends_it(
         self, lib: FakeRobotLib, robot: Robot
@@ -660,7 +742,7 @@ class TestEpisodes:
         with robot.episode() as ep:
             lib.running_episode = None  # the model's step limit ended it
         assert lib.episode_calls[-1] == ("end", (ep.id, 0))
-        assert robot.end_episode(ep) is False
+        assert robot.end_episode(ep).result(5) is False
 
     def test_a_refused_start_raises_and_runs_no_block(
         self, lib: FakeRobotLib, robot: Robot
@@ -776,7 +858,7 @@ class TestRunEpisodes:
             assert lib.running_episode is None
             lib.episode_calls.append(("before_each", index))
 
-        results = robot.run_episodes("pick the cube", 3, before_each, max_steps=20)
+        results = robot.run_episodes("pick the cube", 3, before_each, max_steps=20).result(5)
 
         assert [r.episode.id for r in results] == [1, 2, 3]
         assert all(r.episode.task == "pick the cube" for r in results)
@@ -811,10 +893,10 @@ class TestRunEpisodes:
             return wait(run, timeout_ms, results_out, error_out)
 
         lib.reactor_episodes_run_wait = record  # type: ignore[method-assign]
-        robot.run_episodes(None, 2)
-        robot.run_episodes("pick", 1, max_steps=5)
+        robot.run_episodes(None, 2).result(5)
+        robot.run_episodes("pick", 1, max_steps=5).result(5)
         assert seen == [({}, 2, -1, True), ({"task": "pick"}, 1, 5, True)]
-        assert robot.run_episodes("pick", 0) == []
+        assert robot.run_episodes("pick", 0).result(5) == []
         assert len(seen) == 2, "no episode to run: the library is not called"
 
     def test_the_first_library_error_stops_the_runs_with_its_status(
@@ -824,7 +906,7 @@ class TestRunEpisodes:
         lib.episode_status = _ffi.ROBOT_NOT_CONNECTED
         lib.error_message = b"the robot is not connected"
         with pytest.raises(NotConnectedError, match="not connected"):
-            robot.run_episodes(None, 3, called.append)
+            robot.run_episodes(None, 3, called.append).result(5)
         assert called == [0]
         assert lib.episodes_runs == {}
 
@@ -832,7 +914,7 @@ class TestRunEpisodes:
         self, robot: Robot, lib: FakeRobotLib
     ) -> None:
         with robot.episode(task="pick the cube") as ep:
-            result = ep.run()
+            result = ep.run().result(5)
         assert lib.episode_calls[1] == ("run", (1, -1))
         assert (result.episode, result.result, result.steps) == (ep, "success", 7)
         assert result.reached_max_steps is False
@@ -856,7 +938,7 @@ class TestRunEpisodes:
             thread.join(timeout=5)
 
         lib.on_wait = send_from_another_thread
-        robot.start_episode().run(max_steps=1)
+        robot.start_episode().run(max_steps=1).result(5)
 
         assert sent.is_set(), "send() waited on the running episode"
         assert len(lib.sent) == 1
@@ -868,7 +950,7 @@ class TestRunEpisodes:
         lib.run_status = _ffi.ROBOT_NOT_CONNECTED
         lib.error_message = b"the robot disconnected while episode 1 ran"
         with pytest.raises(NotConnectedError, match="disconnected"):
-            episode.run()
+            episode.run().result(5)
         assert lib.runs == {}
 
     def test_the_first_error_stops_the_runs(self, robot: Robot, lib: FakeRobotLib) -> None:
@@ -877,7 +959,7 @@ class TestRunEpisodes:
                 raise RuntimeError("the scene could not be reset")
 
         with pytest.raises(RuntimeError, match="reset") as raised:
-            robot.run_episodes(None, 3, before_each)
+            robot.run_episodes(None, 3, before_each).result(5)
         assert [call for call, _ in lib.episode_calls] == ["start", "run"]
         # The exception before_each raised, as it raised it.
         assert type(raised.value) is RuntimeError
@@ -888,7 +970,7 @@ class TestRunEpisodes:
     ) -> None:
         lib.fail_in = 3
         with pytest.raises(RobotError, match="episode 3 failed") as raised:
-            robot.run_episodes("pick", 5, max_steps=4)
+            robot.run_episodes("pick", 5, max_steps=4).result(5)
         finished = raised.value.finished  # type: ignore[attr-defined]
         assert [s.episode.id for s in finished] == [1, 2]
         assert all(s.episode.task == "pick" for s in finished)
@@ -897,23 +979,60 @@ class TestRunEpisodes:
         assert lib.running_episode is None
         assert lib.episodes_runs == {}
 
-    def test_the_run_is_waited_on_in_short_slices(self, robot: Robot, lib: FakeRobotLib) -> None:
-        robot.run_episodes(None, 1)
-        assert lib.episodes_waits and all(0 < t <= 100 for t in lib.episodes_waits)
+    def test_the_run_runs_on_a_thread_of_its_own_and_returns_a_future(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        threads: list[str] = []
+        future = robot.run_episodes(
+            None, 2, lambda i: threads.append(threading.current_thread().name)
+        )
+        assert isinstance(future, reactor_robot.RobotFuture)
+        assert [s.episode.id for s in future.result(5)] == [1, 2]
+        assert threads and threading.current_thread().name not in threads
+        assert lib.episodes_waits == [-1], "one wait, to the end of the run"
+
+    def test_cancelling_the_future_aborts_the_episode_in_progress(
+        self, robot: Robot, lib: FakeRobotLib
+    ) -> None:
+        lib.block_in = 2
+        future = robot.run_episodes(None, 3, max_steps=4)
+        assert lib.blocked.wait(5)
+        assert future.cancel()
+        with pytest.raises(concurrent.futures.CancelledError):
+            future.result(5)
+        assert lib.cancelled_episodes_runs
+        assert future._settled.wait(5)  # type: ignore[attr-defined]
+        assert lib.episode_calls[-1] == ("end", (2, 1))
+        assert lib.episodes_runs == {}
 
     def test_ctrl_c_cancels_the_run_aborts_the_episode_and_is_raised_again(
         self, robot: Robot, lib: FakeRobotLib
     ) -> None:
-        lib.interrupt_in = 2
+        lib.block_in = 2
+        future = robot.run_episodes(None, 3, max_steps=4)
+
+        class CtrlC:
+            """The wait of `result`, which Ctrl-C interrupts once episode 2 runs:
+            Python raises KeyboardInterrupt out of the wait then."""
+
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def result(self, timeout: float | None = None) -> Any:
+                assert lib.blocked.wait(5)
+                raise KeyboardInterrupt
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        future._future = CtrlC(future._future)  # type: ignore[assignment]
         with pytest.raises(KeyboardInterrupt) as raised:
-            robot.run_episodes(None, 3, max_steps=4)
+            future.result(10)
         assert lib.cancelled_episodes_runs, "the run was cancelled"
         # The episode in progress was aborted before Ctrl-C was raised again;
         # the one that finished before is kept.
         assert lib.episode_calls[-1] == ("end", (2, 1))
         assert [s.episode.id for s in raised.value.finished] == [1]  # type: ignore[attr-defined]
-        # After the cancel, the wait went on to the end.
-        assert lib.episodes_waits[-1] < 0
         assert lib.episodes_runs == {}
 
     def test_an_exception_of_before_each_has_the_finished_episodes(
@@ -924,7 +1043,7 @@ class TestRunEpisodes:
                 raise RuntimeError("the scene could not be reset")
 
         with pytest.raises(RuntimeError) as raised:
-            robot.run_episodes(None, 3, before_each)
+            robot.run_episodes(None, 3, before_each).result(5)
         assert [s.episode.id for s in raised.value.finished] == [1, 2]  # type: ignore[attr-defined]
 
     def test_a_keyboard_interrupt_in_before_each_stops_the_runs_too(
@@ -934,7 +1053,7 @@ class TestRunEpisodes:
             raise KeyboardInterrupt
 
         with pytest.raises(KeyboardInterrupt):
-            robot.run_episodes(None, 3, before_each)
+            robot.run_episodes(None, 3, before_each).result(5)
         assert lib.episode_calls == []
 
     def test_arguments_out_of_range_are_refused(self, robot: Robot, lib: FakeRobotLib) -> None:
@@ -953,7 +1072,7 @@ class TestEpisodeResults:
         self, robot: Robot, lib: FakeRobotLib
     ) -> None:
         episode = robot.start_episode(task="pick the cube")
-        (step,) = episode.steps()
+        (step,) = episode.steps().result(5)
         assert isinstance(step, reactor_robot.EpisodeStep)
         assert (step.number, step.step) == (5, 4)
         assert (step.capture_time_us, step.episode_id) == (1_000_200, episode.id)
@@ -970,14 +1089,14 @@ class TestEpisodeResults:
         self, robot: Robot, lib: FakeRobotLib, tmp_path: Path
     ) -> None:
         episode = robot.start_episode()
-        recording = episode.record(tmp_path / "ep")
+        recording = episode.record(tmp_path / "ep").result(5)
         assert lib.recorded == [(episode.id, str(tmp_path / "ep"))]
         assert recording.path == tmp_path / "ep"
         assert recording.session_id == "sess_1"
         assert recording.episode["result"] == "success"
         assert (recording.cameras, recording.steps) == (["scene"], [4, 5])
         # By its id as well as by the episode.
-        robot.record_episode(7, "elsewhere")
+        robot.record_episode(7, "elsewhere").result(5)
         assert lib.recorded[-1] == (7, "elsewhere")
 
     def test_a_failed_read_raises_with_the_library_message(
@@ -986,11 +1105,11 @@ class TestEpisodeResults:
         lib.results_status = _ffi.ROBOT_CORE_ERROR
         lib.error_message = b"session sess_1 has no step results"
         with pytest.raises(RobotError, match="no step results"):
-            robot.episode_steps(1)
+            robot.episode_steps(1).result(5)
         lib.results_status = _ffi.ROBOT_INVALID_ARGUMENT
         lib.error_message = b"ep is not empty"
         with pytest.raises(InvalidArgumentError, match="not empty"):
-            robot.record_episode(1, "ep")
+            robot.record_episode(1, "ep").result(5)
 
     def test_an_episode_not_started_by_a_robot_has_no_results(self) -> None:
         episode = reactor_robot.Episode(id=1, task=None, seed=None, metadata={})

@@ -34,8 +34,25 @@ experimental: before 1.0, a minor release may change its API.
   drop it. `OperatorActions` has it too. The native `ReactorRobotActions`
   ends with `capture_to_action_ms` and `has_capture_to_action_ms`, and Rust
   `Actions` has `capture_to_action_ms: Option<f64>`.
+- `Robot.stop()` can no longer deadlock. The robot held one lock across the
+  network calls of `start_episode`, `end_episode`, `record_episode` and
+  `episode_steps`, and `stop()`, `send()`, `capture()` and `run_stats` waited
+  for it; a signal handler that called `stop()` while the main thread was in
+  one of those calls never returned. The robot now holds its lock only to read
+  its state, never across a native call that waits, and `stop()` takes no lock
+  at all. A `close()` while a call is in progress on another thread no longer
+  frees the native robot under that call: the robot is released once the call
+  returns.
 
 ### Changed
+
+- **Breaking:** `Robot.end_episode()`, `record_episode()`, `episode_steps()`,
+  `run_episode()` and `run_episodes()`, and `Episode.run()`, `steps()` and
+  `record()`, return a `RobotFuture`, as every other call that goes over the
+  network does: `await` it, or block on it with `result(timeout)`. They used to
+  block and return the value. `before_each` of `run_episodes` runs on the run's
+  own thread; cancelling its future, or Ctrl-C while `result()` waits, cancels
+  the run and aborts the episode in progress.
 
 - `libreactor_robot` has an ABI version of its own, 7:
   `reactor_robot_abi_version()` and `REACTOR_ROBOT_ABI_VERSION` in

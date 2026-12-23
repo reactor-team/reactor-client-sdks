@@ -71,13 +71,18 @@ class FakeRobotLib:
         # episode in progress, and whether it was cancelled.
         self.episodes_progress: dict[int, dict[str, Any]] = {}
         self.cancelled_episodes_runs: list[int] = []
-        # Ctrl-C arrives while the run waits with episode `interrupt_in` (from
-        # 1) in progress: the wait raises KeyboardInterrupt, as the signal
-        # handler does once the library returns.
-        self.interrupt_in: int | None = None
+        # The run's episode `block_in` (from 1) runs until the run is
+        # cancelled; `blocked` is set once it runs.
+        self.block_in: int | None = None
+        self.blocked = threading.Event()
+        self.cancelled_run = threading.Event()
         # The run's episode `fail_in` (from 1) fails with this status.
         self.fail_in: int | None = None
         self.episodes_waits: list[int] = []
+        self.stops = 0
+        # While set and not released, end_episode waits on the network.
+        self.end_gate: threading.Event | None = None
+        self.ending = threading.Event()
         self.results_status = _ffi.ROBOT_OK
         self.recorded: list[tuple[int, str]] = []
         # What reactor_robot_executed answers: the step reported, or a failure.
@@ -240,6 +245,9 @@ class FakeRobotLib:
         assert _value(robot) == 42
         episode_id, aborted = _value(episode_id), _value(aborted)
         self.episode_calls.append(("end", (episode_id, aborted)))
+        if self.end_gate is not None:
+            self.ending.set()
+            self.end_gate.wait()
         if self.episode_status != _ffi.ROBOT_OK:
             return self._fail(error_out, self.episode_status)
         ended = self.running_episode == episode_id
@@ -335,9 +343,12 @@ class FakeRobotLib:
             if status != _ffi.ROBOT_OK:
                 return stopped(status)
             progress["running"] = episode_id.value
-            if self.interrupt_in == index + 1:
-                self.interrupt_in = None
-                raise KeyboardInterrupt
+            if self.block_in == index + 1:
+                self.blocked.set()
+                self.cancelled_run.wait()
+                self.error_message = b"the run of episodes was cancelled"
+                self._fail(error_out, _ffi.ROBOT_CANCELLED)
+                return stopped(_ffi.ROBOT_CANCELLED)
             if self.fail_in == index + 1:
                 self.error_message = f"episode {index + 1} failed".encode()
                 self._fail(error_out, _ffi.ROBOT_CORE_ERROR)
@@ -357,7 +368,10 @@ class FakeRobotLib:
 
     def reactor_episodes_run_cancel(self, run: Any) -> None:
         self.cancelled_episodes_runs.append(_value(run))
-        self.episodes_progress[_value(run)]["cancelled"] = True
+        self.episodes_progress.setdefault(
+            _value(run), {"results": [], "running": None, "cancelled": False}
+        )["cancelled"] = True
+        self.cancelled_run.set()
 
     def reactor_episodes_run_free(self, run: Any) -> None:
         self.freed_episodes_runs.append(_value(run))
@@ -441,6 +455,7 @@ class FakeRobotLib:
         raise AssertionError("no run is started here")
 
     def reactor_robot_stop(self, robot) -> int:
+        self.stops += 1
         return _ffi.ROBOT_OK
 
     def reactor_robot_run_stats(self, robot, out, error_out) -> int:
