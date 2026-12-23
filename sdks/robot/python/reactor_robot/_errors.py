@@ -43,11 +43,27 @@ class CommandNotAllowedError(RobotError):
     lists them; nothing was sent."""
 
 
-class CaptureSkippedError(Exception):
+class RobotClosedError(RobotError, RuntimeError):
+    """A call on a robot that is closed, or never connected: it has no native
+    robot to call.
+
+    Also a `RuntimeError`, which such a call raised before, so code that
+    catches that keeps working. Its `status` is `REACTOR_ROBOT_NOT_CONNECTED`.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(_ffi.ROBOT_NOT_CONNECTED, message)
+
+
+class CaptureSkippedError(RobotError):
     """A capture got no actions: the model answered a newer one first.
 
     In streamed mode the model steps on the newest observation it has, so a
-    capture it never stepped on is answered by none.
+    capture it never stepped on is answered by none. This is a normal outcome
+    in streamed mode, not a failure: a robot that sends faster than the model
+    steps sees it for most captures, and simply uses the newer actions.
+
+    Its `status` is `REACTOR_ROBOT_OK`: the library reported no error.
 
     Attributes:
         capture_time_us: The stamp of the capture that got no actions.
@@ -56,16 +72,17 @@ class CaptureSkippedError(Exception):
 
     def __init__(self, capture_time_us: int, answered_capture_time_us: int) -> None:
         super().__init__(
+            _ffi.ROBOT_OK,
             f"capture {capture_time_us} us was skipped: the model answered capture "
-            f"{answered_capture_time_us} us first"
+            f"{answered_capture_time_us} us first",
         )
         self.capture_time_us = capture_time_us
         self.answered_capture_time_us = answered_capture_time_us
 
 
-class CaptureFailedError(Exception):
+class CaptureFailedError(RobotError):
     """A capture got no actions: the policy failed on the step that observed
-    it.
+    it. Its `status` is `REACTOR_ROBOT_CORE_ERROR`.
 
     Attributes:
         step: The step that failed, counted from 0 in the session.
@@ -75,16 +92,18 @@ class CaptureFailedError(Exception):
 
     def __init__(self, step: int, capture_time_us: int, reason: str) -> None:
         super().__init__(
-            f"the policy failed on step {step} (capture {capture_time_us} us): {reason}"
+            _ffi.ROBOT_CORE_ERROR,
+            f"the policy failed on step {step} (capture {capture_time_us} us): {reason}",
         )
         self.step = step
         self.capture_time_us = capture_time_us
         self.reason = reason
 
 
-class CaptureOtherEpisodeError(Exception):
+class CaptureOtherEpisodeError(RobotError):
     """A capture got no actions: the model answered it in an episode other
     than the one running, and the chunk was dropped, as every such chunk is.
+    Its `status` is `REACTOR_ROBOT_OK`: the library reported no error.
 
     Attributes:
         capture_time_us: The stamp of the capture.
@@ -93,8 +112,9 @@ class CaptureOtherEpisodeError(Exception):
 
     def __init__(self, capture_time_us: int, episode_id: int | None) -> None:
         super().__init__(
+            _ffi.ROBOT_OK,
             f"the actions of capture {capture_time_us} us belong to episode "
-            f"{episode_id!r}, not the one running"
+            f"{episode_id!r}, not the one running",
         )
         self.capture_time_us = capture_time_us
         self.episode_id = episode_id

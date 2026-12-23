@@ -30,6 +30,32 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
+/* ── ABI version ──────────────────────────────────────────────────────────── */
+
+/*
+ * The version of this ABI, as a monotonic integer.
+ *
+ * REACTOR_ROBOT_ABI_VERSION is what the header you compile against says;
+ * reactor_robot_abi_version() is what the library you load says.  Compare
+ * them at startup and refuse to run when they differ: a declaration that
+ * changed still links and still resolves, and then misbehaves at the call.
+ *
+ * It is bumped when an existing declaration below changes or is removed, not
+ * when a function is added.  It continues the numbering of REACTOR_ABI_VERSION
+ * in reactor_ffi.h, whose library carried these functions up to version 6.
+ */
+/*
+ * 7: reactor_robot_execute_fn returns an int: REACTOR_ROBOT_ROW_PLAYED for a
+ *    row the robot played, any other value for one it did not.
+ *    reactor_episodes_run_wait() takes a timeout_ms, and stores the episodes
+ *    that finished also when the run stopped on an error.
+ *    ReactorRobotActions ends with capture_to_action_ms and
+ *    has_capture_to_action_ms.
+ */
+#define REACTOR_ROBOT_ABI_VERSION 7
+
+uint32_t reactor_robot_abi_version(void);
+
 /* ── Strings ──────────────────────────────────────────────────────────────── */
 
 /*
@@ -119,6 +145,14 @@ typedef struct ReactorRobotActions {
     double             observation_age_ms;
     uint64_t           episode_id;         /* from 1 in the session; 0 when the
                                               model runs no episodes */
+    double             capture_to_action_ms;     /* from the capture on the robot
+                                                    to the chunk sent, across both
+                                                    clocks; valid only when
+                                                    has_capture_to_action_ms */
+    int                has_capture_to_action_ms; /* 1 when the runtime sent it; 0
+                                                    before the robot reported its
+                                                    clock offset, or from a
+                                                    runtime that does not */
 } ReactorRobotActions;
 
 typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, void *user_data);
@@ -353,7 +387,12 @@ typedef struct ReactorRobotActionRow {
     uint64_t      episode_id;       /* 0 when the model runs no episodes */
 } ReactorRobotActionRow;
 
-typedef void (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void *user_data);
+/* What a reactor_robot_execute_fn returns for a row the robot played.  Any
+ * other value says the row did not play: it counts as failed, not played, and
+ * the chunk's executed report leaves it out. */
+#define REACTOR_ROBOT_ROW_PLAYED 0
+
+typedef int (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void *user_data);
 
 /*
  * Set the callback that plays the actions, one row at a time, each when it is
@@ -361,7 +400,9 @@ typedef void (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void 
  * before.  A row whose time passed is skipped; a chunk of a later step
  * replaces the rows not yet played; a chunk of an older step is ignored.  It
  * runs on a thread of the SDK of its own, one row at a time, each chunk before
- * the actions callback gets it: hand the row to the robot and return.  Once
+ * the actions callback gets it: hand the row to the robot and return
+ * REACTOR_ROBOT_ROW_PLAYED, or any other value when the robot could not play
+ * it; playback goes on with the next row either way.  Once
  * every row of a chunk was reached, the robot reports how many played with
  * executed {step, rows}, when its role may send it.  The rows still queued are
  * dropped when the connection is lost.
@@ -550,7 +591,8 @@ typedef int (*reactor_robot_before_each_fn)(size_t index, const char **error_out
  * library, so it may call this library's blocking functions on the robot.
  * It runs only while the robot's callbacks may: never once
  * reactor_robot_destroy() began, which waits for one in flight.  It and
- * user_data must stay callable until reactor_episodes_run_wait() returns.
+ * user_data must stay callable until the run's last
+ * reactor_episodes_run_wait() returns, or reactor_episodes_run_free().
  * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or run_out, or a
  * start_json that does not parse; *run_out is then untouched.
  */
@@ -566,23 +608,49 @@ int reactor_robot_episodes_run(
 );
 
 /*
- * Run the episodes in a row, and store how each turned out in
- * *results_json_out, a JSON array to release with reactor_robot_free_string():
- * one object per episode, in order, as reactor_episode_run_wait() reports
- * one.  Before each, before_each is called; the episode then starts and runs
- * as reactor_episode_run_wait() runs it.  The first error stops the run: the
- * episodes after it are not run, and one whose before_each stopped the run
- * is never started.
+ * Run the episodes in a row for at most timeout_ms milliseconds (negative: for
+ * as long as it takes; 0: only look), and store how each that finished turned
+ * out in *results_json_out, a JSON array to release with
+ * reactor_robot_free_string(): one object per episode, in order, as
+ * reactor_episode_run_wait() reports one.  Before each, before_each is called
+ * on the thread that waits; the episode then starts and runs as
+ * reactor_episode_run_wait() runs it.  The first error stops the run: the
+ * episodes after it are not run, and one whose before_each stopped the run is
+ * never started.  reactor_episodes_run_cancel() stops it too.  However the run
+ * stops early, it ends the episode in progress as aborted.
+ *
+ * The run moves on only while a thread waits on it: wait in short slices to
+ * stay responsive, as a binding that handles Ctrl-C does.
+ *
+ * REACTOR_ROBOT_PENDING at the timeout: the run goes on with the next wait,
+ * and *results_json_out is untouched.
  * REACTOR_ROBOT_CANCELLED when before_each returned anything but 0 (the
- * message names the episode and holds before_each's own, if any);
- * REACTOR_ROBOT_NOT_CONNECTED when the robot was destroyed before an
- * episode's before_each; otherwise as reactor_robot_start_episode() and
- * reactor_episode_run_wait().  *results_json_out is untouched on error.
+ * message names the episode and holds before_each's own, if any) or the run
+ * was cancelled; REACTOR_ROBOT_NOT_CONNECTED when the robot was destroyed
+ * before an episode's before_each; otherwise as reactor_robot_start_episode()
+ * and reactor_episode_run_wait().  On all of these, *results_json_out holds
+ * the episodes that finished before the run stopped, perhaps none.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL run or results_json_out, or a run
+ * already waited on to its end; *results_json_out is then untouched.
  * Do not call from inside a callback of this library.
  */
-int reactor_episodes_run_wait(ReactorEpisodesRun *run, char **results_json_out, char **error_out);
+int reactor_episodes_run_wait(ReactorEpisodesRun *run, int64_t timeout_ms, char **results_json_out, char **error_out);
 
-/* Release a run of episodes.  NULL is accepted. */
+/*
+ * Cancel a run of episodes, from any thread, also while another waits on it:
+ * the episode in progress stops and no other starts.  A before_each or a
+ * start_episode in flight finishes first.  The run then ends the episode in
+ * progress as aborted, and its wait returns REACTOR_ROBOT_CANCELLED with the
+ * episodes that finished before; wait on it to its end to know the episode
+ * was ended.  A run that already ended keeps its outcome.  NULL is accepted.
+ */
+void reactor_episodes_run_cancel(ReactorEpisodesRun *run);
+
+/*
+ * Release a run of episodes.  NULL is accepted.  A run not waited on to its
+ * end is cancelled and finishes in the background: it ends the episode in
+ * progress as aborted, and calls before_each no more.
+ */
 void reactor_episodes_run_free(ReactorEpisodesRun *run);
 
 /*

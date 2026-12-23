@@ -169,7 +169,7 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
             )
             ended = await asyncio.to_thread(operator.end_episode, "failure")
             assert ended is not None and (ended.id, ended.result) == (second.id, "failure")
-            summary = await asyncio.to_thread(robot.run_episode, second)
+            summary = await robot.run_episode(second)
             assert (summary.episode.id, summary.result) == (second.id, "failure")
             await _rest(op_second)
             assert op_second.ended == ended
@@ -227,9 +227,9 @@ async def test_run_episodes_runs_each_in_the_library_and_stops_at_the_first_erro
     scenes: list[int] = []
 
     def before_each(index: int) -> None:
-        # A blocking call of the library from inside its own loop: episode
+        # A call of the library from inside its own loop, waited on: episode
         # 1_000_000 never ran, so nothing is sent.
-        assert robot.end_episode(1_000_000) is False
+        assert robot.end_episode(1_000_000).result(TIMEOUT_S) is False
         scenes.append(index)
 
     def stop_at_one(index: int) -> None:
@@ -252,9 +252,7 @@ async def test_run_episodes_runs_each_in_the_library_and_stops_at_the_first_erro
         streamer = asyncio.create_task(stream())
         try:
             results = await asyncio.wait_for(
-                asyncio.to_thread(
-                    robot.run_episodes, "pick the cube", 2, before_each, WANTED_ACTIONS
-                ),
+                robot.run_episodes("pick the cube", 2, before_each, WANTED_ACTIONS),
                 timeout=TIMEOUT_S,
             )
             assert scenes == [0, 1]
@@ -266,7 +264,7 @@ async def test_run_episodes_runs_each_in_the_library_and_stops_at_the_first_erro
             scenes.clear()
             try:
                 await asyncio.wait_for(
-                    asyncio.to_thread(robot.run_episodes, None, 3, stop_at_one, WANTED_ACTIONS),
+                    robot.run_episodes(None, 3, stop_at_one, WANTED_ACTIONS),
                     timeout=TIMEOUT_S,
                 )
             except LookupError as error:

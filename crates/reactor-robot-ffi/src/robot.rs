@@ -53,8 +53,8 @@ use reactor_core::state::ReactorStatus;
 use reactor_robot::{
     ActionRow, Actions, CancelToken, Capture, CaptureError, Clock, ConnectionEvent, EpisodeError,
     EpisodeStart, EpisodeStep, EpisodeSummary, ExecutedError, FutureError, Hold, Image, Mode,
-    PendingError, ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError, SendError,
-    DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
+    PendingError, ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError, RowOutcome,
+    SendError, DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
 };
 
 use reactor_ffi_support::callbacks::{CallbackGate, Quiescence};
@@ -70,8 +70,8 @@ mod run;
 
 pub(crate) use actions::ActionsView;
 pub use episodes::{
-    reactor_episodes_run_free, reactor_episodes_run_wait, reactor_robot_episodes_run,
-    ReactorEpisodesRun, ReactorRobotBeforeEachFn,
+    reactor_episodes_run_cancel, reactor_episodes_run_free, reactor_episodes_run_wait,
+    reactor_robot_episodes_run, ReactorEpisodesRun, ReactorRobotBeforeEachFn,
 };
 use run::RunExit;
 pub use run::{
@@ -207,6 +207,13 @@ pub struct ReactorRobotActions {
     /// The episode the step ran in, numbered from 1 in the session; 0 from a
     /// model that runs no episodes.
     pub episode_id: u64,
+    /// Milliseconds from the capture on the robot to the runtime sending the
+    /// chunk, across both clocks; valid only when `has_capture_to_action_ms`
+    /// is 1.
+    pub capture_to_action_ms: f64,
+    /// 1 when the runtime sent `capture_to_action_ms`; 0 before the robot
+    /// reported its clock offset, or from a runtime that does not send it.
+    pub has_capture_to_action_ms: c_int,
 }
 
 /// The callback actions are handed to.
@@ -1813,8 +1820,16 @@ pub struct ReactorRobotActionRow {
     pub episode_id: u64,
 }
 
-/// The callback each row is handed to.
-pub type ReactorRobotExecuteFn = unsafe extern "C" fn(*const ReactorRobotActionRow, *mut c_void);
+/// The callback each row is handed to. It returns
+/// [`REACTOR_ROBOT_ROW_PLAYED`] when the robot played the row, any other
+/// value when it did not: that row counts as failed, not played, and the
+/// chunk's `executed` report leaves it out.
+pub type ReactorRobotExecuteFn =
+    unsafe extern "C" fn(*const ReactorRobotActionRow, *mut c_void) -> c_int;
+
+/// What a [`ReactorRobotExecuteFn`] returns for a row the robot played. Any
+/// other value says the row did not play.
+pub const REACTOR_ROBOT_ROW_PLAYED: c_int = 0;
 
 /// A hold, as it started, handed to the callback set with
 /// [`reactor_robot_on_hold`].
@@ -1869,7 +1884,10 @@ pub type ReactorRobotOnConnectionFn =
 /// runs on one thread of the SDK, never the caller's nor the one the actions
 /// callback runs on, one row at a time, in order: it should hand the row to
 /// the robot and return. It plays the same chunks the actions callback
-/// receives, each before that callback runs. Once every row of a chunk was
+/// receives, each before that callback runs. It returns
+/// [`REACTOR_ROBOT_ROW_PLAYED`] (0) for a row the robot played, and any other
+/// value for one it did not, which counts as failed, not played; playback
+/// goes on with the next row either way. Once every row of a chunk was
 /// reached, the robot reports to the model how many played, with
 /// `executed {step, rows}`, when its role may send it. The rows still queued
 /// are dropped when the connection is lost.
@@ -1910,11 +1928,15 @@ pub unsafe extern "C" fn reactor_robot_execute(
             episode_id: row.actions.episode_id.unwrap_or(0),
         };
         let Some(_admitted) = gate.enter() else {
-            return;
+            // The robot is being destroyed: the row never reached the host.
+            return RowOutcome::Failed;
         };
         // SAFETY: the host vouched for the callback and its user_data until
         // destroy, which the gate keeps.
-        unsafe { callback(&raw, user_data.0 as *mut c_void) };
+        match unsafe { callback(&raw, user_data.0 as *mut c_void) } {
+            REACTOR_ROBOT_ROW_PLAYED => RowOutcome::Played,
+            _ => RowOutcome::Failed,
+        }
     });
     REACTOR_ROBOT_OK
 }

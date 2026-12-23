@@ -47,6 +47,8 @@ class ReactorRobotActions(ctypes.Structure):
         ("generate_ms", ctypes.c_double),
         ("observation_age_ms", ctypes.c_double),
         ("episode_id", ctypes.c_uint64),  # from 1; 0 when the model runs no episodes
+        ("capture_to_action_ms", ctypes.c_double),  # valid when has_capture_to_action_ms
+        ("has_capture_to_action_ms", ctypes.c_int),  # 1 when the runtime sent it
     ]
 
 
@@ -97,8 +99,18 @@ class ReactorRobotActionRow(ctypes.Structure):
     ]
 
 
-# (const ReactorRobotActionRow*, void*) -> void
-ROBOT_EXECUTE_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(ReactorRobotActionRow), ctypes.c_void_p)
+# (const ReactorRobotActionRow*, void*) -> int: ROW_PLAYED, or any other value
+# for a row the robot did not play.
+ROBOT_EXECUTE_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.POINTER(ReactorRobotActionRow), ctypes.c_void_p
+)
+
+#: What `ROBOT_EXECUTE_FN` returns for a row the robot played
+#: (``REACTOR_ROBOT_ROW_PLAYED``).
+ROW_PLAYED = 0
+#: What `ROBOT_EXECUTE_FN` returns for a row the robot did not play: any value
+#: but `ROW_PLAYED`.
+ROW_FAILED = 1
 
 
 class ReactorRobotHold(ctypes.Structure):
@@ -230,6 +242,43 @@ OPERATOR_EPISODES_READY_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 # ---------------------------------------------------------------------------
 
 
+# The ABI these signatures describe, equal to REACTOR_ROBOT_ABI_VERSION in
+# reactor_robot.h, which the Rust side pins with a test.
+ABI_VERSION = 7
+
+
+class AbiMismatchError(RuntimeError):
+    """The loaded libreactor_robot speaks an ABI version this SDK cannot use.
+
+    ctypes resolves every symbol by name, so a library of another version loads
+    cleanly and then misreads a changed signature at the call: an older library
+    reads no status from the execute callback. Checking the version first turns
+    that into this error.
+    """
+
+
+def _check_abi_version(lib: ctypes.CDLL) -> None:
+    """Refuse a library that does not speak `ABI_VERSION`, before a signature is used."""
+    try:
+        abi_version = lib.reactor_robot_abi_version
+    except AttributeError:
+        raise AbiMismatchError(
+            f"reactor_robot speaks libreactor_robot ABI version {ABI_VERSION}, and the "
+            f"loaded library exports no reactor_robot_abi_version: it predates it. "
+            f"Rebuild it with `cargo build -p reactor-robot-lib --release`."
+        ) from None
+    abi_version.restype = ctypes.c_uint32
+    abi_version.argtypes = []
+    actual = abi_version()
+    if actual != ABI_VERSION:
+        raise AbiMismatchError(
+            f"reactor_robot speaks libreactor_robot ABI version {ABI_VERSION}, the "
+            f"loaded library speaks {actual}. They are not compatible; rebuild it with "
+            f"`cargo build -p reactor-robot-lib --release` or point REACTOR_ROBOT_LIB "
+            f"at the rebuilt library."
+        )
+
+
 def _robot_lib_names() -> list[str]:
     if sys.platform == "darwin":
         return ["libreactor_robot.dylib"]
@@ -267,6 +316,7 @@ def _find_robot_lib() -> str:
 def _load_robot() -> ctypes.CDLL:
     """Load libreactor_robot and bind the robot's and the operator's functions."""
     lib = ctypes.CDLL(_find_robot_lib())
+    _check_abi_version(lib)
     # Every string the library hands out for the caller to release.
     lib.reactor_robot_free_string.restype = None
     lib.reactor_robot_free_string.argtypes = [ctypes.c_void_p]
@@ -391,6 +441,7 @@ def has_robot_episode_runs(lib: object) -> bool:
 ROBOT_EPISODES_RUN_FUNCTIONS = (
     "reactor_robot_episodes_run",
     "reactor_episodes_run_wait",
+    "reactor_episodes_run_cancel",
     "reactor_episodes_run_free",
 )
 
@@ -653,9 +704,12 @@ def _bind_robot_episodes_runs(lib: ctypes.CDLL) -> None:
     lib.reactor_episodes_run_wait.restype = ctypes.c_int
     lib.reactor_episodes_run_wait.argtypes = [
         ctypes.c_void_p,  # run
+        ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
         ctypes.POINTER(ctypes.c_void_p),  # results_json_out (free with reactor_robot_free_string)
         error_out,
     ]
+    lib.reactor_episodes_run_cancel.restype = None
+    lib.reactor_episodes_run_cancel.argtypes = [ctypes.c_void_p]
     lib.reactor_episodes_run_free.restype = None
     lib.reactor_episodes_run_free.argtypes = [ctypes.c_void_p]
 

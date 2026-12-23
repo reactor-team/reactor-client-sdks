@@ -97,6 +97,10 @@ with Robot("my-policy", api_key="...") as robot:   # connects; closes on the way
   running event loop, it runs on that loop and may be `async def`; otherwise it
   runs on whichever thread calls `dispatch()`. Either way: once per step, in
   order, one at a time.
+- Without a loop, only the newest chunk waits for `dispatch()`: a newer one
+  replaces it, so after a stall the robot never acts on stale chunks, and
+  `robot.dropped_actions` counts those replaced. `on_actions(cb, maxsize=n)`
+  keeps the newest `n` instead, and `maxsize=None` keeps them all.
 - `send()` consumes the capture, whether or not it succeeds. Leaving the `with`
   block closes it to more frames; leaving it on an exception releases it unsent.
 
@@ -158,15 +162,15 @@ with robot.episode(task="pick the cube", seed=7, metadata={"scene": "a"}) as ep:
   running: one still on its way after its episode ended, or after the next one
   started, is dropped. A model without episodes names none (`episode_id` is
   `None`), and its chunks are all handed on.
-- `robot.start_episode(...)` and `robot.end_episode(ep, aborted=...)` do the same
-  without a block.
+- `robot.start_episode(...)` and `robot.end_episode(ep, aborted=...).result()` do
+  the same without a block.
 
 For an evaluation, `ep.run(max_steps)` runs an episode until it ends, and
 `run_episodes` runs a number of them in a row, with a hook before each to set
 the scene, and returns one `EpisodeSummary` per episode:
 
 ```python
-results = robot.run_episodes("pick the cube", 10, before_each=reset_scene, max_steps=200)
+results = robot.run_episodes("pick the cube", 10, before_each=reset_scene, max_steps=200).result()
 for r in results:
     print(r.episode.id, r.result, r.steps, r.duration_ms, r.reached_max_steps)
 ```
@@ -175,9 +179,17 @@ for r in results:
   operator declaring `success` or `failure`), or by the robot once it handed on
   `max_steps` chunks of it, which the model reports as `aborted`. `result`,
   `steps` and `duration_ms` are the model's.
-- The run blocks without holding the robot: keep sending captures from another
-  thread, or from an actions callback on an event loop, since they are what make
-  the policy step. From async code, use `asyncio.to_thread`.
+- `ep.run()`, `run_episodes()`, `end_episode()`, `ep.steps()` and `ep.record()`
+  go over the network, so they return a `RobotFuture`: `await` it, or block on
+  it with `result(timeout)`. They hold no lock of the robot while they wait, so
+  `stop()`, `send()` and the other calls go on meanwhile, from any thread or a
+  signal handler. Keep sending captures while an episode runs: they are what
+  make the policy step. `before_each` runs on the run's own thread.
+- Cancelling the future of `run_episodes` cancels the run.
+- When the run stops early, on an error or on Ctrl-C, it first ends the episode
+  in progress as aborted, so none is left running on the model. The exception
+  keeps the episodes that finished before as `error.finished`. Ctrl-C cancels
+  the run and is raised again once the episode in progress was aborted.
 
 An episode belongs to the session, not to the robot: an operator or an
 evaluation script may start and end one too. `on_episode` hears each boundary,
@@ -204,9 +216,9 @@ A model that saves step results keeps what each step of an episode did:
 that `reactor-robot export` turns into a LeRobot dataset or an MCAP file:
 
 ```python
-for step in ep.steps():  # an EpisodeStep per step, in order
+for step in ep.steps().result():  # an EpisodeStep per step, in order
     print(step.number, step.capture_time_us, step.chunk, [f.name for f in step.files])
-ep.record("episodes/0001")
+ep.record("episodes/0001").result()
 ```
 
 ```sh

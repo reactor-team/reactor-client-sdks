@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import reactor_robot
 from reactor_robot import (
     Actions,
     CaptureFailedError,
@@ -319,6 +320,8 @@ class TestSendObservation:
             first,
             second,
         )
+        # One `except RobotError` covers it.
+        assert isinstance(skipped.value, reactor_robot.RobotError)
         assert newer.result(timeout=0).capture_time_us == second
         assert not later.done()
 

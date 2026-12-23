@@ -63,9 +63,9 @@ use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFF
 use crate::config::{Mode, RobotConfig};
 use crate::episode::{
     self, Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeSummary,
-    RunEpisodesError, Spawner,
+    RunEpisodesError, RunEpisodesStopped, Spawner,
 };
-use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback};
+use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback, RowOutcome};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
 use crate::future::{CancelToken, FutureError, RobotFuture};
 use crate::hold::{Hold, HoldMonitor};
@@ -782,10 +782,16 @@ impl Robot {
     /// late. It plays the same chunks [`Robot::on_actions`] receives, and
     /// each before that callback runs.
     ///
+    /// The callback returns what became of the row: nothing, or
+    /// [`RowOutcome::Played`], when the robot played it;
+    /// [`RowOutcome::Failed`] when it did not, which counts the row as
+    /// failed, not played. Playback goes on with the next row either way.
+    ///
     /// Once every row of a chunk was reached, the robot reports to the model
     /// how many of them played, with `executed {step, rows}`, unless
     /// [`RobotConfig::auto_executed`] is off. Rows skipped as late, dropped
-    /// by a newer chunk, or whose callback panicked are not counted; a chunk
+    /// by a newer chunk, or whose callback failed or panicked are not
+    /// counted; a chunk
     /// replaced before its end is not reported ([`executed`](crate::executed)).
     /// A model whose role list does not offer `executed` gets no report.
     ///
@@ -793,8 +799,11 @@ impl Robot {
     /// connections; what was queued is dropped at [`Robot::disconnect`] and
     /// whenever the session stops being ready, and the next connection's
     /// steps start afresh.
-    pub fn execute(&self, callback: impl Fn(ActionRow) + Send + Sync + 'static) {
-        let callback: RowCallback = Arc::new(callback);
+    pub fn execute<R>(&self, callback: impl Fn(ActionRow) -> R + Send + Sync + 'static)
+    where
+        R: Into<RowOutcome>,
+    {
+        let callback: RowCallback = Arc::new(move |row| callback(row).into());
         let mut slot = self.executor.lock().unwrap();
         if let Some(executor) = slot.as_ref() {
             executor.set(callback);
@@ -1301,26 +1310,81 @@ impl Robot {
     /// returns. Each episode then runs as [`Robot::run_episode`] runs it, for
     /// at most `max_steps` steps.
     ///
+    /// `cancel` stops the run: the episode in progress stops at once, and no
+    /// other starts. A `before_each` or a `start_episode` in flight finishes
+    /// first. However the run stops early, by an error or a cancel, it ends
+    /// the episode in progress as aborted, so no episode it started is left
+    /// running on the model.
+    ///
     /// # Errors
     ///
-    /// The first error of `before_each` ([`RunEpisodesError::BeforeEach`]),
+    /// A [`RunEpisodesStopped`] with the episodes that finished before the run
+    /// stopped, the episode it aborted, if any, and what stopped it: the
+    /// first error of `before_each` ([`RunEpisodesError::BeforeEach`]),
     /// [`Robot::start_episode`] or [`Robot::run_episode`]
-    /// ([`RunEpisodesError::Episode`]); the episodes after it are not run, and
-    /// the one whose `before_each` failed is never started.
+    /// ([`RunEpisodesError::Episode`]), or `cancel`
+    /// ([`RunEpisodesError::Cancelled`]). The episodes after it are not run,
+    /// and the one whose `before_each` failed is never started.
     pub async fn run_episodes<E>(
         &self,
         start: &EpisodeStart,
         count: usize,
         mut before_each: impl FnMut(usize) -> Result<(), E>,
         max_steps: Option<u64>,
-    ) -> Result<Vec<EpisodeSummary>, RunEpisodesError<E>> {
-        let mut results = Vec::with_capacity(count);
+        cancel: &CancelToken,
+    ) -> Result<Vec<EpisodeSummary>, RunEpisodesStopped<E>> {
+        let mut finished = Vec::with_capacity(count);
+        let stopped = |error, finished, aborted| {
+            Err(RunEpisodesStopped {
+                error,
+                finished,
+                aborted,
+            })
+        };
         for index in 0..count {
-            before_each(index).map_err(|error| RunEpisodesError::BeforeEach { index, error })?;
-            let episode = self.start_episode(start).await?;
-            results.push(self.run_episode(episode.id, max_steps).await?);
+            if cancel.is_cancelled() {
+                return stopped(RunEpisodesError::Cancelled, finished, None);
+            }
+            if let Err(error) = before_each(index) {
+                let error = RunEpisodesError::BeforeEach { index, error };
+                return stopped(error, finished, None);
+            }
+            if cancel.is_cancelled() {
+                return stopped(RunEpisodesError::Cancelled, finished, None);
+            }
+            // Not raced with the cancel: an episode the model started is
+            // known, so it is aborted below rather than left running.
+            let episode = match self.start_episode(start).await {
+                Ok(episode) => episode,
+                Err(error) => return stopped(error.into(), finished, None),
+            };
+            let run = self.run_episode(episode.id, max_steps);
+            futures::pin_mut!(run);
+            let error = match select(run, cancel.cancelled()).await {
+                Either::Left((Ok(summary), _)) => {
+                    finished.push(summary);
+                    continue;
+                }
+                Either::Left((Err(error), _)) => RunEpisodesError::Episode(error),
+                Either::Right(((), _)) => RunEpisodesError::Cancelled,
+            };
+            let aborted = self.abort_episode(episode.id).await;
+            return stopped(error, finished, aborted);
         }
-        Ok(results)
+        Ok(finished)
+    }
+
+    /// Ends episode `id` as aborted, for a run of episodes that stopped
+    /// early, and returns `Some(id)` when this call ended it.
+    async fn abort_episode(&self, id: u64) -> Option<u64> {
+        match self.end_episode(id, true).await {
+            Ok(Some(_)) => Some(id),
+            Ok(None) => None,
+            Err(error) => {
+                log::warn!("could not abort episode {id} of the stopped run: {error}");
+                None
+            }
+        }
     }
 
     /// The episode running, as the robot last heard from the model; `None`

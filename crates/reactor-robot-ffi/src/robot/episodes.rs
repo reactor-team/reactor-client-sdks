@@ -4,9 +4,13 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use reactor_robot::{EpisodeStart, Robot, RunEpisodesError};
+use futures::future::BoxFuture;
+use reactor_robot::{
+    CancelToken, EpisodeStart, EpisodeSummary, Robot, RunEpisodesError, RunEpisodesStopped,
+};
 
 use reactor_ffi_support::callbacks::CallbackGate;
 use reactor_ffi_support::error::{fail, Failure};
@@ -15,6 +19,7 @@ use reactor_ffi_support::runtime::runtime;
 use super::{
     episode_failure, invalid, required_str, EpisodeSummaryJson, ReactorRobot, StartConfig,
     UserData, REACTOR_ROBOT_CANCELLED, REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK,
+    REACTOR_ROBOT_PENDING,
 };
 
 /// The callback [`reactor_robot_episodes_run`] calls before each episode,
@@ -27,12 +32,34 @@ pub type ReactorRobotBeforeEachFn = unsafe extern "C" fn(
     user_data: *mut c_void,
 ) -> c_int;
 
+/// What [`Robot::run_episodes`] returns, with `before_each` stopped as the
+/// host's callback says.
+type Outcome = Result<Vec<EpisodeSummary>, RunEpisodesStopped<Stopped>>;
+
 /// Episodes of a robot to run in a row, from [`reactor_robot_episodes_run`].
 ///
 /// It holds the robot on its own, so waiting on it with
 /// [`reactor_episodes_run_wait`] needs no lock on the [`ReactorRobot`]
 /// handle, as with [`ReactorEpisodeRun`](super::ReactorEpisodeRun).
 pub struct ReactorEpisodesRun {
+    /// The run, made by the first wait and driven by each wait in turn, on
+    /// the thread that waits.
+    work: Mutex<Work>,
+    /// Cancels the run, from any thread.
+    cancel: CancelToken,
+}
+
+enum Work {
+    /// Not waited on yet.
+    Ready(Box<Prepared>),
+    /// Waited on, not finished.
+    Running(BoxFuture<'static, Outcome>),
+    /// Finished, and its outcome handed out.
+    Done,
+}
+
+/// What a run needs before it starts.
+struct Prepared {
     robot: Arc<Robot>,
     /// The robot's gate: `before_each` runs only while it admits.
     gate: Arc<CallbackGate>,
@@ -41,6 +68,40 @@ pub struct ReactorEpisodesRun {
     max_steps: Option<u64>,
     before_each: Option<ReactorRobotBeforeEachFn>,
     user_data: UserData,
+}
+
+impl Prepared {
+    /// The run, as one future that calls `before_each` on the thread that
+    /// polls it.
+    fn into_work(self, cancel: CancelToken) -> BoxFuture<'static, Outcome> {
+        let Prepared {
+            robot,
+            gate,
+            start,
+            count,
+            max_steps,
+            before_each,
+            user_data,
+        } = self;
+        Box::pin(async move {
+            let before_each = |index: usize| -> Result<(), Stopped> {
+                let Some(callback) = before_each else {
+                    return Ok(());
+                };
+                // Out of the runtime: the host's callback may block on this
+                // library's own calls, which run their futures to completion.
+                tokio::task::block_in_place(|| {
+                    // SAFETY: the host vouched for the callback and its
+                    // user_data until the run's last wait returns; the run
+                    // calls it only from a wait, never once cancelled.
+                    unsafe { call_before_each(&gate, callback, user_data, index) }
+                })
+            };
+            robot
+                .run_episodes(&start, count, before_each, max_steps, &cancel)
+                .await
+        })
+    }
 }
 
 /// Why `before_each` stopped the episodes.
@@ -83,8 +144,9 @@ enum Stopped {
 ///
 /// `robot` must be null or a live robot. `start_json` must be null or a
 /// NUL-terminated string. `run_out` and `error_out` must be null or
-/// writable. `before_each` and `user_data` must stay callable until
-/// [`reactor_episodes_run_wait`] returns.
+/// writable. `before_each` and `user_data` must stay callable until the
+/// run's last [`reactor_episodes_run_wait`] returns, or
+/// [`reactor_episodes_run_free`].
 #[no_mangle]
 pub unsafe extern "C" fn reactor_robot_episodes_run(
     robot: *mut ReactorRobot,
@@ -106,7 +168,7 @@ pub unsafe extern "C" fn reactor_robot_episodes_run(
         } else {
             StartConfig::parse(required_str(start_json, "start_json")?).map_err(invalid)?
         };
-        *run_out = Box::into_raw(Box::new(ReactorEpisodesRun {
+        let prepared = Prepared {
             robot: Arc::clone(&robot.robot),
             gate: Arc::clone(&robot.gate),
             start,
@@ -114,6 +176,10 @@ pub unsafe extern "C" fn reactor_robot_episodes_run(
             max_steps: u64::try_from(max_steps).ok(),
             before_each,
             user_data: UserData(user_data as usize),
+        };
+        *run_out = Box::into_raw(Box::new(ReactorEpisodesRun {
+            work: Mutex::new(Work::Ready(Box::new(prepared))),
+            cancel: CancelToken::new(),
         }));
         Ok(())
     })();
@@ -146,6 +212,10 @@ unsafe fn call_before_each(
 
 fn run_failure(error: RunEpisodesError<Stopped>) -> Failure {
     match error {
+        RunEpisodesError::Cancelled => (
+            REACTOR_ROBOT_CANCELLED,
+            "the run of episodes was cancelled".into(),
+        ),
         RunEpisodesError::BeforeEach {
             index,
             error: Stopped::Returned { status, message },
@@ -167,26 +237,37 @@ fn run_failure(error: RunEpisodesError<Stopped>) -> Failure {
     }
 }
 
-/// Run the episodes of `run` in a row, and store how each turned out in
-/// `*results_json_out`, a JSON array the caller releases with
+/// Run the episodes of `run` in a row, for at most `timeout_ms`
+/// milliseconds (negative: for as long as it takes; 0: only look), and store
+/// how each that finished turned out in `*results_json_out`, a JSON array the
+/// caller releases with
 /// [`reactor_robot_free_string`](crate::reactor_robot_free_string): one
 /// object per episode, in order, as
 /// [`reactor_episode_run_wait`](super::reactor_episode_run_wait) reports one.
 ///
-/// Before each episode, `before_each` is called with its index; the episode
-/// starts once it returns, and runs as `reactor_episode_run_wait` runs it.
-/// The first error stops the run: the episodes after it are not run, and one
-/// whose `before_each` stopped the run is never started.
+/// Before each episode, `before_each` is called with its index, on the thread
+/// that waits; the episode starts once it returns, and runs as
+/// `reactor_episode_run_wait` runs it. The first error stops the run: the
+/// episodes after it are not run, and one whose `before_each` stopped the run
+/// is never started. [`reactor_episodes_run_cancel`] stops it too. However
+/// the run stops early, it ends the episode in progress as aborted.
+///
+/// A wait that times out returns `REACTOR_ROBOT_PENDING` and the run goes on
+/// with the next wait: the run moves on only while a thread waits on it.
 ///
 /// # Errors
 ///
-/// `REACTOR_ROBOT_CANCELLED` when `before_each` returned anything but 0; the
-/// message names the episode, and holds the one `before_each` stored, if any.
+/// `REACTOR_ROBOT_PENDING` at the timeout; `*results_json_out` is untouched.
+/// `REACTOR_ROBOT_CANCELLED` when `before_each` returned anything but 0 (the
+/// message names the episode, and holds the one `before_each` stored, if
+/// any), or when the run was cancelled.
 /// `REACTOR_ROBOT_NOT_CONNECTED` when the robot was destroyed before an
 /// episode's `before_each`. Otherwise the errors of
 /// [`reactor_robot_start_episode`](super::reactor_robot_start_episode) and
-/// `reactor_episode_run_wait`. `REACTOR_ROBOT_INVALID_ARGUMENT` for a null
-/// `run` or `results_json_out`. `*results_json_out` is untouched on error.
+/// `reactor_episode_run_wait`. On all of these, `*results_json_out` holds the
+/// episodes that finished before the run stopped, perhaps none.
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `run` or `results_json_out`,
+/// or a run already waited on to its end; `*results_json_out` is untouched.
 ///
 /// # Safety
 ///
@@ -197,6 +278,7 @@ fn run_failure(error: RunEpisodesError<Stopped>) -> Failure {
 #[no_mangle]
 pub unsafe extern "C" fn reactor_episodes_run_wait(
     run: *mut ReactorEpisodesRun,
+    timeout_ms: i64,
     results_json_out: *mut *mut c_char,
     error_out: *mut *mut c_char,
 ) -> c_int {
@@ -205,29 +287,35 @@ pub unsafe extern "C" fn reactor_episodes_run_wait(
         if results_json_out.is_null() {
             return Err(invalid("results_json_out is null"));
         }
-        let before_each = |index: usize| -> Result<(), Stopped> {
-            let Some(callback) = run.before_each else {
-                return Ok(());
+        let mut work = run.work.lock().unwrap();
+        if let Work::Ready(_) = &*work {
+            let Work::Ready(prepared) = std::mem::replace(&mut *work, Work::Done) else {
+                unreachable!("matched just above");
             };
-            // Out of the runtime: the host's callback may block on this
-            // library's own calls, which run their futures to completion.
-            tokio::task::block_in_place(|| {
-                // SAFETY: the host vouched for the callback and its
-                // user_data until this wait returns.
-                unsafe { call_before_each(&run.gate, callback, run.user_data, index) }
-            })
+            *work = Work::Running(prepared.into_work(run.cancel.clone()));
+        }
+        let Work::Running(future) = &mut *work else {
+            return Err(invalid("the run was already waited on to its end"));
         };
-        let results = runtime()
-            .block_on(
-                run.robot
-                    .run_episodes(&run.start, run.count, before_each, run.max_steps),
-            )
-            .map_err(run_failure)?;
+        let outcome = match u64::try_from(timeout_ms) {
+            Err(_) => Some(runtime().block_on(future)),
+            Ok(ms) => runtime()
+                .block_on(async { tokio::time::timeout(Duration::from_millis(ms), future).await })
+                .ok(),
+        };
+        let Some(outcome) = outcome else {
+            return Err((REACTOR_ROBOT_PENDING, "the run of episodes goes on".into()));
+        };
+        *work = Work::Done;
+        let (finished, failure) = match outcome {
+            Ok(finished) => (finished, None),
+            Err(stopped) => (stopped.finished, Some(run_failure(stopped.error))),
+        };
         let results: Vec<EpisodeSummaryJson<'_>> =
-            results.iter().map(EpisodeSummaryJson::of).collect();
+            finished.iter().map(EpisodeSummaryJson::of).collect();
         let json = serde_json::to_string(&results).expect("episode results serialize");
         *results_json_out = CString::new(json).expect("JSON has no NUL").into_raw();
-        Ok(())
+        failure.map_or(Ok(()), Err)
     })();
     match result {
         Ok(()) => REACTOR_ROBOT_OK,
@@ -235,7 +323,30 @@ pub unsafe extern "C" fn reactor_episodes_run_wait(
     }
 }
 
+/// Cancel `run`: the episode in progress stops, and no other starts. A
+/// `before_each` or a `start_episode` in flight finishes first. The run then
+/// ends the episode in progress as aborted, and its wait returns
+/// `REACTOR_ROBOT_CANCELLED` with the episodes that finished before. Wait on
+/// it to its end to know the episode was ended. A run that already ended
+/// keeps its outcome. Null is accepted.
+///
+/// May be called from any thread, while another waits on the run.
+///
+/// # Safety
+///
+/// `run` must be null or a live run.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_episodes_run_cancel(run: *mut ReactorEpisodesRun) {
+    if let Some(run) = run.as_ref() {
+        run.cancel.cancel();
+    }
+}
+
 /// Release a run. Null is accepted.
+///
+/// A run not waited on to its end is cancelled, and finishes in the
+/// background: it ends the episode in progress as aborted, and calls
+/// `before_each` no more.
 ///
 /// # Safety
 ///
@@ -243,7 +354,16 @@ pub unsafe extern "C" fn reactor_episodes_run_wait(
 /// not be used again.
 #[no_mangle]
 pub unsafe extern "C" fn reactor_episodes_run_free(run: *mut ReactorEpisodesRun) {
-    if !run.is_null() {
-        drop(Box::from_raw(run));
+    if run.is_null() {
+        return;
+    }
+    let run = Box::from_raw(run);
+    run.cancel.cancel();
+    if let Work::Running(future) = run.work.into_inner().unwrap() {
+        // Cancelled, it calls no host callback again: it only aborts the
+        // episode in progress.
+        runtime().spawn(async move {
+            let _ = future.await;
+        });
     }
 }

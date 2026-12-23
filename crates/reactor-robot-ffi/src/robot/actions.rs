@@ -2,7 +2,7 @@
 //! callback receives, and the storage its pointers point into.
 
 use std::ffi::CString;
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int};
 
 use reactor_robot::Actions;
 
@@ -48,6 +48,8 @@ impl ActionsView {
             generate_ms: actions.generate_ms,
             observation_age_ms: actions.observation_age_ms,
             episode_id: actions.episode_id.unwrap_or(0),
+            capture_to_action_ms: actions.capture_to_action_ms.unwrap_or(0.0),
+            has_capture_to_action_ms: c_int::from(actions.capture_to_action_ms.is_some()),
         }
     }
 }

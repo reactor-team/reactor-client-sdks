@@ -141,11 +141,12 @@ pub use clock_offset::{
 pub use config::{Mode, RobotConfig};
 pub use episode::{
     Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeResult, EpisodeStart,
-    EpisodeState, EpisodeSummary, EpisodeTracker, RunEpisodesError, Spawner,
+    EpisodeState, EpisodeSummary, EpisodeTracker, RunEpisodesError, RunEpisodesStopped, Spawner,
     EPISODE_ANNOUNCE_TIMEOUT,
 };
 pub use execute::{
     due_us, ActionRow, DoneCallback, Executor, Next, Offer, Playback, PlaybackStats, RowCallback,
+    RowOutcome,
 };
 pub use executed::{ExecutedError, ExecutedReport, EXECUTED};
 pub use future::{CancelToken, Cancelled, FutureError, RobotFuture};

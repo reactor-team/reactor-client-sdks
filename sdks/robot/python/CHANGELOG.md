@@ -9,6 +9,74 @@ experimental: before 1.0, a minor release may change its API.
 
 ## [Unreleased]
 
+### Fixed
+
+- A row whose `Robot.execute` callback raised now counts as not played, as the
+  docstring said: the robot's `executed` report leaves it out, and the
+  playback stats count it as failed. Before, the library could not tell, and
+  counted and reported the row as played. Playback still goes on with the
+  next row.
+- `Robot.run_episodes()` no longer loses the episodes that finished, nor
+  leaves the episode in progress running on the model, when it stops early.
+  On an error, or on Ctrl-C, it first ends the episode in progress as aborted;
+  the exception raised has the episodes that finished as its `finished`
+  attribute. Ctrl-C now reaches the run while it waits on the library, cancels
+  it, and is raised again once the episode was aborted. The native library
+  adds `reactor_episodes_run_cancel`, and `reactor_episodes_run_wait` takes a
+  `timeout_ms` and stores the finished episodes also on error. In Rust,
+  `Robot::run_episodes` takes a `CancelToken` and fails with
+  `RunEpisodesStopped`, which carries the finished episodes and the episode it
+  aborted.
+- `Actions.capture_to_action_ms` carries the latency the runtime sends with
+  each `actions` message: milliseconds from the capture on the robot to the
+  chunk sent, across both clocks. It is None before the robot reported its
+  clock offset, and from a runtime that does not send it. The SDK used to
+  drop it. `OperatorActions` has it too. The native `ReactorRobotActions`
+  ends with `capture_to_action_ms` and `has_capture_to_action_ms`, and Rust
+  `Actions` has `capture_to_action_ms: Option<f64>`.
+- `Robot.stop()` can no longer deadlock. The robot held one lock across the
+  network calls of `start_episode`, `end_episode`, `record_episode` and
+  `episode_steps`, and `stop()`, `send()`, `capture()` and `run_stats` waited
+  for it; a signal handler that called `stop()` while the main thread was in
+  one of those calls never returned. The robot now holds its lock only to read
+  its state, never across a native call that waits, and `stop()` takes no lock
+  at all. A `close()` while a call is in progress on another thread no longer
+  frees the native robot under that call: the robot is released once the call
+  returns.
+- `Robot.on_actions` without an event loop no longer queues chunks for
+  `dispatch()` without limit. After a stall, `dispatch()` delivered every
+  queued chunk, oldest first, so the robot acted on stale chunks. By default
+  only the newest chunk waits now: a newer one replaces it, and
+  `Robot.dropped_actions` counts those dropped. `on_actions(..., maxsize=n)`
+  keeps the newest `n` (oldest dropped), and `maxsize=None` keeps the old
+  unbounded queue. `Operator.actions()` keeps its bound of 64.
+- `CaptureSkippedError`, `CaptureFailedError` and `CaptureOtherEpisodeError`
+  are subclasses of `RobotError`, so `except RobotError` catches them. A
+  skipped capture is a normal outcome in streamed mode, as the model steps on
+  the newest observation.
+- A call on a robot that is closed, or never connected, raises the new
+  `RobotClosedError`, a subclass of `RobotError` and of `RuntimeError`, which
+  it raised before. One `except RobotError` now covers a closed robot and a
+  disconnected one (`NotConnectedError`).
+
+### Changed
+
+- **Breaking:** `Robot.end_episode()`, `record_episode()`, `episode_steps()`,
+  `run_episode()` and `run_episodes()`, and `Episode.run()`, `steps()` and
+  `record()`, return a `RobotFuture`, as every other call that goes over the
+  network does: `await` it, or block on it with `result(timeout)`. They used to
+  block and return the value. `before_each` of `run_episodes` runs on the run's
+  own thread; cancelling its future, or Ctrl-C while `result()` waits, cancels
+  the run and aborts the episode in progress.
+
+- `libreactor_robot` has an ABI version of its own, 7:
+  `reactor_robot_abi_version()` and `REACTOR_ROBOT_ABI_VERSION` in
+  `reactor_robot.h`. `reactor_robot` refuses a library of another version at
+  load with `AbiMismatchError`. Version 7 changes the execute callback,
+  `reactor_robot_execute_fn`: it returns an `int`, `REACTOR_ROBOT_ROW_PLAYED`
+  (0) for a row the robot played and any other value for one it did not. In
+  Rust, `Robot::execute` takes a callback that returns `()` or a `RowOutcome`.
+
 ## [0.1.0]
 
 ### Added

@@ -10,13 +10,14 @@ from __future__ import annotations
 import asyncio
 import collections
 import concurrent.futures
+import contextlib
 import ctypes
 import json
 import logging
 import queue
 import threading
 import weakref
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
@@ -31,6 +32,7 @@ from ._errors import (
     CaptureSkippedError,
     InvalidArgumentError,
     NotConnectedError,
+    RobotClosedError,
     RobotError,
     UnknownCameraError,  # noqa: F401 - re-exported from its old home
     UnknownTrackError,  # noqa: F401 - re-exported from its old home
@@ -71,6 +73,7 @@ ConnectionCallback = Callable[["ConnectionEvent"], Coroutine[Any, Any, None] | N
 StateReader = Callable[[], "Mapping[str, Any] | None"]
 
 R = TypeVar("R", bound=Callable[..., Any])
+T = TypeVar("T")
 
 
 #: Actions trampolines whose robot could not be destroyed cleanly: the library
@@ -95,6 +98,13 @@ _STOP_SETS: Any = object()
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
+
+
+def _free_error(lib: Any, error: ctypes.c_void_p) -> None:
+    """Release the message a call stored in `error`, if any, and clear it."""
+    if error.value:
+        lib.reactor_robot_free_string(error)
+        error.value = None
 
 
 def _check_hz(hz: float | None) -> float | None:
@@ -289,8 +299,9 @@ class Episode:
     metadata: dict[str, Any]
     _robot: Robot | None = field(default=None, repr=False, compare=False)
 
-    def run(self, max_steps: int | None = None) -> EpisodeSummary:
-        """Run this episode until it ends, and return how it turned out.
+    def run(self, max_steps: int | None = None) -> RobotFuture[EpisodeSummary]:
+        """Run this episode until it ends; returns a future of how it turned
+        out.
 
         The same as ``robot.run_episode(self, max_steps)``.
 
@@ -301,8 +312,9 @@ class Episode:
             raise RuntimeError("run(): the episode was not started by a Robot")
         return self._robot.run_episode(self, max_steps)
 
-    def steps(self) -> list[EpisodeStep]:
-        """The steps of this episode the model still keeps, in order.
+    def steps(self) -> RobotFuture[list[EpisodeStep]]:
+        """A future of the steps of this episode the model still keeps, in
+        order.
 
         The same as ``robot.episode_steps(self)``.
 
@@ -313,8 +325,9 @@ class Episode:
             raise RuntimeError("steps(): the episode was not started by a Robot")
         return self._robot.episode_steps(self)
 
-    def record(self, path: str | Path) -> EpisodeRecording:
-        """Copy the files of this episode's steps into the directory `path`.
+    def record(self, path: str | Path) -> RobotFuture[EpisodeRecording]:
+        """Copy the files of this episode's steps into the directory `path`;
+        returns a future of the recording.
 
         The same as ``robot.record_episode(self, path)``.
 
@@ -547,7 +560,7 @@ class EpisodeScope:
             return
         aborted = exc_type is not None
         try:
-            self._robot.end_episode(episode, aborted=aborted)
+            self._robot.end_episode(episode, aborted=aborted).result()
         except Exception:
             if not aborted:
                 raise
@@ -576,7 +589,7 @@ class EpisodeScope:
         except Exception:
             return  # The start failed: there is no episode to end.
         end = asyncio.ensure_future(
-            asyncio.to_thread(self._robot.end_episode, episode, aborted=True)
+            asyncio.to_thread(lambda: self._robot.end_episode(episode, aborted=True).result())
         )
         try:
             await _finished(end)
@@ -675,6 +688,40 @@ class RunStats:
                 for r in raw["readers"]
             ),
         )
+
+
+def _settle_into(future: RobotFuture[T], work: Callable[[], T]) -> None:
+    """Finish `future` with what `work` returns or raises."""
+    try:
+        value = work()
+    except BaseException as error:
+        future._fail(error)
+    else:
+        future._resolve(value)
+
+
+class _EpisodesFuture(RobotFuture["list[EpisodeSummary]"]):
+    """The future of `Robot.run_episodes`.
+
+    Ctrl-C while `result` waits cancels the run, waits until the library
+    aborted the episode in progress, and is raised again, with the episodes
+    that finished as its ``finished``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Set once the run's thread is done with the run.
+        self._settled = threading.Event()
+        self._finished: list[EpisodeSummary] = []
+
+    def result(self, timeout: float | None = None) -> list[EpisodeSummary]:
+        try:
+            return super().result(timeout)
+        except KeyboardInterrupt as interrupt:
+            self.cancel()
+            self._settled.wait()
+            interrupt.finished = list(self._finished)  # type: ignore[attr-defined]
+            raise
 
 
 def _frame_reader(name: str, reader: CameraReader) -> Any:
@@ -929,13 +976,25 @@ class Robot:
         # releasing it never depends on which library is loaded by then.
         self._lib: Any = None
         self._handle: int | None = None
+        # The calls that hold the handle, one token each, and the handles
+        # closed while a call held them, destroyed once none does
+        # (`_lease`). Both are touched without `_lock`: list.append, remove
+        # and pop are atomic, so taking the handle never waits, from any
+        # thread or from a signal handler.
+        self._users: list[object] = []
+        self._retired: list[tuple[Any, int, list[Any]]] = []
         self._connecting: RobotFuture[Robot] | None = None
+        # Guards the robot's state. Never held across a native call that
+        # waits on the network or on a callback.
         self._lock = threading.Lock()
         self._route: tuple[ActionsCallback, asyncio.AbstractEventLoop | None] | None = None
         # The actions on their way to the callback, on its loop or for
-        # dispatch(); close() drops what it still holds.
+        # dispatch(), where only the newest waits by default (`on_actions`);
+        # close() drops what it still holds.
         self._calls = _Dispatcher(
-            "actions callback", "actions arrived after the event loop closed; dropping them"
+            "actions callback",
+            "actions arrived after the event loop closed; dropping them",
+            maxsize=1,
         )
         # The captures sent whose outcome the library has not handed back
         # yet, by the key passed to it as user_data. Held weakly: a future
@@ -956,15 +1015,19 @@ class Robot:
 
         self._trampoline = _ffi.ROBOT_ON_ACTIONS_FN(deliver)
 
-        def play(raw: Any, _user_data: Any) -> None:
-            # On the library's playback thread: never raise into it.
+        def play(raw: Any, _user_data: Any) -> int:
+            # On the library's playback thread: never raise into it. A row the
+            # callback raised on, or that no callback took, did not play.
             try:
                 robot = weak()
                 callback = None if robot is None else robot._execute
-                if callback is not None:
-                    callback(ActionRow._from_native(raw.contents))
+                if callback is None:
+                    return _ffi.ROW_FAILED
+                callback(ActionRow._from_native(raw.contents))
             except Exception:
                 _log.exception("error in the execute callback")
+                return _ffi.ROW_FAILED
+            return _ffi.ROW_PLAYED
 
         def hold(raw: Any, _user_data: Any) -> None:
             try:
@@ -1177,7 +1240,8 @@ class Robot:
                     if self._state is not None:
                         self._give_state(lib, handle, self._state)
                 except Exception:
-                    self._release(lib, handle)
+                    readers, self._native_readers = self._native_readers, []
+                    self._release(lib, handle, readers)
                     raise
                 self._lib = lib
                 self._handle = handle
@@ -1197,9 +1261,78 @@ class Robot:
             if self._handle != handle:
                 return
             self._handle = None
+            readers, self._native_readers = self._native_readers, []
             worker = self._take_set_worker()
-        self._release(self._lib, handle)
+        self._retire(self._lib, handle, readers)
         self._end_set_worker(worker)
+
+    def _take(self) -> tuple[object, int | None]:
+        """Hold the robot's handle for a call: a token to give back to
+        `_give_back`, and the handle, or None when the robot is closed or not
+        connected. Takes no lock.
+
+        While a call holds it, the handle stays valid: a close meanwhile only
+        retires it, and the last call to give it back destroys it.
+        """
+        token = object()
+        self._users.append(token)
+        # Read after the token is in: a close that retires this handle now
+        # sees the token and leaves the handle to it.
+        return token, self._handle
+
+    def _give_back(self, token: object) -> None:
+        """Give back the handle `_take` held under `token`."""
+        self._users.remove(token)
+        self._reap(deferred=True)
+
+    @contextlib.contextmanager
+    def _maybe_lease(self) -> Iterator[int | None]:
+        """The robot's handle for the length of the block, or None when the
+        robot is closed or not connected; see `_take`."""
+        token, handle = self._take()
+        try:
+            yield handle
+        finally:
+            self._give_back(token)
+
+    @contextlib.contextmanager
+    def _lease(self, what: str) -> Iterator[int]:
+        """The robot's handle for the length of the block; see `_take`.
+
+        Raises:
+            RobotClosedError: The robot is closed or not connected.
+        """
+        with self._maybe_lease() as handle:
+            yield self._require_handle(what, handle)
+
+    def _retire(self, lib: Any, handle: int, readers: list[Any]) -> None:
+        """Destroy `handle`, no longer the robot's, once no call holds it: at
+        once when none does."""
+        self._retired.append((lib, handle, readers))
+        self._reap(deferred=False)
+
+    def _reap(self, deferred: bool) -> None:
+        """Destroy each retired handle, if no call holds a handle.
+
+        `deferred` when the last call to give a handle back is what frees it:
+        it is destroyed on a thread of its own then, since that call may run
+        inside a callback of the library, which destroy waits for, or in a
+        signal handler.
+        """
+        while not self._users:
+            try:
+                lib, handle, readers = self._retired.pop()
+            except IndexError:
+                return
+            if deferred:
+                threading.Thread(
+                    target=self._release,
+                    args=(lib, handle, readers),
+                    name="reactor-robot-close",
+                    daemon=True,
+                ).start()
+            else:
+                self._release(lib, handle, readers)
 
     def _give_execute(self, lib: Any, handle: int) -> None:
         """Have the library play the actions through `_execute`; under `_lock`."""
@@ -1227,10 +1360,10 @@ class Robot:
         _check(lib, status, error)
         self._native_readers.append(trampoline)
 
-    def _release(self, lib: Any, handle: int) -> None:
-        """Destroy `handle`, and let go of the callbacks the library held once
-        it says none can run; keep them alive for good otherwise."""
-        readers, self._native_readers = self._native_readers, []
+    def _release(self, lib: Any, handle: int, readers: list[Any]) -> None:
+        """Destroy `handle`, and let go of the callbacks the library held,
+        `readers` among them, once it says none can run; keep them alive for
+        good otherwise. No call may hold `handle`."""
         if lib.reactor_robot_destroy(ctypes.c_void_p(handle)) != 0:
             # The library may still call them: keep them alive for good.
             _WEDGED.extend((self._trampoline, self._settle_trampoline))
@@ -1260,10 +1393,57 @@ class Robot:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await asyncio.to_thread(self.close)
 
-    def _require_handle(self, what: str) -> int:
-        if self._handle is None:
-            raise RuntimeError(f"{what}: the robot is closed or not connected")
-        return self._handle
+    def _in_thread(
+        self, name: str, work: Callable[[], T], token: object | None = None
+    ) -> RobotFuture[T]:
+        """Run `work` on a thread of its own, and return a future of what it
+        returns. `token`, a handle `_take` held for it, is given back as soon
+        as `work` returns, before the future finishes.
+
+        Cancelling the future stops waiting for `work`, not `work` itself: a
+        call already in the library goes on until it returns, and its outcome
+        is dropped.
+        """
+        future: RobotFuture[T] = RobotFuture()
+
+        def run() -> None:
+            try:
+                value = work()
+            except BaseException as error:
+                if token is not None:
+                    self._give_back(token)
+                future._fail(error)
+            else:
+                if token is not None:
+                    self._give_back(token)
+                future._resolve(value)
+
+        threading.Thread(target=run, name=f"reactor-robot-{name}", daemon=True).start()
+        return future
+
+    def _call(self, what: str, name: str, work: Callable[[int], T]) -> RobotFuture[T]:
+        """Run `work` with the robot's handle on a thread of its own; see
+        `_in_thread`. The handle is held from now until `work` returns, so a
+        close meanwhile leaves it to `work`, and never waits for it.
+
+        Raises:
+            RobotClosedError: The robot is closed or not connected.
+        """
+        token, handle = self._take()
+        try:
+            held = self._require_handle(what, handle)
+        except BaseException:
+            self._give_back(token)
+            raise
+        return self._in_thread(name, lambda: work(held), token)
+
+    def _require_handle(self, what: str, handle: Any = _UNSET) -> int:
+        """`handle`, by default the robot's, refused when there is none."""
+        if handle is _UNSET:
+            handle = self._handle
+        if handle is None:
+            raise RobotClosedError(f"{what}: the robot is closed or not connected")
+        return cast(int, handle)
 
     @property
     def session_id(self) -> str | None:
@@ -1274,11 +1454,11 @@ class Robot:
             RobotError: The library predates this accessor.
         """
         lib = self._lib
-        with self._lock:
-            if self._handle is None:
+        with self._maybe_lease() as handle:
+            if handle is None:
                 return None
             self._require_accessors("session_id")
-            ptr = lib.reactor_robot_session_id(ctypes.c_void_p(self._handle))
+            ptr = lib.reactor_robot_session_id(ctypes.c_void_p(handle))
         if not ptr:
             return None
         try:
@@ -1291,14 +1471,13 @@ class Robot:
         """The media the robot received since it connected.
 
         Raises:
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
             RobotError: The library predates this accessor.
         """
         self._require_accessors("media_received")
         video = ctypes.c_uint64()
         audio = ctypes.c_uint64()
-        with self._lock:
-            handle = self._require_handle("media_received")
+        with self._lease("media_received") as handle:
             status = self._lib.reactor_robot_media_received(
                 ctypes.c_void_p(handle), ctypes.byref(video), ctypes.byref(audio)
             )
@@ -1324,10 +1503,9 @@ class Robot:
         """Start a capture stamped now on the robot's clock.
 
         Raises:
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
-        with self._lock:
-            handle = self._require_handle("capture()")
+        with self._lease("capture()") as handle:
             ptr = self._lib.reactor_robot_capture_begin(ctypes.c_void_p(handle))
         if not ptr:
             raise RobotError(_ffi.ROBOT_INVALID_ARGUMENT, "could not begin a capture")
@@ -1359,16 +1537,15 @@ class Robot:
             UnknownCameraError: A frame of a camera the robot did not publish;
                 nothing was sent.
             RobotError: The state was refused; the frames were queued.
-            RuntimeError: The robot is closed, or the capture was already sent
-                or released.
+            RobotClosedError: The robot is closed.
+            RuntimeError: The capture was already sent or released.
         """
         if capture._robot is not self:
             raise ValueError("send(): the capture belongs to another robot")
         lib = self._lib
         error = ctypes.c_void_p()
         future: RobotFuture[Actions] = RobotFuture()
-        with self._lock:
-            handle = self._require_handle("send()")
+        with self._lease("send()") as handle:
             ptr = capture._take()
             # Noted before anything leaves, so no outcome can come first.
             with self._waiting_lock:
@@ -1492,7 +1669,7 @@ class Robot:
             RobotError: The model refused: an episode already runs, or a field
                 it cannot take; or the robot's role may not start episodes.
             TypeError: `metadata` is not JSON-serializable.
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
             RobotError: The library predates episodes.
         """
         self._require_episodes("start_episode()")
@@ -1507,8 +1684,7 @@ class Robot:
         lib = self._lib
         episode_id = ctypes.c_uint64()
         error = ctypes.c_void_p()
-        with self._lock:
-            handle = self._require_handle("start_episode()")
+        with self._lease("start_episode()") as handle:
             status = lib.reactor_robot_start_episode(
                 ctypes.c_void_p(handle), start, ctypes.byref(episode_id), ctypes.byref(error)
             )
@@ -1521,36 +1697,41 @@ class Robot:
             _robot=self,
         )
 
-    def run_episode(self, episode: Episode, max_steps: int | None = None) -> EpisodeSummary:
-        """Run `episode` until it ends, and return how it turned out.
+    def run_episode(
+        self, episode: Episode, max_steps: int | None = None
+    ) -> RobotFuture[EpisodeSummary]:
+        """Run `episode` until it ends, on a thread of its own; returns a
+        future of how it turned out, to await or to block on with
+        ``result(timeout)``.
 
         It ends by the model (its step limit, a reset), by another client (an
         operator declaring success or failure), or by the robot: once the
         robot handed on `max_steps` chunks of it, it ends it with
         `end_episode`, which the model reports as aborted. With `max_steps`
         None, only the model or another client ends it. An episode that
-        already ended, if it is the newest that did, returns at once.
+        already ended, if it is the newest that did, finishes at once.
 
-        Blocks until then, without holding the robot: captures sent from
-        another thread, or from the actions callback on an event loop, are
-        what make the policy step meanwhile. A callback run with `dispatch`
-        needs another thread to call it. From async code, run it with
-        `asyncio.to_thread`. `close()` from another thread ends the wait with
-        `NotConnectedError`.
+        It runs without holding the robot: captures sent from another thread,
+        or from the actions callback, are what make the policy step meanwhile.
+        `close()` ends it with `NotConnectedError`. Cancelling the future stops
+        waiting for it; the episode goes on.
 
         Args:
             episode: The episode, as `start_episode` returned it.
             max_steps: The most chunks of it to hand on before ending it; 0 or
                 more, or None for no limit of the robot's own.
 
-        Raises:
+        The future fails with:
             InvalidArgumentError: `episode` neither runs nor is the newest that
-                ended, or `max_steps` is negative.
+                ended.
             NotConnectedError: The robot is not connected, or lost its session
                 before the episode ended.
-            RobotError: Ending it at `max_steps` failed, or the library
-                predates episode runs.
-            RuntimeError: The robot is closed.
+            RobotError: Ending it at `max_steps` failed.
+
+        Raises:
+            InvalidArgumentError: `max_steps` is negative.
+            RobotError: The library predates episode runs.
+            RobotClosedError: The robot is closed.
         """
         if not _ffi.has_robot_episode_runs(self._lib):
             raise RobotError(
@@ -1562,8 +1743,7 @@ class Robot:
                 _ffi.ROBOT_INVALID_ARGUMENT, f"max_steps must be 0 or more, got {max_steps}"
             )
         lib = self._lib
-        with self._lock:
-            handle = self._require_handle("run_episode()")
+        with self._lease("run_episode()") as handle:
             run = lib.reactor_robot_episode_run(
                 ctypes.c_void_p(handle),
                 ctypes.c_uint64(episode.id),
@@ -1571,108 +1751,123 @@ class Robot:
             )
         if not run:
             raise RobotError(_ffi.ROBOT_CORE_ERROR, "could not run the episode")
-        result = ctypes.c_void_p()
-        error = ctypes.c_void_p()
-        try:
-            status = lib.reactor_episode_run_wait(
-                ctypes.c_void_p(run), ctypes.byref(result), ctypes.byref(error)
-            )
-        finally:
-            lib.reactor_episode_run_free(ctypes.c_void_p(run))
-        _check(lib, status, error)
-        try:
-            raw = json.loads(ctypes.string_at(cast(int, result.value)).decode())
-        finally:
-            lib.reactor_robot_free_string(result)
-        return EpisodeSummary(
-            episode=episode,
-            result=str(raw["result"]),
-            steps=int(raw["steps"]),
-            duration_ms=float(raw["duration_ms"]),
-            reached_max_steps=bool(raw["reached_max_steps"]),
-        )
 
-    def episode_steps(self, episode: Episode | int) -> list[EpisodeStep]:
+        def wait() -> EpisodeSummary:
+            # The run holds the robot on its own: no handle is held meanwhile.
+            result = ctypes.c_void_p()
+            error = ctypes.c_void_p()
+            try:
+                status = lib.reactor_episode_run_wait(
+                    ctypes.c_void_p(run), ctypes.byref(result), ctypes.byref(error)
+                )
+            finally:
+                lib.reactor_episode_run_free(ctypes.c_void_p(run))
+            _check(lib, status, error)
+            try:
+                raw = json.loads(ctypes.string_at(cast(int, result.value)).decode())
+            finally:
+                lib.reactor_robot_free_string(result)
+            return EpisodeSummary(
+                episode=episode,
+                result=str(raw["result"]),
+                steps=int(raw["steps"]),
+                duration_ms=float(raw["duration_ms"]),
+                reached_max_steps=bool(raw["reached_max_steps"]),
+            )
+
+        return self._in_thread("run-episode", wait)
+
+    def episode_steps(self, episode: Episode | int) -> RobotFuture[list[EpisodeStep]]:
         """The steps of `episode` the model still keeps, in order, read from
-        its step results.
+        its step results on a thread of its own; returns a future of them.
 
         The model must save step results. It keeps each step for 300 s from
         when it was saved, so read an episode while it runs or shortly after,
         and before `close()`; `record_episode` keeps them for longer. A step
-        whose ``generate()`` raised keeps nothing and is left out. Blocks on
-        HTTP requests, and the robot's other calls meanwhile; from async code,
-        run it with `asyncio.to_thread`.
+        whose ``generate()`` raised keeps nothing and is left out. The HTTP
+        requests hold no lock of the robot, so its other calls go on
+        meanwhile.
 
-        Raises:
+        The future fails with:
             NotConnectedError: The robot never connected.
             RobotError: The session has no step results (the model keeps
                 none, or they aged out), or a request failed.
-            RuntimeError: The robot is closed.
+
+        Raises:
+            RobotClosedError: The robot is closed.
         """
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
         lib = self._lib
-        steps = ctypes.c_void_p()
-        error = ctypes.c_void_p()
-        # Held across the call, as close() frees the handle under it.
-        with self._lock:
-            handle = self._require_handle("episode_steps()")
+
+        def read(handle: int) -> list[EpisodeStep]:
+            steps = ctypes.c_void_p()
+            error = ctypes.c_void_p()
             status = lib.reactor_robot_episode_steps(
                 ctypes.c_void_p(handle),
                 ctypes.c_uint64(episode_id),
                 ctypes.byref(steps),
                 ctypes.byref(error),
             )
-        _check(lib, status, error)
-        try:
-            raw = json.loads(ctypes.string_at(cast(int, steps.value)).decode())
-        finally:
-            lib.reactor_robot_free_string(steps)
-        return [EpisodeStep._from_json(step) for step in raw]
+            _check(lib, status, error)
+            try:
+                raw = json.loads(ctypes.string_at(cast(int, steps.value)).decode())
+            finally:
+                lib.reactor_robot_free_string(steps)
+            return [EpisodeStep._from_json(step) for step in raw]
 
-    def record_episode(self, episode: Episode | int, path: str | Path) -> EpisodeRecording:
+        return self._call("episode_steps()", "episode-steps", read)
+
+    def record_episode(
+        self, episode: Episode | int, path: str | Path
+    ) -> RobotFuture[EpisodeRecording]:
         """Copy every file the steps of `episode` kept into the directory
-        `path`, which must not exist or be empty.
+        `path`, which must not exist or be empty, on a thread of its own;
+        returns a future of the recording.
 
         The directory holds ``recording.json``, ``episode.json`` (with how the
         episode ended, when the robot heard it end) and one folder per step
         under ``steps/``, and outlives the model's step results, which it
         keeps 300 s. ``reactor-robot export`` turns it into a LeRobot dataset
-        or an MCAP file. Blocks on HTTP requests, and the robot's other calls
-        meanwhile; from async code, run it with `asyncio.to_thread`.
+        or an MCAP file. The HTTP requests hold no lock of the robot, so its
+        other calls go on meanwhile.
 
-        Raises:
+        The future fails with:
             InvalidArgumentError: `path` holds anything; nothing is written.
             NotConnectedError: The robot never connected.
             RobotError: The episode has no step left, a request failed, or
                 writing failed; `path` may then hold part of the recording.
-            RuntimeError: The robot is closed.
+
+        Raises:
+            RobotClosedError: The robot is closed.
         """
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
         lib = self._lib
-        recording = ctypes.c_void_p()
-        error = ctypes.c_void_p()
-        # Held across the call, as close() frees the handle under it.
-        with self._lock:
-            handle = self._require_handle("record_episode()")
+        target = str(path).encode()
+
+        def record(handle: int) -> EpisodeRecording:
+            recording = ctypes.c_void_p()
+            error = ctypes.c_void_p()
             status = lib.reactor_robot_episode_record(
                 ctypes.c_void_p(handle),
                 ctypes.c_uint64(episode_id),
-                str(path).encode(),
+                target,
                 ctypes.byref(recording),
                 ctypes.byref(error),
             )
-        _check(lib, status, error)
-        try:
-            raw = json.loads(ctypes.string_at(cast(int, recording.value)).decode())
-        finally:
-            lib.reactor_robot_free_string(recording)
-        return EpisodeRecording(
-            path=Path(raw["path"]),
-            session_id=str(raw["session_id"]),
-            episode=dict(raw["episode"]),
-            cameras=[str(c) for c in raw["cameras"]],
-            steps=[int(n) for n in raw["steps"]],
-        )
+            _check(lib, status, error)
+            try:
+                raw = json.loads(ctypes.string_at(cast(int, recording.value)).decode())
+            finally:
+                lib.reactor_robot_free_string(recording)
+            return EpisodeRecording(
+                path=Path(raw["path"]),
+                session_id=str(raw["session_id"]),
+                episode=dict(raw["episode"]),
+                cameras=[str(c) for c in raw["cameras"]],
+                steps=[int(n) for n in raw["steps"]],
+            )
+
+        return self._call("record_episode()", "record-episode", record)
 
     def run_episodes(
         self,
@@ -1680,27 +1875,53 @@ class Robot:
         count: int,
         before_each: Callable[[int], object] | None = None,
         max_steps: int | None = None,
-    ) -> list[EpisodeSummary]:
-        """Run `count` episodes of `task` in a row, and return how each turned
-        out, in order: for an evaluation::
+    ) -> RobotFuture[list[EpisodeSummary]]:
+        """Run `count` episodes of `task` in a row, on a thread of its own;
+        returns a future of how each turned out, in order: for an evaluation::
 
-            results = robot.run_episodes("pick the cube", 10, reset_scene, max_steps=200)
+            results = robot.run_episodes("pick the cube", 10, reset_scene, max_steps=200).result()
             print(sum(r.result == "success" for r in results), "of", len(results))
 
         Before each, `before_each` is called with its index, from 0, to set
-        the scene; the episode starts once it returns. Each then runs as
-        `run_episode` runs it, for at most `max_steps` steps.
+        the scene, on the run's thread; the episode starts once it returns.
+        Each then runs as `run_episode` runs it, for at most `max_steps` steps.
+        The run holds no lock of the robot: captures sent from another thread,
+        or from the actions callback, are what make the policy step.
 
-        Raises:
-            ValueError: `count` is negative.
+        However the run stops early, by an error, a cancel or Ctrl-C, it first
+        ends the episode in progress as aborted, so no episode it started is
+        left running on the model. The exception raised then has the episodes
+        that finished before it as its ``finished`` attribute, a list of
+        `EpisodeSummary`::
+
+            try:
+                results = robot.run_episodes("pick the cube", 10, reset_scene).result()
+            except Exception as error:
+                results = error.finished
+
+        Cancelling the future cancels the run, which aborts the episode in
+        progress. Ctrl-C while ``result()`` waits does the same, waits until
+        the episode was aborted, and is raised again, with ``finished``.
+
+        The future fails with:
+            KeyboardInterrupt: Ctrl-C cancelled the run, while ``result()``
+                waited.
             Exception: The first error of `before_each`, `start_episode` or
                 `run_episode`; the episodes after it are not run, and one
                 `before_each` interrupted is never started.
+
+        Raises:
+            ValueError: `count` is negative.
+            InvalidArgumentError: `max_steps` is negative.
+            RobotClosedError: The robot is closed.
         """
         if count < 0:
             raise ValueError(f"run_episodes(): count must be 0 or more, got {count}")
+        future = _EpisodesFuture()
         if count == 0:
-            return []
+            future._resolve([])
+            future._settled.set()
+            return future
         if not _ffi.has_robot_episodes_runs(self._lib):
             raise RobotError(
                 _ffi.ROBOT_INVALID_ARGUMENT,
@@ -1710,8 +1931,9 @@ class Robot:
             raise InvalidArgumentError(
                 _ffi.ROBOT_INVALID_ARGUMENT, f"max_steps must be 0 or more, got {max_steps}"
             )
-        # The loop runs in the library; before_each runs on this thread, inside
-        # the wait. What it raises stops the loop, and is raised here as is.
+        # The loop runs in the library; before_each runs on the run's thread,
+        # inside the wait. What it raises stops the loop, and the future fails
+        # with it as is.
         raised: list[BaseException] = []
 
         def call(index: int, _error_out: Any, _user_data: Any) -> int:
@@ -1728,8 +1950,7 @@ class Robot:
         lib = self._lib
         run = ctypes.c_void_p()
         error = ctypes.c_void_p()
-        with self._lock:
-            handle = self._require_handle("run_episodes()")
+        with self._lease("run_episodes()") as handle:
             status = lib.reactor_robot_episodes_run(
                 ctypes.c_void_p(handle),
                 start,
@@ -1741,24 +1962,64 @@ class Robot:
                 ctypes.byref(error),
             )
         _check(lib, status, error)
-        # Waited on without the lock, as run_episode does: the run holds the
-        # robot on its own, and close() from another thread ends the wait.
-        results = ctypes.c_void_p()
-        try:
-            status = lib.reactor_episodes_run_wait(
-                ctypes.c_void_p(run.value), ctypes.byref(results), ctypes.byref(error)
-            )
-        finally:
-            lib.reactor_episodes_run_free(ctypes.c_void_p(run.value))
-        if raised:
-            if error.value:
-                lib.reactor_robot_free_string(error)
-            raise raised[0]
-        _check(lib, status, error)
+        native = ctypes.c_void_p(run.value)
+        # A cancel, from any thread, has the library abort the episode in
+        # progress; the wait then returns with the episodes that finished.
+        future._on_cancel(lambda: lib.reactor_episodes_run_cancel(native))
+
+        # `callback` keeps the trampoline alive for as long as the library may
+        # call it: until the wait returns.
+        def wait(callback: Any = trampoline) -> list[EpisodeSummary]:
+            # The run holds the robot on its own: no handle is held meanwhile,
+            # and close() from another thread ends the wait.
+            results = ctypes.c_void_p()
+            failure = ctypes.c_void_p()
+            try:
+                status = lib.reactor_episodes_run_wait(
+                    native, ctypes.c_int64(-1), ctypes.byref(results), ctypes.byref(failure)
+                )
+            finally:
+                future._on_cancel(None)
+                lib.reactor_episodes_run_free(native)
+            finished = self._finished_episodes(lib, results, task)
+            future._finished = finished
+            if raised:
+                _free_error(lib, failure)
+                raised[0].finished = finished  # type: ignore[attr-defined]
+                raise raised[0]
+            try:
+                _check(lib, status, failure)
+            except RobotError as stopped:
+                stopped.finished = finished  # type: ignore[attr-defined]
+                raise
+            return finished
+
+        def run_and_settle() -> list[EpisodeSummary]:
+            try:
+                return wait()
+            finally:
+                future._settled.set()
+
+        threading.Thread(
+            target=_settle_into,
+            args=(future, run_and_settle),
+            name="reactor-robot-run-episodes",
+            daemon=True,
+        ).start()
+        return future
+
+    def _finished_episodes(
+        self, lib: Any, results: ctypes.c_void_p, task: str | None
+    ) -> list[EpisodeSummary]:
+        """The episodes a run of episodes stored in `results`, which it frees;
+        none when it stored nothing."""
+        if not results.value:
+            return []
         try:
             raw = json.loads(ctypes.string_at(cast(int, results.value)).decode())
         finally:
             lib.reactor_robot_free_string(results)
+            results.value = None
         return [
             EpisodeSummary(
                 episode=Episode(
@@ -1776,36 +2037,38 @@ class Robot:
             for summary in raw
         ]
 
-    def end_episode(self, episode: Episode | int, *, aborted: bool = False) -> bool:
+    def end_episode(self, episode: Episode | int, *, aborted: bool = False) -> RobotFuture[bool]:
         """End `episode`, as aborted when the attempt was given up, if it
-        still runs.
+        still runs, on a thread of its own; returns a future of whether this
+        call ended it.
 
-        Blocks for a round trip to the model. Once it returns, the actions
-        callback gets no chunk of the episode.
+        A round trip to the model, which holds no lock of the robot: `stop()`,
+        `send()` and the robot's other calls go on meanwhile. Once the future
+        finished, the actions callback gets no chunk of the episode.
 
         Args:
             episode: The episode, or its id.
             aborted: End it as ``aborted`` rather than as ``end_episode``.
 
-        Returns:
-            True when this call ended it; False when it no longer ran (the
-            model's step limit, another client or a reset ended it), and
-            nothing was sent, so an episode started since is never ended in
-            its place.
-
-        Raises:
+        The future's value is True when this call ended it; False when it no
+        longer ran (the model's step limit, another client or a reset ended
+        it), and nothing was sent, so an episode started since is never ended
+        in its place. It fails with:
             NotConnectedError: The robot has not joined its session.
             RobotError: The model refused, or the robot's role may not end
-                episodes; or the library predates episodes.
-            RuntimeError: The robot is closed.
+                episodes.
+
+        Raises:
+            RobotError: The library predates episodes.
+            RobotClosedError: The robot is closed.
         """
         self._require_episodes("end_episode()")
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
         lib = self._lib
-        ended = ctypes.c_int()
-        error = ctypes.c_void_p()
-        with self._lock:
-            handle = self._require_handle("end_episode()")
+
+        def end(handle: int) -> bool:
+            ended = ctypes.c_int()
+            error = ctypes.c_void_p()
             status = lib.reactor_robot_end_episode(
                 ctypes.c_void_p(handle),
                 ctypes.c_uint64(episode_id),
@@ -1813,8 +2076,10 @@ class Robot:
                 ctypes.byref(ended),
                 ctypes.byref(error),
             )
-        _check(lib, status, error)
-        return bool(ended.value)
+            _check(lib, status, error)
+            return bool(ended.value)
+
+        return self._call("end_episode()", "end-episode", end)
 
     def executed(self, rows: int) -> int:
         """Tell the model the robot played `rows` rows of the newest chunk it
@@ -1876,7 +2141,7 @@ class Robot:
             RobotError: The model takes no report (its robot role may not
                 send ``executed``), the data channel refused it, or the library
                 predates ``executed()``.
-            RuntimeError: The robot is closed.
+            RobotClosedError: The robot is closed.
         """
         if isinstance(rows, bool) or not isinstance(rows, int):
             raise TypeError(f"executed(): rows must be an int, not {rows!r}")
@@ -1895,8 +2160,7 @@ class Robot:
             )
         step = ctypes.c_uint64()
         error = ctypes.c_void_p()
-        with self._lock:
-            handle = self._require_handle("executed()")
+        with self._lease("executed()") as handle:
             status = lib.reactor_robot_executed(
                 ctypes.c_void_p(handle),
                 ctypes.c_uint64(rows),
@@ -1911,6 +2175,7 @@ class Robot:
         callback: Any = _UNSET,
         *,
         loop: asyncio.AbstractEventLoop | None = None,
+        maxsize: int | None = 1,
     ) -> Any:
         """Set the callback that receives the actions, replacing the one before;
         None stops delivery. Actions arriving while none is set are dropped.
@@ -1925,11 +2190,32 @@ class Robot:
         as `run` does. Either way it gets the actions once each, in the order
         they arrived, one call at a time. An exception it raises is logged.
 
+        Without a loop, only the newest chunk waits for `dispatch` by default:
+        a newer one replaces it, so after a stall the robot acts on the newest
+        chunk, never on stale ones. `dropped_actions` counts those replaced.
+        Code that wants every chunk passes a larger `maxsize`, which keeps the
+        newest `maxsize` chunks and drops the oldest, or None, which keeps
+        them all.
+
+        Args:
+            callback: The callback, or None to stop delivery.
+            loop: The event loop to run it on.
+            maxsize: How many chunks wait for `dispatch` at most; 1 or more,
+                or None for no limit.
+
         Raises:
-            TypeError: `callback` is neither callable nor None.
+            TypeError: `callback` is neither callable nor None, or `maxsize`
+                is not an int.
+            ValueError: `maxsize` is below 1.
         """
+        if maxsize is not None:
+            if isinstance(maxsize, bool) or not isinstance(maxsize, int):
+                raise TypeError(f"on_actions(): maxsize must be an int or None, not {maxsize!r}")
+            if maxsize < 1:
+                raise ValueError(f"on_actions(): maxsize must be 1 or more, not {maxsize}")
         if callback is _UNSET:
-            return lambda fn: self.on_actions(fn, loop=loop)
+            return lambda fn: self.on_actions(fn, loop=loop, maxsize=maxsize)
+        self._calls.set_maxsize(maxsize)
         if callback is None:
             self._route = None
             return None
@@ -1959,8 +2245,10 @@ class Robot:
         caller's nor the one `on_actions` uses, one row at a time, in order:
         it should hand the row to the robot and return, as one that takes
         longer than ``dt_ms`` makes the rows after it late. An exception it
-        raises is logged, and that row counts as not played. It plays the same
-        chunks `on_actions` gets, each before that callback.
+        raises is logged, and that row counts as not played: the
+        ``executed`` report leaves it out, and playback goes on with the next
+        row. It plays the same chunks `on_actions` gets, each before that
+        callback.
 
         Once every row of a chunk was reached, the robot reports to the model
         how many played, with ``executed {step, rows}``, when its role may
@@ -2293,8 +2581,7 @@ class Robot:
             lib = self._lib
             pending = ctypes.c_void_p()
             error = ctypes.c_void_p()
-            with self._lock:
-                handle = self._handle
+            with self._maybe_lease() as handle:
                 if handle is None:
                     future._resolve(None)
                     return
@@ -2355,13 +2642,12 @@ class Robot:
                 runs.
             UnknownCameraError: A reader of a camera the robot did not publish.
             NotConnectedError: The robot lost its session.
-            RuntimeError: The robot is closed or not connected.
+            RobotClosedError: The robot is closed or not connected.
         """
         rate = _check_hz(hz) if hz is not None else self._hz
         lib = self._lib
         error = ctypes.c_void_p()
-        with self._lock:
-            handle = self._require_handle("start()")
+        with self._lease("start()") as handle:
             status = lib.reactor_robot_start(
                 ctypes.c_void_p(handle), ctypes.c_double(rate or 0.0), ctypes.byref(error)
             )
@@ -2370,10 +2656,12 @@ class Robot:
     def stop(self) -> None:
         """Stop the robot's loop, if it runs, without waiting: no tick fires
         after the one in flight. Safe from any thread, and from a signal
-        handler's thread; does nothing on a robot closed or not running."""
-        with self._lock:
-            if self._handle is not None:
-                self._lib.reactor_robot_stop(ctypes.c_void_p(self._handle))
+        handler: it takes no lock, so it never waits for another call of the
+        robot, even one in progress on the thread the handler interrupted.
+        Does nothing on a robot closed or not running."""
+        with self._maybe_lease() as handle:
+            if handle is not None:
+                self._lib.reactor_robot_stop(ctypes.c_void_p(handle))
 
     @property
     def run_stats(self) -> RunStats | None:
@@ -2382,11 +2670,11 @@ class Robot:
         lib = self._lib
         out = ctypes.c_void_p()
         error = ctypes.c_void_p()
-        with self._lock:
-            if self._handle is None:
+        with self._maybe_lease() as handle:
+            if handle is None:
                 return None
             status = lib.reactor_robot_run_stats(
-                ctypes.c_void_p(self._handle), ctypes.byref(out), ctypes.byref(error)
+                ctypes.c_void_p(handle), ctypes.byref(out), ctypes.byref(error)
             )
         _check(lib, status, error)
         try:
@@ -2445,17 +2733,23 @@ class Robot:
         tick, not only was asked to stop. True once the robot is closed."""
         lib = self._lib
         error = ctypes.c_void_p()
-        with self._lock:
-            if self._handle is None:
+        with self._maybe_lease() as handle:
+            if handle is None:
                 return True
             status = lib.reactor_robot_run_wait(
-                ctypes.c_void_p(self._handle), ctypes.c_int64(0), ctypes.byref(error)
+                ctypes.c_void_p(handle), ctypes.c_int64(0), ctypes.byref(error)
             )
         if status == _ffi.ROBOT_PENDING:
             _check(lib, _ffi.ROBOT_OK, error)
             return False
         _check(lib, status, error)
         return True
+
+    @property
+    def dropped_actions(self) -> int:
+        """Chunks that waited for `dispatch` and were dropped unrun, as newer
+        ones replaced them beyond the `maxsize` of `on_actions`."""
+        return self._calls.dropped
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
         """Run the actions callbacks waiting for a thread, on this one.
@@ -2480,12 +2774,15 @@ class Robot:
         the robot may connect again after.
 
         Stops the run, if one runs. Blocks while an actions delivery or a read
-        in flight returns, then while the session ends. Actions queued for
-        `dispatch()` or an event loop and not run yet never run. Captures still
-        open stay usable only to `close()`.
+        in flight returns, then while the session ends. A call in progress on
+        another thread keeps the robot until it returns: the robot is released
+        then, on a thread of its own, and close() returns at once. Actions
+        queued for `dispatch()` or an event loop and not run yet never run.
+        Captures still open stay usable only to `close()`.
         """
         with self._lock:
             handle, self._handle = self._handle, None
+            readers, self._native_readers = self._native_readers, []
             # A connect still running sees it is no longer this robot's, and
             # releases only what it connected itself.
             connecting, self._connecting = self._connecting, None
@@ -2499,7 +2796,7 @@ class Robot:
         # Actions queued for a thread or a loop and not run yet are dropped;
         # a callback already running finishes.
         self._calls.close()
-        self._release(self._lib, handle)
+        self._retire(self._lib, handle, readers)
         self._end_set_worker(worker)
         # The library hands back no outcome once destroyed: the waits still
         # open end here.
