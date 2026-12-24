@@ -4,18 +4,31 @@
 [![build](https://img.shields.io/github/actions/workflow/status/reactor-team/reactor-client-sdks/ci.yml?branch=main)](https://github.com/reactor-team/reactor-client-sdks/actions)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/reactor-team/reactor-client-sdks/blob/main/LICENSE)
 
-The JavaScript/TypeScript SDK for [Reactor](https://reactor.inc), the developer platform
-for real-time world models.
-
-In a few lines of code you can connect a browser app to a Reactor session over WebRTC,
-render live model video at 30–60 FPS, send typed commands to steer what generates, and
-receive structured messages back.
+Build real-time AI video apps in JavaScript or TypeScript with the [Reactor](https://reactor.inc)
+browser SDK. Connect over WebRTC, send commands to steer
+the model, and receive media tracks and events.
 
 The SDK ships a React API (`ReactorProvider`,
 `ReactorView`, `useReactor`, …) for browser apps, and an imperative `Reactor` class for
 everything else running in a browser context — Electron, a game engine's webview, and so on.
 
 Full reference and guides live at **[docs.reactor.inc](https://docs.reactor.inc)**.
+
+## What you can build
+
+Use `@reactor-team/js-sdk` to connect to a model by name and send commands directly.
+For TypeScript methods and events specific to one model, install its typed package instead.
+Each package below includes this SDK as a dependency.
+
+| Task | Model and reference | Typed npm package |
+| --- | --- | --- |
+| Explore a world with WASD and the arrow keys | [LingBot World 2](https://docs.reactor.inc/model-api-reference/lingbot-world-2/overview) (`reactor/lingbot-world-2`) | [`@reactor-models/lingbot-world-2`](https://www.npmjs.com/package/@reactor-models/lingbot-world-2) |
+| Steer a live video stream with text prompts | [Helios](https://docs.reactor.inc/model-api-reference/helios/overview) (`reactor/helios`) | [`@reactor-models/helios`](https://www.npmjs.com/package/@reactor-models/helios) |
+| Restyle a live webcam feed | [XMAX X2.2](https://docs.reactor.inc/model-api-reference/xmax-x2-2/overview) (`reactor/xmax-x2-2`) | [`@reactor-models/xmax-x2-2`](https://www.npmjs.com/package/@reactor-models/xmax-x2-2) |
+| Talk to an avatar created from a photo | [Vidu S2-Avatar](https://docs.reactor.inc/model-api-reference/vidu-s2-avatar/overview) (`reactor/vidu-s2-avatar`) | [`@reactor-models/vidu-s2-avatar`](https://www.npmjs.com/package/@reactor-models/vidu-s2-avatar) |
+| Queue video clips with synchronized audio | [FastH3](https://docs.reactor.inc/model-api-reference/fast-h3/overview) (`reactor/fast-h3`) | [`@reactor-models/fast-h3`](https://www.npmjs.com/package/@reactor-models/fast-h3) |
+
+Browse the [model catalog](https://docs.reactor.inc/model-api-reference/overview).
 
 ## Install
 
@@ -35,37 +48,43 @@ If your page sets a Content Security Policy, its `script-src` needs
 
 ## Quickstart
 
+Stream video from Helios with the base SDK. Add `<video autoplay muted playsinline></video>`
+and `<button id="stop">Stop</button>` to your page. Have your server return a short-lived
+token as `{ "jwt": "..." }` from `POST /api/token` as shown under [Authentication](#authentication).
+
 ```ts
 import { Reactor } from "@reactor-team/js-sdk";
 
-const reactor = new Reactor({
-  modelName: "my-model",
-  jwt: fetchToken, // your resolver, or a plain string; omit for an unauthenticated local runtime
-});
+const video = document.querySelector("video")!;
+const response = await fetch("/api/token", { method: "POST" });
+if (!response.ok) throw new Error("Could not get a Reactor token");
+const { jwt } = await response.json();
+const reactor = new Reactor({ modelName: "reactor/helios", jwt });
 
-reactor.on("statusChanged", (status) => {
-  if (status === "ready") {
-    // commands and media are live
-  }
+reactor.on("trackReceived", (name, track) => {
+  if (name === "main_video") video.srcObject = new MediaStream([track]);
 });
 reactor.on("error", (error) => console.error(error.code, error.message));
+document.querySelector("#stop")!.addEventListener("click", () => reactor.disconnect());
 
 await reactor.connect();
-await reactor.disconnect();
+await reactor.sendCommand("set_prompt", { prompt: "A red fox in tall grass" });
+await reactor.sendCommand("start");
 ```
+
+See the [complete browser example](https://github.com/reactor-team/reactor-client-sdks/tree/main/sdks/js/examples/01-connect-and-receive)
+for a working token server and controls.
 
 The token can also be passed directly to `connect(jwt, options?)` instead of
 the constructor.
 
 ## Authentication
 
-`fetchToken()` above is your own function — mint the JWT server-side so your API key never
-reaches the browser. The `authorization_details` block scopes the token: it can create a
-bounded number of sessions for one model and act only on the sessions it created, so a
-leaked token exposes nothing else on the account:
+Mint the JWT on your server so your API key never reaches the browser.
+This token can create one Helios session and act only on that session.
 
 ```ts
-// e.g. a Next.js route handler
+// Inside your authenticated POST /api/token handler
 const result = await fetch("https://api.reactor.inc/tokens", {
   method: "POST",
   headers: {
@@ -76,13 +95,15 @@ const result = await fetch("https://api.reactor.inc/tokens", {
     authorization_details: [
       {
         type: "session",
-        resources: { models: { match: ["my-model"] } },
-        constraints: { max_sessions: 5 },
+        resources: { models: { match: ["reactor/helios"] } },
+        constraints: { max_sessions: 1 },
       },
     ],
   }),
 });
+if (!result.ok) return new Response(null, { status: result.status });
 const { jwt } = await result.json();
+return Response.json({ jwt });
 ```
 
 See [Authentication](https://docs.reactor.inc/authentication) for the full request shape,
@@ -110,7 +131,7 @@ body: JSON.stringify({
   authorization_details: [
     {
       type: "session",
-      resources: { models: { match: ["my-model"] }, sessions: { bind: [sessionId] } },
+      resources: { models: { match: ["reactor/helios"] }, sessions: { bind: [sessionId] } },
     },
   ],
 }),
@@ -437,8 +458,7 @@ Full field list: [React hooks](https://docs.reactor.inc/sdk-reference/react-hook
 ## Typed model SDKs
 
 For models with a published typed SDK, prefer [`@reactor-models/<name>`](https://www.npmjs.com/org/reactor-models).
-It re-exports everything here and adds typed commands, messages, and hooks for one
-specific model. Use this base SDK when the model doesn't have a typed package yet, or when
+It provides typed commands, messages, and hooks for that model. Use this base SDK when the model doesn't have a typed package yet, or when
 you want to stay model-agnostic. See [Typed model SDKs](https://docs.reactor.inc/sdk-reference/typed-model-sdk).
 
 ## API surface
