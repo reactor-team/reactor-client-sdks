@@ -11,10 +11,8 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- The package description and new `keywords` say what the SDK is for (real-time
-  AI video, world models, WebRTC), so it can be found by searching npm. The
-  README gains a table of what you can build, with the model and typed package
-  for each.
+- Update the npm description and keywords for real-time AI video. The README
+  now maps five tasks to typed model packages and shows how to stream video from Helios.
 
 ## [3.5.0]
 
