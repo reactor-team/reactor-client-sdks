@@ -29,6 +29,9 @@ experimental: before 1.0, a minor release may change its API.
 - A capture of a stepped robot takes a camera's past frames, each under its own
   `capture_time_us`, so a simulator that played a chunk can send the frame of
   every row to a model with a history. A streamed robot refuses such a capture.
+- `Robot.execute(callback, on_error="halt")` halts the playback when the
+  callback raises, so no row plays after one it refused. The default,
+  `"continue"`, plays the next row, as before.
 
 ### Fixed
 
@@ -48,7 +51,8 @@ experimental: before 1.0, a minor release may change its API.
   docstring said: the robot's `executed` report leaves it out, and the
   playback stats count it as failed. Before, the library could not tell, and
   counted and reported the row as played. Playback still goes on with the
-  next row.
+  next row, unless `on_error="halt"`. A callback that ends with `SystemExit`
+  or `KeyboardInterrupt` counts as one that raised.
 - `Robot.run_episodes()` no longer loses the episodes that finished, nor
   leaves the episode in progress running on the model, when it stops early.
   On an error, or on Ctrl-C, it first ends the episode in progress as aborted;

@@ -1003,7 +1003,7 @@ class Robot:
                 raise ValueError("role must not be empty")
         self._role = role
         # The callbacks of the robot's playback, holds and connection.
-        self._execute: RowCallback | None = None
+        self._execute: tuple[RowCallback, bool] | None = None
         self._hold_route: tuple[HoldCallback, asyncio.AbstractEventLoop | None] | None = None
         self._episode_route: tuple[EpisodeCallback, asyncio.AbstractEventLoop | None] | None = None
         self._connection_route: (
@@ -1079,13 +1079,18 @@ class Robot:
         def play(raw: Any, _user_data: Any) -> int:
             # On the library's playback thread: never raise into it. A row the
             # callback raised on, or that no callback took, did not play.
+            robot = weak()
+            route = None if robot is None else robot._execute
+            if robot is None or route is None:
+                return _ffi.ROW_FAILED
+            callback, halts = route
             try:
-                robot = weak()
-                callback = None if robot is None else robot._execute
-                if callback is None:
-                    return _ffi.ROW_FAILED
                 callback(ActionRow._from_native(raw.contents))
-            except Exception:
+            except BaseException as error:
+                # Halted before anything else, so no later row plays whatever
+                # becomes of the rest.
+                if halts:
+                    robot._halt_on(error)
                 _log.exception("error in the execute callback")
                 return _ffi.ROW_FAILED
             return _ffi.ROW_PLAYED
@@ -1417,6 +1422,17 @@ class Robot:
         """Halt the playback of `handle` if the robot is halted."""
         if self._halt_kept and _ffi.has_robot_halt(lib):
             lib.reactor_robot_halt(ctypes.c_void_p(handle), self._halt_detail, 0, None)
+
+    def _halt_on(self, error: BaseException) -> None:
+        """Halt because the execute callback raised `error`; never raises."""
+        try:
+            try:
+                detail = f"the execute callback raised {type(error).__name__}: {error}"
+            except Exception:
+                detail = "the execute callback raised"
+            self.halt(detail)
+        except Exception:
+            _log.exception("could not halt the playback")
 
     def _give_execute(self, lib: Any, handle: int) -> None:
         """Have the library play the actions through `_execute`; under `_lock`."""
@@ -2365,13 +2381,18 @@ class Robot:
         self._route = (callback, loop)
         return callback
 
-    def execute(self, callback: RowCallback | None = None) -> Any:
+    def execute(
+        self,
+        callback: RowCallback | None = None,
+        *,
+        on_error: Literal["continue", "halt"] = "continue",
+    ) -> Any:
         """Play the policy's actions with `callback`, one row at a time, each
         when it is due on the robot's clock, replacing the callback before.
 
         Called with the callback, it sets it and returns it, so it also works
         as a decorator, ``@robot.execute``; called without, as
-        ``@robot.execute()``, it returns the decorator.
+        ``@robot.execute(on_error="halt")``, it returns the decorator.
 
         Row ``i`` of a chunk is due at the chunk's ``capture_time_us`` plus
         ``i * dt_ms``. A row whose time passed before it could play is
@@ -2380,11 +2401,15 @@ class Robot:
         gets an `ActionRow` on a thread of the library of its own, never the
         caller's nor the one `on_actions` uses, one row at a time, in order:
         it should hand the row to the robot and return, as one that takes
-        longer than ``dt_ms`` makes the rows after it late. An exception it
-        raises is logged, and that row counts as not played: the
-        ``executed`` report leaves it out, and playback goes on with the next
-        row. It plays the same chunks `on_actions` gets, each before that
-        callback.
+        longer than ``dt_ms`` makes the rows after it late. It plays the same
+        chunks `on_actions` gets, each before that callback.
+
+        An exception it raises is logged, and that row counts as not played:
+        the ``executed`` report leaves it out. With `on_error`
+        ``"continue"``, the default, the next row plays. With ``"halt"`` the
+        playback halts, as `halt` does, until `resume`; `on_hold` hears the
+        exception in its detail. Use it on a real robot, where a check that
+        refuses one row must stop the ones after it too.
 
         Once every row of a chunk was reached, the robot reports to the model
         how many played, with ``executed {step, rows}``, when its role may
@@ -2395,12 +2420,15 @@ class Robot:
 
         Raises:
             TypeError: `callback` is not callable.
+            ValueError: `on_error` is neither ``"continue"`` nor ``"halt"``.
             RobotError: The library refused the callback.
         """
+        if on_error not in ("continue", "halt"):
+            raise ValueError(f'on_error must be "continue" or "halt", not {on_error!r}')
         if callback is None:
 
             def register(fn: R) -> R:
-                self.execute(fn)
+                self.execute(fn, on_error=on_error)
                 return fn
 
             return register
@@ -2408,9 +2436,12 @@ class Robot:
             raise TypeError(f"execute(): the callback must be callable, not {callback!r}")
         with self._lock:
             first = self._execute is None
-            self._execute = callback
-            if first and self._handle is not None:
-                self._give_execute(self._lib, self._handle)
+            self._execute = (callback, on_error == "halt")
+            if self._handle is not None:
+                if on_error == "halt":
+                    self._require_halt('execute(on_error="halt")')
+                if first:
+                    self._give_execute(self._lib, self._handle)
         return callback
 
     def halt(self, detail: str | None = None, *, timeout: float | None = 0.0) -> bool:
