@@ -1312,9 +1312,10 @@ impl Robot {
     ///
     /// `cancel` stops the run: the episode in progress stops at once, and no
     /// other starts. A `before_each` or a `start_episode` in flight finishes
-    /// first. However the run stops early, by an error or a cancel, it ends
-    /// the episode in progress as aborted, so no episode it started is left
-    /// running on the model.
+    /// first. However the run stops early, by an error or a cancel, it
+    /// attempts to end the episode in progress as aborted. If ending it fails,
+    /// the original run error is preserved and the episode may remain running
+    /// on the model.
     ///
     /// # Errors
     ///

@@ -617,7 +617,9 @@ int reactor_robot_episodes_run(
  * reactor_episode_run_wait() runs it.  The first error stops the run: the
  * episodes after it are not run, and one whose before_each stopped the run is
  * never started.  reactor_episodes_run_cancel() stops it too.  However the run
- * stops early, it ends the episode in progress as aborted.
+ * stops early, it attempts to end the episode in progress as aborted.  If
+ * ending it fails, the original run error is preserved and the episode may
+ * remain running.
  *
  * The run moves on only while a thread waits on it: wait in short slices to
  * stay responsive, as a binding that handles Ctrl-C does.
@@ -639,17 +641,20 @@ int reactor_episodes_run_wait(ReactorEpisodesRun *run, int64_t timeout_ms, char 
 /*
  * Cancel a run of episodes, from any thread, also while another waits on it:
  * the episode in progress stops and no other starts.  A before_each or a
- * start_episode in flight finishes first.  The run then ends the episode in
- * progress as aborted, and its wait returns REACTOR_ROBOT_CANCELLED with the
- * episodes that finished before; wait on it to its end to know the episode
- * was ended.  A run that already ended keeps its outcome.  NULL is accepted.
+ * start_episode in flight finishes first.  The run then attempts to end the
+ * episode in progress as aborted, and its wait returns REACTOR_ROBOT_CANCELLED
+ * with the episodes that finished before; wait on it to its end to know the
+ * abort attempt finished.  If ending the episode fails, the original outcome
+ * is preserved and the episode may remain running.  A run that already ended
+ * keeps its outcome.  NULL is accepted.
  */
 void reactor_episodes_run_cancel(ReactorEpisodesRun *run);
 
 /*
  * Release a run of episodes.  NULL is accepted.  A run not waited on to its
- * end is cancelled and finishes in the background: it ends the episode in
- * progress as aborted, and calls before_each no more.
+ * end is cancelled and finishes in the background: it attempts to end the
+ * episode in progress as aborted, and calls before_each no more.  If ending
+ * it fails, the episode may remain running.
  */
 void reactor_episodes_run_free(ReactorEpisodesRun *run);
 

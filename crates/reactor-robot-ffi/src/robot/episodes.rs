@@ -250,7 +250,9 @@ fn run_failure(error: RunEpisodesError<Stopped>) -> Failure {
 /// `reactor_episode_run_wait` runs it. The first error stops the run: the
 /// episodes after it are not run, and one whose `before_each` stopped the run
 /// is never started. [`reactor_episodes_run_cancel`] stops it too. However
-/// the run stops early, it ends the episode in progress as aborted.
+/// the run stops early, it attempts to end the episode in progress as aborted.
+/// If ending it fails, the original run error is preserved and the episode may
+/// remain running.
 ///
 /// A wait that times out returns `REACTOR_ROBOT_PENDING` and the run goes on
 /// with the next wait: the run moves on only while a thread waits on it.
@@ -325,10 +327,11 @@ pub unsafe extern "C" fn reactor_episodes_run_wait(
 
 /// Cancel `run`: the episode in progress stops, and no other starts. A
 /// `before_each` or a `start_episode` in flight finishes first. The run then
-/// ends the episode in progress as aborted, and its wait returns
+/// attempts to end the episode in progress as aborted, and its wait returns
 /// `REACTOR_ROBOT_CANCELLED` with the episodes that finished before. Wait on
-/// it to its end to know the episode was ended. A run that already ended
-/// keeps its outcome. Null is accepted.
+/// it to its end to know the abort attempt finished. If ending the episode
+/// fails, the original outcome is preserved and the episode may remain
+/// running. A run that already ended keeps its outcome. Null is accepted.
 ///
 /// May be called from any thread, while another waits on the run.
 ///
@@ -345,8 +348,9 @@ pub unsafe extern "C" fn reactor_episodes_run_cancel(run: *mut ReactorEpisodesRu
 /// Release a run. Null is accepted.
 ///
 /// A run not waited on to its end is cancelled, and finishes in the
-/// background: it ends the episode in progress as aborted, and calls
-/// `before_each` no more.
+/// background: it attempts to end the episode in progress as aborted, and
+/// calls `before_each` no more. If ending it fails, the episode may remain
+/// running.
 ///
 /// # Safety
 ///

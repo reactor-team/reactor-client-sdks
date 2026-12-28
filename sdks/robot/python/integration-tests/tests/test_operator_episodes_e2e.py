@@ -131,7 +131,7 @@ async def test_an_operator_ends_the_robots_episode_and_the_robot_sees_the_end() 
 
             # The robot starts an episode and runs it; the operator ends it.
             first = await asyncio.to_thread(robot.start_episode, task="pick the cube")
-            run = asyncio.create_task(asyncio.to_thread(first.run))
+            run = first.run()
             op_first = await asyncio.wait_for(episodes.__anext__(), timeout=TIMEOUT_S)
             assert op_first.episode.id == first.id
             assert op_first.episode.task == "pick the cube"

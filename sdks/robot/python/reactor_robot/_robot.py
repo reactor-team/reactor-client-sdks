@@ -703,9 +703,9 @@ def _settle_into(future: RobotFuture[T], work: Callable[[], T]) -> None:
 class _EpisodesFuture(RobotFuture["list[EpisodeSummary]"]):
     """The future of `Robot.run_episodes`.
 
-    Ctrl-C while `result` waits cancels the run, waits until the library
-    aborted the episode in progress, and is raised again, with the episodes
-    that finished as its ``finished``.
+    Ctrl-C while `result` waits cancels the run, waits until the abort attempt
+    finishes, and is raised again, with the episodes that finished as its
+    ``finished``.
     """
 
     def __init__(self) -> None:
@@ -1888,20 +1888,21 @@ class Robot:
         The run holds no lock of the robot: captures sent from another thread,
         or from the actions callback, are what make the policy step.
 
-        However the run stops early, by an error, a cancel or Ctrl-C, it first
-        ends the episode in progress as aborted, so no episode it started is
-        left running on the model. The exception raised then has the episodes
-        that finished before it as its ``finished`` attribute, a list of
-        `EpisodeSummary`::
+        However the run stops early, by an error, a cancel or Ctrl-C, it
+        attempts to end the episode in progress as aborted. If ending it fails,
+        the original run error is preserved and the episode may remain running.
+        The exception raised then has the episodes that finished before it as
+        its ``finished`` attribute, a list of `EpisodeSummary`::
 
             try:
                 results = robot.run_episodes("pick the cube", 10, reset_scene).result()
             except Exception as error:
                 results = error.finished
 
-        Cancelling the future cancels the run, which aborts the episode in
-        progress. Ctrl-C while ``result()`` waits does the same, waits until
-        the episode was aborted, and is raised again, with ``finished``.
+        Cancelling the future cancels the run, which attempts to abort the
+        episode in progress. Ctrl-C while ``result()`` waits does the same,
+        waits until the abort attempt finishes, and is raised again, with
+        ``finished``.
 
         The future fails with:
             KeyboardInterrupt: Ctrl-C cancelled the run, while ``result()``

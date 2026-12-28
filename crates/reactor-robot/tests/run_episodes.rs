@@ -15,6 +15,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -129,6 +130,8 @@ struct PolicyTransport {
     hold_next_end: AtomicBool,
     /// Whether the next `end_episode` is refused.
     refuse_next_end: AtomicBool,
+    /// Error codes to refuse upcoming `end_episode` calls with, in order.
+    refuse_end_codes: Mutex<VecDeque<&'static str>>,
 }
 
 impl PolicyTransport {
@@ -306,6 +309,10 @@ impl PeerTransport for PolicyTransport {
                 if self.hold_next_end.swap(false, Ordering::SeqCst) {
                     return Ok(());
                 }
+                if let Some(code) = self.refuse_end_codes.lock().unwrap().pop_front() {
+                    self.refuse(&id, code);
+                    return Ok(());
+                }
                 if self.refuse_next_end.swap(false, Ordering::SeqCst) {
                     self.refuse(&id, "internal_error");
                     return Ok(());
@@ -425,6 +432,7 @@ async fn connected_with(
         other_ends_first: AtomicBool::new(false),
         hold_next_end: AtomicBool::new(false),
         refuse_next_end: AtomicBool::new(false),
+        refuse_end_codes: Mutex::default(),
     });
     let deps = reactor_core::reactor::ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -649,6 +657,57 @@ async fn an_error_in_episode_3_of_5_keeps_episodes_1_and_2_and_aborts_episode_3(
     );
     assert_eq!(robot.running_episode(), None);
     assert!(transport.policy.lock().unwrap().running.is_none());
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_abort_preserves_the_original_error_and_finished_episodes() {
+    let (robot, transport) = connected(None).await;
+    let _streaming = Streaming::start(&robot);
+    let before_each = {
+        let transport = Arc::clone(&transport);
+        move |index: usize| {
+            if index == 1 {
+                // First refusal fails run_episode at max_steps; second fails
+                // the best-effort abort_episode cleanup.
+                let mut codes = transport.refuse_end_codes.lock().unwrap();
+                codes.push_back("max_steps_refused");
+                codes.push_back("abort_refused");
+            }
+            Ok::<(), String>(())
+        }
+    };
+    let stopped = within(
+        "run_episodes()",
+        robot.run_episodes(
+            &EpisodeStart::new(),
+            4,
+            before_each,
+            Some(2),
+            &CancelToken::new(),
+        ),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            stopped.error,
+            RunEpisodesError::Episode(EpisodeError::Command(_))
+        ),
+        "{stopped:?}"
+    );
+    let message = stopped.error.to_string();
+    assert!(message.contains("max_steps_refused"), "expected original error, got {message}");
+    assert!(
+        !message.contains("abort_refused"),
+        "abort error must not replace the original error, got {message}"
+    );
+    let ids: Vec<u64> = stopped.finished.iter().map(|s| s.episode.id).collect();
+    assert_eq!(ids, [1], "the episode that finished is kept");
+    assert_eq!(stopped.aborted, None);
+    assert_eq!(robot.running_episode(), Some(2));
+    assert!(transport.policy.lock().unwrap().running.is_some());
     robot.disconnect().await;
 }
 

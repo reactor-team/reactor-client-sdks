@@ -186,10 +186,11 @@ for r in results:
   signal handler. Keep sending captures while an episode runs: they are what
   make the policy step. `before_each` runs on the run's own thread.
 - Cancelling the future of `run_episodes` cancels the run.
-- When the run stops early, on an error or on Ctrl-C, it first ends the episode
-  in progress as aborted, so none is left running on the model. The exception
-  keeps the episodes that finished before as `error.finished`. Ctrl-C cancels
-  the run and is raised again once the episode in progress was aborted.
+- When the run stops early, on an error or on Ctrl-C, it attempts to end the
+  episode in progress as aborted. If ending it fails, the original run error is
+  preserved and the episode may remain running. The exception keeps the
+  episodes that finished before as `error.finished`. Ctrl-C cancels the run and
+  is raised again once the abort attempt finishes.
 
 An episode belongs to the session, not to the robot: an operator or an
 evaluation script may start and end one too. `on_episode` hears each boundary,
