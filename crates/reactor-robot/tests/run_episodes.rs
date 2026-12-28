@@ -698,7 +698,10 @@ async fn a_failed_abort_preserves_the_original_error_and_finished_episodes() {
         "{stopped:?}"
     );
     let message = stopped.error.to_string();
-    assert!(message.contains("max_steps_refused"), "expected original error, got {message}");
+    assert!(
+        message.contains("max_steps_refused"),
+        "expected original error, got {message}"
+    );
     assert!(
         !message.contains("abort_refused"),
         "abort error must not replace the original error, got {message}"
