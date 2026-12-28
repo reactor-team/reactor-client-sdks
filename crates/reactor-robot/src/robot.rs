@@ -813,7 +813,8 @@ impl Robot {
     /// The callback may be set before [`Robot::connect`], and stays set across
     /// connections; what was queued is dropped at [`Robot::disconnect`] and
     /// whenever the session stops being ready, and the next connection's
-    /// steps start afresh.
+    /// steps start afresh. What was queued of one episode is dropped as
+    /// another starts, too; as an episode ends, its last chunk plays on.
     pub fn execute<R>(&self, callback: impl Fn(ActionRow) -> R + Send + Sync + 'static)
     where
         R: Into<RowOutcome>,
@@ -846,6 +847,13 @@ impl Robot {
                 }
             }));
         }
+        // Asked before each row, so the rows of an episode stop as soon as the
+        // robot knows another started: as its own `start_episode` returns, or
+        // as the model announces one another client started.
+        let episodes = Arc::clone(self.actions.episodes());
+        executor.set_overtaken(Arc::new(move |actions| {
+            episodes.overtaken(actions.episode_id)
+        }));
         let stopped = Arc::downgrade(&executor);
         self.actions.set_stop_player(Arc::new(move || {
             if let Some(executor) = stopped.upgrade() {

@@ -38,8 +38,8 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    Actions, CommandError, EpisodeError, EpisodeMessage, EpisodeStart, Robot, RobotConfig,
-    RobotError,
+    ActionRow, Actions, CommandError, EpisodeError, EpisodeMessage, EpisodeStart, Robot,
+    RobotConfig, RobotError,
 };
 use serde_json::{json, Value};
 
@@ -591,6 +591,80 @@ async fn a_chunk_of_an_episode_that_ended_or_of_an_earlier_one_is_dropped() {
         steps(&seen),
         [(0, Some(1)), (1, Some(1)), (4, Some(2)), (5, Some(2))]
     );
+    robot.disconnect().await;
+}
+
+/// The rows [`Robot::execute`] played: the step and the index of each.
+fn log_rows(robot: &Robot) -> Arc<Mutex<Vec<(u64, usize)>>> {
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&rows);
+    robot.execute(move |row: ActionRow| sink.lock().unwrap().push((row.step(), row.index)));
+    rows
+}
+
+/// A chunk of 100 rows 10 ms apart, captured now: it plays for a second.
+fn long_chunk(robot: &Robot, step: u64, episode_id: u64) -> Value {
+    let mut chunk = actions(step, episode_id);
+    chunk["data"]["capture_time_us"] = json!(robot.clock().now_us());
+    chunk["data"]["dt_ms"] = json!(10.0);
+    chunk["data"]["chunk"] = json!(vec![[step as f64, 0.5]; 100]);
+    chunk
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_of_an_episode_stop_as_the_robot_starts_another() {
+    let (robot, transport, _) = connected().await;
+    let rows = log_rows(&robot);
+    let first = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    transport.broadcast(long_chunk(&robot, 0, first.id));
+    wait_for("the first rows", || rows.lock().unwrap().len() >= 3).await;
+
+    // The end alone leaves the last chunk playing.
+    robot.end_episode(first.id, false).await.unwrap().unwrap();
+    let at_end = rows.lock().unwrap().len();
+    wait_for("rows after the end", || {
+        rows.lock().unwrap().len() >= at_end + 3
+    })
+    .await;
+
+    let second = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+    // The row in flight, at most.
+    let at_start = rows.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rows.lock().unwrap().len() <= at_start + 1);
+    assert!(robot.playback_stats().unwrap().cleared > 0);
+
+    // The new episode plays as usual.
+    transport.broadcast(long_chunk(&robot, 1, second.id));
+    wait_for("the second episode's rows", || {
+        rows.lock().unwrap().last().is_some_and(|row| row.0 == 1)
+    })
+    .await;
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_of_an_episode_stop_as_another_client_starts_one() {
+    let (robot, transport, _) = connected().await;
+    let rows = log_rows(&robot);
+    let started = |id: u64| {
+        json!({"type": "episode_started", "data": {
+            "episode_id": id, "task": null, "seed": null, "metadata": {},
+        }})
+    };
+    transport.broadcast(started(1));
+    transport.broadcast(long_chunk(&robot, 0, 1));
+    wait_for("the first rows", || rows.lock().unwrap().len() >= 3).await;
+
+    transport.broadcast(ended(1, "aborted"));
+    transport.broadcast(started(2));
+    wait_for("the rows dropped", || {
+        robot.playback_stats().unwrap().cleared > 0
+    })
+    .await;
+    let stopped = rows.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rows.lock().unwrap().len(), stopped);
     robot.disconnect().await;
 }
 

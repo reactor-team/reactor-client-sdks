@@ -407,7 +407,7 @@ typedef int (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void *
  * it; playback goes on with the next row either way.  Once
  * every row of a chunk was reached, the robot reports how many played with
  * executed {step, rows}, when its role may send it.  The rows still queued are
- * dropped when the connection is lost.
+ * dropped when the connection is lost, and when another episode starts.
  * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or callback.
  */
 int reactor_robot_execute(ReactorRobot *robot, reactor_robot_execute_fn callback, void *user_data);

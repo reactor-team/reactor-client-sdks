@@ -22,7 +22,9 @@
 //! was computed in one episode and arrives once another has started, or once
 //! its own has ended, would move the robot for an attempt that is over:
 //! [`EpisodeTracker`] follows the boundaries and the robot drops such a chunk
-//! before it reaches its callback.
+//! before it reaches its callback. A chunk that already plays
+//! ([`Robot::execute`]) as its episode ends plays on, and stops at the row it
+//! reached once another starts.
 //!
 //! For an evaluation, a robot runs an episode until it ends: by the model
 //! (its step limit, a reset), by another client, or by the robot itself once
@@ -36,6 +38,7 @@
 //! ([`EpisodeEnd`]): the robot hears that end as it hears any other.
 //!
 //! [`Operator::on_episode`]: crate::Operator::on_episode
+//! [`Robot::execute`]: crate::Robot::execute
 //! [`Robot::run_episode`]: crate::Robot::run_episode
 //! [`Robot::run_episodes`]: crate::Robot::run_episodes
 
@@ -693,6 +696,16 @@ impl EpisodeTracker {
             EpisodeState::Ended(_) => false,
         }
     }
+
+    /// Whether another episode started since the one of `episode_id`, so a
+    /// chunk of it that already plays must stop. Never for a model that runs
+    /// no episodes (`None`).
+    pub fn overtaken(&self, episode_id: Option<u64>) -> bool {
+        match (self.state(), episode_id) {
+            (EpisodeState::Running(newest) | EpisodeState::Ended(newest), Some(id)) => newest != id,
+            _ => false,
+        }
+    }
 }
 
 /// Sends `start_episode` with `start`, and returns the episode the model
@@ -1111,9 +1124,15 @@ mod tests {
         assert_eq!(tracker.state(), EpisodeState::Ended(1));
         assert!(!tracker.admits(Some(1)));
 
+        // Its last chunk plays on until another episode starts.
+        assert!(!tracker.overtaken(Some(1)));
+
         tracker.observe(&started(2));
         assert!(!tracker.admits(Some(1)));
         assert!(tracker.admits(Some(2)));
+        assert!(tracker.overtaken(Some(1)));
+        assert!(!tracker.overtaken(Some(2)));
+        assert!(!tracker.overtaken(None));
     }
 
     #[test]

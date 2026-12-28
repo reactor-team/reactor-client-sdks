@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
 from . import _ffi
-from ._actions import ActionRow, Actions, _Dispatcher
+from ._actions import ActionRow, Actions, _Dispatcher, _EpisodeGate
 from ._auth import DEFAULT_API_URL, LOCAL_API_URL, fetch_jwt
 from ._capture import Capture, _image_bytes
 from ._errors import (
@@ -996,6 +996,8 @@ class Robot:
             "actions arrived after the event loop closed; dropping them",
             maxsize=1,
         )
+        # Which of those may still run: none of an episode that is over.
+        self._episodes = _EpisodeGate()
         # The captures sent whose outcome the library has not handed back
         # yet, by the key passed to it as user_data. Held weakly: a future
         # nobody keeps is not kept alive for the outcome.
@@ -1042,11 +1044,21 @@ class Robot:
             # On the library's actions thread: never raise into it.
             try:
                 robot = weak()
-                route = None if robot is None else robot._episode_route
-                if robot is not None and route is not None:
-                    from ._operator_episode import _boundary
+                if robot is None:
+                    return
+                from ._operator_episode import _boundary
 
-                    robot._boundaries.route(route[1], route[0], _boundary(raw))
+                heard = _boundary(raw)
+                if isinstance(heard, Episode):
+                    robot._episodes.started(heard.id)
+                elif heard.reason != "max_episode_steps":
+                    # A model at its own step limit sends its last chunk and
+                    # the end back to back: that chunk still runs, until the
+                    # next episode starts.
+                    robot._episodes.ended(heard.id)
+                route = robot._episode_route
+                if route is not None:
+                    robot._boundaries.route(route[1], route[0], heard)
             except Exception:
                 _log.exception("could not deliver an episode boundary")
 
@@ -1059,6 +1071,9 @@ class Robot:
                 if event.state in ("disconnected", "failed"):
                     # The library dropped every capture waiting; so do these.
                     robot._fail_waiting("the robot lost its session before the capture got actions")
+                    # The robot may be back in a new session, whose episodes
+                    # are numbered from 1 again.
+                    robot._episodes = _EpisodeGate(before=robot._episodes)
                 route = robot._connection_route
                 if route is not None:
                     robot._connections.route(route[1], route[0], event)
@@ -1656,7 +1671,8 @@ class Robot:
         Blocks for a round trip to the model; from async code, use
         ``async with robot.episode(...)`` or `asyncio.to_thread`. Until the
         episode ends, the actions callback gets only chunks computed in it:
-        one of an earlier episode still on its way is dropped.
+        one of an earlier episode, still on its way or waiting for the
+        callback, is dropped. So are the rows of one that `execute` plays.
 
         Args:
             task: The task the policy is asked to perform; left out when None.
@@ -1689,6 +1705,9 @@ class Robot:
                 ctypes.c_void_p(handle), start, ctypes.byref(episode_id), ctypes.byref(error)
             )
         _check(lib, status, error)
+        # Now, not once the actions thread hears it: this thread may dispatch
+        # first.
+        self._episodes.started(int(episode_id.value), reply=True)
         return Episode(
             id=int(episode_id.value),
             task=task,
@@ -2078,6 +2097,10 @@ class Robot:
                 ctypes.byref(error),
             )
             _check(lib, status, error)
+            if ended.value:
+                self._episodes.ended(episode_id)
+            else:
+                self._episodes.not_running(episode_id)
             return bool(ended.value)
 
         return self._call("end_episode()", "end-episode", end)
@@ -2198,6 +2221,10 @@ class Robot:
         newest `maxsize` chunks and drops the oldest, or None, which keeps
         them all.
 
+        A chunk still waiting once its episode ended is dropped, except after
+        the model's own step limit, where it may run until the next episode
+        starts. A chunk the callback already has goes on.
+
         Args:
             callback: The callback, or None to stop delivery.
             loop: The event loop to run it on.
@@ -2255,7 +2282,8 @@ class Robot:
         how many played, with ``executed {step, rows}``, when its role may
         send it, so a model that waits for the robot (``trigger =
         "executed"``) steps again then. The rows still queued are dropped when
-        the connection is lost.
+        the connection is lost, and when another episode starts; as an episode
+        ends, the chunk playing plays to its last row.
 
         Raises:
             TypeError: `callback` is not callable.
@@ -2768,7 +2796,7 @@ class Robot:
         if route is None:
             return
         callback, loop = route
-        self._calls.post(callback, actions, loop)
+        self._calls.post(callback, actions, loop, self._episodes.admits)
 
     def close(self) -> None:
         """Disconnect and release the robot, or cancel its connect. Idempotent;
@@ -2797,6 +2825,7 @@ class Robot:
         # Actions queued for a thread or a loop and not run yet are dropped;
         # a callback already running finishes.
         self._calls.close()
+        self._episodes = _EpisodeGate()
         self._retire(self._lib, handle, readers)
         self._end_set_worker(worker)
         # The library hands back no outcome once destroyed: the waits still

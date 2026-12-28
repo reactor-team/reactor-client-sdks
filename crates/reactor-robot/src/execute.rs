@@ -21,9 +21,10 @@
 //!
 //! Steps are counted in the session, and every chunk the robot hands on is
 //! of the episode running: one of another episode is dropped before it gets
-//! here ([`episode`](crate::episode)). So a newer chunk of the same episode
-//! replaces the queue, and the first chunk of the next episode replaces the
-//! last of the one before.
+//! here ([`episode`](crate::episode)). A chunk that plays as its episode ends
+//! plays on; the start of another drops the rows of it not reached yet,
+//! counted in [`PlaybackStats::cleared`], whether or not a chunk of the new
+//! episode came ([`Executor::set_overtaken`]).
 //!
 //! Once every row of a chunk was reached, played or late, the chunk is
 //! done, and what the robot played of it is an [`ExecutedReport`]: its step
@@ -261,6 +262,21 @@ impl Playback {
         cleared
     }
 
+    /// Drops the chunk playing if `overtaken` says so, without a report.
+    /// Returns the rows dropped unplayed, counted in
+    /// [`PlaybackStats::cleared`].
+    pub fn drop_overtaken(&mut self, overtaken: impl Fn(&Actions) -> bool) -> usize {
+        if !self.current.as_deref().is_some_and(overtaken) {
+            return 0;
+        }
+        let dropped = self.queued();
+        self.stats.cleared += dropped as u64;
+        self.current = None;
+        self.cursor = 0;
+        self.played_rows = 0;
+        dropped
+    }
+
     /// The rows of the chunk playing not reached yet, late or not.
     pub fn queued(&self) -> usize {
         self.current
@@ -304,6 +320,10 @@ pub type RowCallback = Arc<dyn Fn(ActionRow) -> RowOutcome + Send + Sync + 'stat
 /// The callback each chunk's report is handed to, once it is done.
 pub type DoneCallback = Arc<dyn Fn(ExecutedReport) + Send + Sync + 'static>;
 
+/// Says whether a chunk may play no more, as one of an episode another took
+/// the place of.
+pub type OvertakenCheck = Arc<dyn Fn(&Actions) -> bool + Send + Sync + 'static>;
+
 /// Plays a [`Playback`] on the robot's [`Clock`], on a thread of its own.
 ///
 /// The thread hands each row to the callback, the one it started with or the
@@ -338,6 +358,7 @@ struct State {
     playback: Playback,
     callback: RowCallback,
     on_done: Option<DoneCallback>,
+    overtaken: Option<OvertakenCheck>,
     stopped: bool,
 }
 
@@ -355,6 +376,7 @@ impl Executor {
                 playback: Playback::new(),
                 callback,
                 on_done: None,
+                overtaken: None,
                 stopped: false,
             }),
             wake: Condvar::new(),
@@ -382,6 +404,13 @@ impl Executor {
     /// while none is set are dropped.
     pub fn on_done(&self, callback: DoneCallback) {
         self.shared.state.lock().unwrap().on_done = Some(callback);
+    }
+
+    /// Sets what is asked of the chunk playing before each of its rows
+    /// ([`Playback::drop_overtaken`]). It runs on the execute thread, and must
+    /// not call the executor.
+    pub fn set_overtaken(&self, overtaken: OvertakenCheck) {
+        self.shared.state.lock().unwrap().overtaken = Some(overtaken);
     }
 
     /// Offers a chunk to the playback, as [`Playback::offer`].
@@ -426,6 +455,12 @@ fn play(shared: &Shared, clock: Clock) {
     loop {
         if state.stopped {
             return;
+        }
+        if let Some(overtaken) = state.overtaken.clone() {
+            let dropped = state.playback.drop_overtaken(|actions| overtaken(actions));
+            if dropped > 0 {
+                log::debug!("dropped {dropped} rows of an episode another took the place of");
+            }
         }
         let now_us = clock.now_us();
         match state.playback.next(now_us) {

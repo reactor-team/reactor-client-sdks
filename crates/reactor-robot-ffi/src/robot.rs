@@ -1892,7 +1892,7 @@ pub type ReactorRobotOnConnectionFn =
 /// goes on with the next row either way. Once every row of a chunk was
 /// reached, the robot reports to the model how many played, with
 /// `executed {step, rows}`, when its role may send it. The rows still queued
-/// are dropped when the connection is lost.
+/// are dropped when the connection is lost, and when another episode starts.
 ///
 /// Every callback set, and its `user_data`, stays callable until
 /// [`reactor_robot_destroy`] returns 0.
