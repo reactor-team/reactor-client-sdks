@@ -115,6 +115,7 @@ pub mod executed;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod future;
+mod halt;
 pub mod hold;
 pub mod join;
 pub mod join_role;

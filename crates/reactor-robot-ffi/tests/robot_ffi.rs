@@ -1389,10 +1389,79 @@ fn a_robot_that_loses_its_connection_holds_reconnects_and_plays_on_through_the_c
     assert_eq!(followed.connection.lock().unwrap().len(), heard);
 }
 
+/// `reactor_robot_halted` of `robot`.
+unsafe fn halted(robot: *mut ReactorRobot) -> bool {
+    let mut halted = -1;
+    assert_eq!(reactor_robot_halted(robot, &mut halted), REACTOR_ROBOT_OK);
+    assert!(halted == 0 || halted == 1);
+    halted == 1
+}
+
+#[test]
+fn a_halted_robot_plays_no_row_until_it_resumes_through_the_c_abi() {
+    let (robot, transport) = connected();
+    let followed = Box::new(Followed::default());
+    let user_data = &*followed as *const Followed as *mut c_void;
+    // Bytes that are not UTF-8 never keep a robot moving.
+    let detail = CString::new(b"stop \xff".to_vec()).unwrap();
+    let mut quiet = -1;
+    unsafe {
+        reactor_robot_execute(robot, Some(play_row), user_data);
+        reactor_robot_on_hold(robot, Some(heard_hold), user_data);
+        assert!(!halted(robot));
+        assert_eq!(
+            reactor_robot_halt(robot, detail.as_ptr(), 5_000, &mut quiet),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(quiet, 1);
+        assert!(halted(robot));
+    }
+    transport.broadcast(due_now(0));
+    wait_for("the hold", || !followed.holds.lock().unwrap().is_empty());
+    thread::sleep(Duration::from_millis(80));
+    assert!(followed.rows.lock().unwrap().is_empty());
+
+    unsafe {
+        // Halting again is heard by nobody; the outcome need not be asked for.
+        assert_eq!(
+            reactor_robot_halt(robot, ptr::null(), 0, ptr::null_mut()),
+            REACTOR_ROBOT_OK
+        );
+        assert_eq!(reactor_robot_resume(robot), REACTOR_ROBOT_OK);
+        assert!(!halted(robot));
+    }
+    transport.broadcast(due_now(1));
+    wait_for("the chunk after the resume to play", || {
+        followed.rows.lock().unwrap().len() == 2
+    });
+    assert!(followed.rows.lock().unwrap().iter().all(|row| row.0 == 1));
+    let holds = followed.holds.lock().unwrap().clone();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(holds[0].0, "halted");
+    assert_eq!(holds[0].2.as_deref(), Some("stop \u{fffd}"));
+    unsafe { assert_eq!(reactor_robot_destroy(robot), 0) };
+}
+
 #[test]
 fn the_playback_hold_and_connection_entry_points_refuse_null_arguments() {
     let (robot, _transport) = connected();
     unsafe {
+        assert_eq!(
+            reactor_robot_halt(ptr::null_mut(), ptr::null(), 0, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_resume(ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_halted(ptr::null_mut(), &mut 0),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            reactor_robot_halted(robot, ptr::null_mut()),
+            REACTOR_ROBOT_INVALID_ARGUMENT
+        );
         assert_eq!(
             reactor_robot_execute(ptr::null_mut(), Some(play_row), ptr::null_mut()),
             REACTOR_ROBOT_INVALID_ARGUMENT

@@ -462,6 +462,71 @@ class TestPlaybackHoldsAndConnection:
         assert lib.play(4, 0, [0.0]) == _ffi.ROW_PLAYED
         assert lib.play(4, 1, [0.0]) != _ffi.ROW_PLAYED
 
+    def test_a_halt_waits_only_as_long_as_asked(self, lib: FakeRobotLib, robot: Robot) -> None:
+        lib.quiet = lambda timeout_ms: timeout_ms != 0
+        assert robot.halt() is False
+        assert robot.halt("operator", timeout=0.0015) is True
+        assert robot.halt(timeout=None) is True
+        assert robot.halt(timeout=float("inf")) is True
+        # Each halts at once, before it waits; the first says why.
+        assert [h[2] for h in lib.halts] == [0, 0, 2, 0, -1, 0, 365 * 24 * 3600 * 1000]
+        assert {h[1] for h in lib.halts} == {None}
+        assert robot.halted
+
+    def test_a_wrong_argument_never_keeps_the_robot_moving(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.quiet = lambda timeout_ms: False
+        with pytest.raises(TypeError):
+            robot.halt(ValueError("a\0b \ud800"), timeout="soon")  # type: ignore[arg-type]
+        assert lib.halts == [("halt", b"ab ?", 0)]
+        robot.halt(timeout=float("nan"))
+        assert robot.halted
+
+    def test_a_halt_outlives_the_connection_until_the_resume(self, lib: FakeRobotLib) -> None:
+        robot = Robot("robot-echo", local=True)
+        assert not robot.halted
+        assert robot.halt("not yet") is True
+        assert robot.halted and lib.halts == []
+        robot.execute(lambda row: None)
+        robot.connect().result(5)
+        assert lib.halted, "halted before the callback was given"
+        assert {h[1] for h in lib.halts} == {b"not yet"}
+
+        robot.close()
+        assert robot.halted
+        lib.halted = False
+        robot.connect().result(5)
+        assert lib.halted
+        robot.resume()
+        assert not robot.halted and not lib.halted
+        robot.close()
+        robot.connect().result(5)
+        assert not lib.halted
+        robot.close()
+        robot.resume()
+
+    def test_a_halt_during_a_resume_wins(self, lib: FakeRobotLib, robot: Robot) -> None:
+        robot.halt("first")
+        lib.before_resume = lambda: robot.halt("second")
+        robot.resume()
+        assert robot.halted
+        assert [h[:2] for h in lib.halts] == [
+            ("halt", b"first"),
+            ("halt", b"second"),
+            ("resume",),
+            ("halt", b"second"),
+        ]
+
+    def test_a_library_without_the_halt_says_so(self, robot: Robot) -> None:
+        class Older:
+            """A library from before the halt."""
+
+        robot._lib = Older()
+        for call in (robot.halt, robot.resume):
+            with pytest.raises(RobotError, match="newer libreactor_robot"):
+                call()
+
     def test_holds_without_a_loop_reach_the_callback_on_the_library_thread(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:
@@ -1545,6 +1610,9 @@ class TestRealLibrary:
         assert lib.reactor_capture_time_us(None) == -1
         assert lib.reactor_robot_on_actions(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_execute(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_halt(None, None, 0, None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_resume(None) == _ffi.ROBOT_INVALID_ARGUMENT
+        assert lib.reactor_robot_halted(None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_on_hold(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_on_episode(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT
         assert lib.reactor_robot_on_connection(None, None, None) == _ffi.ROBOT_INVALID_ARGUMENT

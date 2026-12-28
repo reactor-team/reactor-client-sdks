@@ -35,8 +35,8 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    ActionRow, Actions, Clock, ExecutedError, ExecutedReport, Executor, Next, Playback, Robot,
-    RobotConfig, RowOutcome,
+    ActionRow, Actions, Clock, ExecutedError, ExecutedReport, Executor, HoldReason, Next, Playback,
+    Robot, RobotConfig, RowOutcome,
 };
 use serde_json::{json, Value};
 
@@ -138,6 +138,58 @@ fn a_row_that_failed_is_not_counted() {
     assert_eq!((stats.played, stats.failed), (1, 1));
 }
 
+#[test]
+fn a_chunk_halted_is_reported_at_the_resume_with_the_rows_it_played() {
+    let mut playback = Playback::new();
+    playback.offer(chunk(4, 0, 5, 10.0));
+    assert_eq!(play_due(&mut playback, 0), [0]);
+    let Next::Play(row) = playback.next(10_000) else {
+        panic!("row 1 is due");
+    };
+    // Halted while row 1 is being played, which then fails.
+    playback.halt();
+    playback.fail(&row);
+    assert_eq!(playback.next(20_000), Next::Idle);
+    assert_eq!(playback.take_done(), None, "a model that waits, waits on");
+
+    playback.resume(20_000);
+    assert_eq!(
+        playback.take_done(),
+        Some(ExecutedReport { step: 4, rows: 1 })
+    );
+    assert_eq!(playback.take_done(), None);
+}
+
+#[test]
+fn a_chunk_that_came_during_the_halt_is_the_one_reported_and_one_too_old_after_it_at_once() {
+    let mut playback = Playback::new();
+    playback.offer(chunk(4, 0, 5, 10.0));
+    assert_eq!(play_due(&mut playback, 0), [0]);
+    playback.halt();
+    playback.offer(chunk(5, 20_000, 5, 10.0));
+    assert_eq!(playback.take_done(), None);
+    playback.resume(50_000);
+    // The model takes a report of the newest step alone.
+    assert_eq!(
+        playback.take_done(),
+        Some(ExecutedReport { step: 5, rows: 0 })
+    );
+    // Computed before the resume: dropped, and the model told, so one that
+    // waits for the robot takes an observation of now.
+    playback.offer(chunk(6, 49_999, 5, 10.0));
+    assert_eq!(
+        playback.take_done(),
+        Some(ExecutedReport { step: 6, rows: 0 })
+    );
+    // A chunk done before the halt was reported then: nothing is left to say.
+    playback.offer(chunk(7, 50_000, 1, 10.0));
+    assert_eq!(playback.next(60_000), Next::Idle);
+    assert!(playback.take_done().is_some());
+    playback.halt();
+    playback.resume(70_000);
+    assert_eq!(playback.take_done(), None);
+}
+
 /// Waits up to 5 s for `done`.
 fn wait_until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -188,6 +240,26 @@ fn the_executor_reports_each_chunk_after_its_last_row_without_the_rows_that_fail
     if events.contains(&"row 1".to_string()) {
         assert_eq!(stats.failed, 1);
     }
+}
+
+#[test]
+fn the_executor_reports_a_chunk_too_old_after_the_resume_at_once() {
+    let clock = Clock::new();
+    let executor = Executor::start(clock, Arc::new(|_| panic!("no row may play")));
+    let (reported, reports) = std::sync::mpsc::channel();
+    executor.on_done(Arc::new(move |report: ExecutedReport| {
+        reported.send(report).unwrap();
+    }));
+    executor.halt();
+    let resumed_us = clock.now_us();
+    executor.resume(resumed_us);
+    // Long enough for its thread to be asleep, with nothing to play.
+    thread::sleep(Duration::from_millis(20));
+    executor.offer(chunk(6, resumed_us - 1, 5, 10.0));
+    assert_eq!(
+        reports.recv_timeout(Duration::from_secs(5)),
+        Ok(ExecutedReport { step: 6, rows: 0 })
+    );
 }
 
 #[test]
@@ -639,5 +711,97 @@ async fn a_model_that_takes_no_executed_gets_no_report() {
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(transport.executed().is_empty());
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_halted_robot_plays_nothing_until_a_chunk_of_a_capture_taken_since_the_resume() {
+    let (robot, transport) = robot(config(), true);
+    connect(&robot).await;
+    let holds = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&holds);
+    robot.on_hold(move |hold| heard.lock().unwrap().push((hold.reason, hold.detail)));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&received);
+    robot.on_actions(move |a| seen.lock().unwrap().push(a.step));
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let rows = Arc::clone(&played);
+    robot.execute(move |row| rows.lock().unwrap().push(row.step()));
+
+    // Two seconds of rows, halted after the first few.
+    transport.broadcast(actions(3, robot.clock().now_us(), 100));
+    wait_for("some rows", || played.lock().unwrap().len() > 2).await;
+    assert!(!robot.halted());
+    assert!(robot.halt(Some("operator".into()), Some(Duration::from_secs(5))));
+    let rows = played.lock().unwrap().len();
+    assert!(robot.halted());
+    wait_for("the hold", || !holds.lock().unwrap().is_empty()).await;
+    assert_eq!(robot.held().unwrap().reason, HoldReason::Halted);
+
+    // The robot is connected still, and hears the policy.
+    transport.broadcast(actions(4, robot.clock().now_us(), 100));
+    wait_for("the chunk", || *received.lock().unwrap() == [3, 4]).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(played.lock().unwrap().len(), rows);
+    assert!(
+        transport.executed().is_empty(),
+        "{:?}",
+        transport.executed()
+    );
+    assert_eq!(robot.held().unwrap().reason, HoldReason::Halted);
+
+    let before = robot.clock().now_us();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(robot.resume());
+    assert!(!robot.halted());
+    wait_for("the report", || transport.executed() == [(4, 0)]).await;
+    // One computed from before the resume neither plays nor ends the hold.
+    transport.broadcast(actions(5, before, 100));
+    wait_for("its report", || transport.executed() == [(4, 0), (5, 0)]).await;
+    assert_eq!(robot.held().unwrap().reason, HoldReason::Halted);
+    assert_eq!(played.lock().unwrap().len(), rows);
+
+    transport.broadcast(actions(6, robot.clock().now_us(), 2));
+    wait_for("the last report", || transport.executed().len() == 3).await;
+    assert_eq!(robot.held(), None);
+    assert!(played.lock().unwrap()[rows..].iter().all(|&step| step == 6));
+    assert_eq!(
+        *holds.lock().unwrap(),
+        [(HoldReason::Halted, Some("operator".into()))]
+    );
+    assert!(!robot.resume(), "it is not halted any more");
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_robot_halted_before_its_callback_and_its_connection_starts_halted() {
+    let (robot, transport) = robot(config(), true);
+    // Nothing plays yet, so nothing is in flight.
+    assert!(robot.halt(None, Some(Duration::ZERO)));
+    let played = Arc::new(Mutex::new(0));
+    let rows = Arc::clone(&played);
+    robot.execute(move |_| *rows.lock().unwrap() += 1);
+    let received = Arc::new(Mutex::new(0));
+    let seen = Arc::clone(&received);
+    robot.on_actions(move |_| *seen.lock().unwrap() += 1);
+    connect(&robot).await;
+    assert!(robot.halted());
+    transport.broadcast(actions(0, robot.clock().now_us(), 50));
+    wait_for("the chunk", || *received.lock().unwrap() == 1).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(*played.lock().unwrap(), 0);
+
+    // A connection after it is halted too.
+    robot.disconnect().await;
+    connect(&robot).await;
+    assert!(robot.halted());
+    transport.broadcast(actions(0, robot.clock().now_us(), 50));
+    wait_for("the chunk", || *received.lock().unwrap() == 2).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(*played.lock().unwrap(), 0);
+
+    robot.resume();
+    transport.broadcast(actions(1, robot.clock().now_us(), 50));
+    wait_for("a row", || *played.lock().unwrap() > 0).await;
     robot.disconnect().await;
 }

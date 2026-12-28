@@ -14,6 +14,7 @@ import contextlib
 import ctypes
 import json
 import logging
+import math
 import queue
 import threading
 import weakref
@@ -91,6 +92,10 @@ _RUN_POLL_S = 0.05
 #: closed meanwhile, in milliseconds.
 _SET_POLL_MS = 100
 
+#: The longest `Robot.halt` waits for a row when given a `timeout`, in seconds:
+#: a year, so that an infinite one fits the library's integer.
+_MAX_WAIT_S = 365 * 24 * 3600.0
+
 #: Ends the set thread, queued behind the sets before it.
 _STOP_SETS: Any = object()
 
@@ -162,8 +167,9 @@ class Hold:
         reason: Why: ``"no_actions"`` (no chunk within `action_timeout_ms`),
             ``"actions_failed"`` (the policy failed on a step),
             ``"disconnected"`` (the session stopped being ready),
-            ``"episode_ended"`` (the running episode ended) or
-            ``"policy_disabled"`` (an operator turned the policy off).
+            ``"episode_ended"`` (the running episode ended),
+            ``"policy_disabled"`` (an operator turned the policy off) or
+            ``"halted"`` (`Robot.halt`).
         since_us: When it started, in microseconds on the robot's clock.
         last_step: The step of the newest chunk handed on in the connection
             before the hold, or None when none was.
@@ -1003,8 +1009,13 @@ class Robot:
         self._connection_route: (
             tuple[ConnectionCallback, asyncio.AbstractEventLoop | None] | None
         ) = None
+        # Whether `halt` was called since `resume`, and what it was given, for
+        # a connection made meanwhile to start halted. Touched without
+        # `_lock`, as `halt` may run in a signal handler.
         # The newest `end_episode` and its episode, for the block to wait on.
         self._ending: tuple[int, RobotFuture[bool]] | None = None
+        self._halt_kept = False
+        self._halt_detail: bytes | None = None
         # Each stream runs its callbacks in order, one at a time, even async.
         self._holds = _Stream("hold")
         self._boundaries = _Stream("episode")
@@ -1296,6 +1307,9 @@ class Robot:
             current = self._connecting is future and not future.cancelled()
             if current:
                 try:
+                    # Before the callback: no row of this connection may play
+                    # while the robot is halted.
+                    self._keep_halt(lib, handle)
                     if self._execute is not None:
                         self._give_execute(lib, handle)
                     for name, reader in self._readers.items():
@@ -1308,6 +1322,8 @@ class Robot:
                     raise
                 self._lib = lib
                 self._handle = handle
+                # Again: a halt() that found no handle until now.
+                self._keep_halt(lib, handle)
                 late_fields = {
                     k: v for k, v in self._fields.items() if k not in sent or sent[k] != v
                 }
@@ -1396,6 +1412,11 @@ class Robot:
                 ).start()
             else:
                 self._release(lib, handle, readers)
+
+    def _keep_halt(self, lib: Any, handle: int) -> None:
+        """Halt the playback of `handle` if the robot is halted."""
+        if self._halt_kept and _ffi.has_robot_halt(lib):
+            lib.reactor_robot_halt(ctypes.c_void_p(handle), self._halt_detail, 0, None)
 
     def _give_execute(self, lib: Any, handle: int) -> None:
         """Have the library play the actions through `_execute`; under `_lock`."""
@@ -2309,7 +2330,8 @@ class Robot:
 
         A chunk still waiting once its episode ended is dropped, except after
         the model's own step limit, where it may run until the next episode
-        starts. A chunk the callback already has goes on.
+        starts. A chunk the callback already has goes on: one that plays it row
+        by row looks at `halted` itself.
 
         Args:
             callback: The callback, or None to stop delivery.
@@ -2369,7 +2391,7 @@ class Robot:
         send it, so a model that waits for the robot (``trigger =
         "executed"``) steps again then. The rows still queued are dropped when
         the connection is lost, and when another episode starts; as an episode
-        ends, the chunk playing plays to its last row.
+        ends, the chunk playing plays to its last row unless `halt` stops it.
 
         Raises:
             TypeError: `callback` is not callable.
@@ -2391,6 +2413,97 @@ class Robot:
                 self._give_execute(self._lib, self._handle)
         return callback
 
+    def halt(self, detail: str | None = None, *, timeout: float | None = 0.0) -> bool:
+        """Halt the playback of `execute`: drop the rows not played yet, and
+        play no chunk until `resume`, across episodes, reconnects and a new
+        `connect`.
+
+        The robot stays connected, and `on_actions` still gets every chunk: a
+        robot that plays its chunks from there must look at `halted` itself.
+
+        A row the `execute` callback already has goes on, and may reach the
+        robot after this returns. `timeout` waits for it, in seconds, or for as
+        long as it takes with None; 0, the default, never waits. Returns True
+        when no row is with the callback any more, and always False when called
+        from that callback, where it never waits::
+
+            if robot.halt("operator stop", timeout=0.5):
+                arm.hold_position()
+
+        `on_hold` hears it as ``"halted"``, with `detail`. Safe from any thread
+        and, with the default `timeout`, from a signal handler. It is no
+        emergency stop: it stops what the SDK plays, not the robot's motors.
+
+        Raises:
+            RobotError: The library predates this function: nothing was halted.
+        """
+        if not self._halt_kept:
+            text = None if detail is None else str(detail).replace("\0", "")
+            self._halt_detail = None if text is None else text.encode("utf-8", "replace")
+        self._halt_kept = True
+        with self._maybe_lease() as handle:
+            if handle is None:
+                return True
+            self._require_halt("halt")
+            quiet = ctypes.c_int()
+
+            def halt(timeout_ms: int) -> bool:
+                status = self._lib.reactor_robot_halt(
+                    ctypes.c_void_p(handle), self._halt_detail, timeout_ms, ctypes.byref(quiet)
+                )
+                if status != _ffi.ROBOT_OK:
+                    raise RobotError(status, "could not halt the playback")
+                # Again, as the library has it: a resume() may have crossed it.
+                self._halt_kept = True
+                return bool(quiet.value)
+
+            # Halted before `timeout` is even looked at, so a wrong one never
+            # keeps the robot moving.
+            if halt(0):
+                return True
+            if timeout is None:
+                return halt(-1)
+            return timeout > 0 and halt(math.ceil(min(timeout, _MAX_WAIT_S) * 1000))
+
+    def resume(self) -> None:
+        """End the halt of `halt`. Does nothing when the robot is not halted.
+
+        The robot moves again with the first chunk computed from a capture taken
+        after this call: one computed before answers a robot that may have been
+        moved since. The model hears now how many rows of the newest chunk
+        played, so a policy with ``trigger = "executed"`` steps again.
+
+        Raises:
+            RobotError: The library predates this function.
+        """
+        self._halt_kept = False
+        with self._maybe_lease() as handle:
+            if handle is None:
+                return
+            self._require_halt("resume")
+            status = self._lib.reactor_robot_resume(ctypes.c_void_p(handle))
+            if status != _ffi.ROBOT_OK:
+                raise RobotError(status, "could not resume the playback")
+            # From a signal handler or another thread, since the first line.
+            self._keep_halt(self._lib, handle)
+
+    @property
+    def halted(self) -> bool:
+        """Whether the playback is halted, between `halt` and `resume`."""
+        with self._maybe_lease() as handle:
+            if handle is None or not _ffi.has_robot_halt(self._lib):
+                return self._halt_kept
+            halted = ctypes.c_int()
+            self._lib.reactor_robot_halted(ctypes.c_void_p(handle), ctypes.byref(halted))
+            return bool(halted.value)
+
+    def _require_halt(self, name: str) -> None:
+        if not _ffi.has_robot_halt(self._lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                f"{name} needs a newer libreactor_robot than the one loaded",
+            )
+
     def on_hold(
         self,
         callback: Any = _UNSET,
@@ -2402,9 +2515,13 @@ class Robot:
 
         A hold starts when the robot is left without fresh actions; the
         callback gets a `Hold` with its reason, once per hold, and nothing
-        else that happens while the robot holds calls it again. The hold ends
-        at the next chunk the robot gets, and the next reason after that
-        starts a new one. It is where the robot comes to rest.
+        else that happens while the robot holds calls it again, but `halt`.
+        The hold ends at the next chunk the robot gets, and the next reason
+        after that starts a new one. It is where the robot comes to rest.
+
+        Only ``"halted"`` and ``"disconnected"`` stop the rows of the chunk
+        `execute` plays. A callback that must have the robot to itself calls
+        ``robot.halt(timeout=...)`` first.
 
         Called with the callback, it sets it and returns it, so it also works
         as a decorator; called without, as ``@robot.on_hold(loop=loop)``, it
@@ -2770,10 +2887,11 @@ class Robot:
 
     def stop(self) -> None:
         """Stop the robot's loop, if it runs, without waiting: no tick fires
-        after the one in flight. Safe from any thread, and from a signal
-        handler: it takes no lock, so it never waits for another call of the
-        robot, even one in progress on the thread the handler interrupted.
-        Does nothing on a robot closed or not running."""
+        after the one in flight. It stops the captures, not the robot: chunks
+        received or on their way still play until `halt`. Safe from any thread,
+        and from a signal handler: it takes no lock, so it never waits for
+        another call of the robot, even one in progress on the thread the
+        handler interrupted. Does nothing on a robot closed or not running."""
         with self._maybe_lease() as handle:
             if handle is not None:
                 self._lib.reactor_robot_stop(ctypes.c_void_p(handle))

@@ -457,6 +457,20 @@ def has_robot_episodes_runs(lib: object) -> bool:
     return all(hasattr(lib, name) for name in ROBOT_EPISODES_RUN_FUNCTIONS)
 
 
+#: What halts the robot's playback, bound on its own as an older library lacks
+#: it: `has_robot_halt()`.
+ROBOT_HALT_FUNCTIONS = (
+    "reactor_robot_halt",
+    "reactor_robot_resume",
+    "reactor_robot_halted",
+)
+
+
+def has_robot_halt(lib: object) -> bool:
+    """Whether `lib` exports the functions that halt the robot's playback."""
+    return all(hasattr(lib, name) for name in ROBOT_HALT_FUNCTIONS)
+
+
 def has_robot_on_episode(lib: object) -> bool:
     """Whether `lib` exports ``reactor_robot_on_episode``, the robot's callback
     for each episode boundary of its session."""
@@ -550,6 +564,21 @@ def _bind_robot(lib: ctypes.CDLL) -> None:
     _bind_robot_episodes(lib)
     _bind_robot_episode_runs(lib)
     _bind_robot_episodes_runs(lib)
+    if has_robot_halt(lib):
+        lib.reactor_robot_halt.restype = ctypes.c_int
+        lib.reactor_robot_halt.argtypes = [
+            ctypes.c_void_p,  # robot
+            ctypes.c_char_p,  # detail (NULL = none)
+            ctypes.c_int64,  # timeout_ms (negative = for as long as it takes)
+            ctypes.POINTER(ctypes.c_int),  # quiet_out (NULL = not asked)
+        ]
+        lib.reactor_robot_resume.restype = ctypes.c_int
+        lib.reactor_robot_resume.argtypes = [ctypes.c_void_p]
+        lib.reactor_robot_halted.restype = ctypes.c_int
+        lib.reactor_robot_halted.argtypes = [
+            ctypes.c_void_p,  # robot
+            ctypes.POINTER(ctypes.c_int),  # halted_out
+        ]
     if has_robot_on_episode(lib):
         lib.reactor_robot_on_episode.restype = ctypes.c_int
         lib.reactor_robot_on_episode.argtypes = [

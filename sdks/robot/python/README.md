@@ -261,7 +261,7 @@ chunk replaces the rows of the one before. Once a chunk's rows were reached,
 the robot reports how many played, so a model that waits for the robot steps
 again. `on_hold` hears, once per hold, why the robot has no fresh actions
 (`no_actions` within `action_timeout_ms`, `actions_failed`, `disconnected`,
-`episode_ended`, `policy_disabled`); the next chunk ends the hold.
+`episode_ended`, `policy_disabled`, `halted`); the next chunk ends the hold.
 
 ```python
 @robot.execute
@@ -271,6 +271,26 @@ def play(row):                                    # an ActionRow, when it is due
 robot.on_hold(lambda hold: arm.stop())            # hold.reason, hold.detail
 robot.on_connection(lambda e: print(e.state, e.attempt))
 ```
+
+`halt()` stops the rows: those not played yet are dropped, and no chunk plays
+until `resume()`, whatever becomes of the episode or the connection. The robot
+stays connected, so the session goes on.
+
+```python
+robot.halt("operator stop", timeout=0.5)          # True: no row is on its way
+arm.hold_position()
+...
+robot.resume()                                    # moves again with a fresh chunk
+```
+
+- `stop()` is not `halt()`: it ends the captures of `run()`, and the chunk
+  received still plays to its end. So does it after `episode_ended`,
+  `policy_disabled` and `actions_failed`: an `on_hold` callback that moves the
+  arm calls `halt` first.
+- After `resume()`, only a chunk of a capture taken since plays, so nothing
+  computed before the halt moves the arm.
+- `halt()` is safe in a signal handler. It is no emergency stop: it stops what
+  the SDK plays, not the motors. Keep the robot's own stop within reach.
 
 ## Telling the model a chunk was played
 

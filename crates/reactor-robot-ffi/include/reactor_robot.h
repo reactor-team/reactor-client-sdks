@@ -404,13 +404,44 @@ typedef int (*reactor_robot_execute_fn)(const ReactorRobotActionRow *row, void *
  * runs on a thread of the SDK of its own, one row at a time, each chunk before
  * the actions callback gets it: hand the row to the robot and return
  * REACTOR_ROBOT_ROW_PLAYED, or any other value when the robot could not play
- * it; playback goes on with the next row either way.  Once
+ * it; playback goes on with the next row either way, unless the callback calls
+ * reactor_robot_halt().  Once
  * every row of a chunk was reached, the robot reports how many played with
  * executed {step, rows}, when its role may send it.  The rows still queued are
  * dropped when the connection is lost, and when another episode starts.
  * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or callback.
  */
 int reactor_robot_execute(ReactorRobot *robot, reactor_robot_execute_fn callback, void *user_data);
+
+/*
+ * Halt the playback of reactor_robot_execute(): the rows not played yet are
+ * dropped, and no chunk plays until reactor_robot_resume(), across episodes
+ * and reconnects.  The robot stays connected, and the actions callback still
+ * gets every chunk: a robot that plays from there asks reactor_robot_halted().
+ *
+ * A row the execute callback already has goes on.  This waits for it for at
+ * most timeout_ms (negative: as long as it takes; 0: not at all).  *quiet_out,
+ * unless NULL, gets 1 when no row is with the callback any more, else 0, and
+ * always 0 when called from that callback, where it never waits.
+ *
+ * The hold callback hears halted, with detail (NULL for none).  This is no
+ * emergency stop: it stops what the SDK plays, not the motors.  Not for a
+ * signal handler, as it takes locks.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
+ */
+int reactor_robot_halt(ReactorRobot *robot, const char *detail, int64_t timeout_ms, int *quiet_out);
+
+/*
+ * End the halt.  The robot moves again with the first chunk computed from a
+ * capture taken after this call.  The model hears now how many rows of the
+ * newest chunk played.  Does nothing when the playback was not halted.
+ * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
+ */
+int reactor_robot_resume(ReactorRobot *robot);
+
+/* Store 1 in *halted_out while the playback is halted, 0 otherwise.
+ * REACTOR_ROBOT_INVALID_ARGUMENT for a NULL robot or halted_out. */
+int reactor_robot_halted(ReactorRobot *robot, int *halted_out);
 
 /*
  * Report that the robot played `rows` rows of the newest chunk it received,
@@ -442,7 +473,7 @@ int reactor_robot_executed(ReactorRobot *robot, uint64_t rows, uint64_t *step_ou
  */
 typedef struct ReactorRobotHold {
     const char *reason;     /* no_actions, actions_failed, disconnected,
-                               episode_ended or policy_disabled */
+                               episode_ended, policy_disabled or halted */
     int64_t     since_us;   /* on the robot's clock */
     int64_t     last_step;  /* newest step handed on before it; -1 if none */
     const char *detail;     /* for a person to read, or NULL */
@@ -453,8 +484,11 @@ typedef void (*reactor_robot_on_hold_fn)(const ReactorRobotHold *hold, void *use
 /*
  * Set the callback that hears of each time the robot holds, replacing the one
  * before; NULL stops delivery.  Called once per hold, with the reason it
- * started for; the hold ends at the next chunk.  It runs on a thread of the
+ * started for; the hold ends at the next chunk, or, when it is halted, at the
+ * first one after reactor_robot_resume().  It runs on a thread of the
  * SDK of its own, one call at a time: bring the robot to rest and return.
+ * Only halted and disconnected stop the rows of the chunk playing: call
+ * reactor_robot_halt() first to have the robot to yourself.
  * REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL.
  */
 int reactor_robot_on_hold(ReactorRobot *robot, reactor_robot_on_hold_fn callback, void *user_data);
@@ -781,7 +815,8 @@ void reactor_robot_set_free(ReactorRobotSet *set);
 int reactor_robot_start(ReactorRobot *robot, double hz, char **error_out);
 
 /* Stop the robot's loop, if it runs, without waiting: no tick fires after the
- * one in flight.  REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL. */
+ * one in flight.  It stops the captures, not the robot: chunks received or on
+ * their way still play until reactor_robot_halt().  REACTOR_ROBOT_INVALID_ARGUMENT when robot is NULL. */
 int reactor_robot_stop(ReactorRobot *robot);
 
 /*

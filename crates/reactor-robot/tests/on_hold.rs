@@ -98,6 +98,47 @@ fn each_reason_starts_one_hold_that_the_next_chunk_ends() {
 }
 
 #[test]
+fn a_halt_takes_the_place_of_a_hold_and_only_a_chunk_after_the_resume_ends_it() {
+    let mut holds = Holds::new(Some(100));
+    holds.chunk(&chunk(3, 0, 2), 0);
+    let failed = holds.hold(HoldReason::ActionsFailed, None, 1_000).unwrap();
+    let halted = holds.halt(Some("operator".into()), 2_000).unwrap();
+    assert_eq!(
+        halted,
+        Hold {
+            reason: HoldReason::Halted,
+            since_us: 2_000,
+            last_step: Some(3),
+            detail: Some("operator".into()),
+        }
+    );
+    assert_ne!(holds.held(), Some(&failed));
+    assert_eq!(holds.started(), 2);
+    assert_eq!(holds.halt(None, 3_000), None, "it is halted already");
+    assert_eq!(holds.hold(HoldReason::Disconnected, None, 3_000), None);
+
+    // Neither a chunk nor a new connection ends it, nor does time.
+    assert_eq!(holds.chunk(&chunk(4, 4_000, 2), 4_000), None);
+    holds.connected();
+    holds.sent(4_000);
+    assert_eq!(holds.chunk(&chunk(0, 5_000, 2), 5_000), None);
+    assert_eq!(holds.poll(10_000_000), None);
+    assert!(holds.is_halted());
+    assert_eq!(holds.held(), Some(&halted));
+
+    // The robot holds on until a chunk that plays.
+    holds.resume(6_000);
+    assert!(!holds.is_halted());
+    assert_eq!(holds.held(), Some(&halted));
+    assert_eq!(holds.chunk(&chunk(1, 5_999, 2), 7_000), None);
+    assert_eq!(holds.chunk(&chunk(2, 6_000, 2), 7_000), Some(halted));
+    assert_eq!(holds.held(), None);
+    // The wait for the next chunk goes on from there, as ever.
+    assert_eq!(holds.deadline_us(), Some(26_000 + 100_000));
+    assert!(holds.halt(None, 8_000).is_some(), "a halt again");
+}
+
+#[test]
 fn no_actions_holds_once_action_timeout_ms_passed_after_the_chunk_ran_out() {
     let mut holds = Holds::new(Some(100));
     // Nothing sent yet: no chunk is due.

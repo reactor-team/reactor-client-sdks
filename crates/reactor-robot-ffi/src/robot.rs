@@ -1894,8 +1894,8 @@ pub const REACTOR_ROBOT_ROW_PLAYED: c_int = 0;
 /// Borrowed for the duration of the callback: copy the strings you keep.
 #[repr(C)]
 pub struct ReactorRobotHold {
-    /// Why: `no_actions`, `actions_failed`, `disconnected`, `episode_ended`
-    /// or `policy_disabled`.
+    /// Why: `no_actions`, `actions_failed`, `disconnected`, `episode_ended`,
+    /// `policy_disabled` or `halted`.
     pub reason: *const c_char,
     /// When it started, in microseconds on the robot's clock.
     pub since_us: i64,
@@ -1944,7 +1944,8 @@ pub type ReactorRobotOnConnectionFn =
 /// receives, each before that callback runs. It returns
 /// [`REACTOR_ROBOT_ROW_PLAYED`] (0) for a row the robot played, and any other
 /// value for one it did not, which counts as failed, not played; playback
-/// goes on with the next row either way. Once every row of a chunk was
+/// goes on with the next row either way, unless the callback calls
+/// [`reactor_robot_halt`]. Once every row of a chunk was
 /// reached, the robot reports to the model how many played, with
 /// `executed {step, rows}`, when its role may send it. The rows still queued
 /// are dropped when the connection is lost, and when another episode starts.
@@ -1995,6 +1996,90 @@ pub unsafe extern "C" fn reactor_robot_execute(
             _ => RowOutcome::Failed,
         }
     });
+    REACTOR_ROBOT_OK
+}
+
+/// Halt the playback of `robot`: the rows not played yet are dropped, and no
+/// chunk plays until [`reactor_robot_resume`]. The robot stays connected, and
+/// the actions callback still gets every chunk.
+///
+/// A row the callback of [`reactor_robot_execute`] already has goes on. This
+/// waits for it for at most `timeout_ms`, for as long as it takes when
+/// negative, and not at all when 0. `quiet_out`, unless null, gets 1 when no
+/// row is with the callback any more, 0 otherwise. Called from that callback,
+/// it never waits, and stores 0.
+///
+/// The callback of [`reactor_robot_on_hold`] hears `halted`, with `detail`
+/// unless that is null. Not for a signal handler, as it takes locks.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `detail` must be null or a
+/// NUL-terminated string. `quiet_out` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_halt(
+    robot: *mut ReactorRobot,
+    detail: *const c_char,
+    timeout_ms: i64,
+    quiet_out: *mut c_int,
+) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    let detail = (!detail.is_null()).then(|| CStr::from_ptr(detail).to_string_lossy().into_owned());
+    // A negative timeout waits for as long as it takes.
+    let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
+    let quiet = robot.robot.halt(detail, timeout);
+    if let Some(quiet_out) = quiet_out.as_mut() {
+        *quiet_out = c_int::from(quiet);
+    }
+    REACTOR_ROBOT_OK
+}
+
+/// End the halt of [`reactor_robot_halt`]. The robot moves again with the
+/// first chunk computed from a capture taken after this call. Does nothing
+/// when the playback was not halted.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_resume(robot: *mut ReactorRobot) -> c_int {
+    let Some(robot) = robot.as_ref() else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    robot.robot.resume();
+    REACTOR_ROBOT_OK
+}
+
+/// Store 1 in `halted_out` while the playback of `robot` is halted, between
+/// [`reactor_robot_halt`] and [`reactor_robot_resume`], and 0 otherwise.
+///
+/// # Errors
+///
+/// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot` or `halted_out`.
+///
+/// # Safety
+///
+/// `robot` must be null or a live robot. `halted_out` must be null or
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_halted(
+    robot: *mut ReactorRobot,
+    halted_out: *mut c_int,
+) -> c_int {
+    let (Some(robot), Some(halted_out)) = (robot.as_ref(), halted_out.as_mut()) else {
+        return REACTOR_ROBOT_INVALID_ARGUMENT;
+    };
+    *halted_out = c_int::from(robot.robot.halted());
     REACTOR_ROBOT_OK
 }
 

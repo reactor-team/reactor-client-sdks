@@ -1,7 +1,7 @@
 //! Holding: the times a robot has no fresh actions to play, and why.
 //!
 //! A robot that runs out of actions holds where it is until the policy
-//! sends it more. A hold starts for one of five reasons ([`HoldReason`]):
+//! sends it more. A hold starts for one of six reasons ([`HoldReason`]):
 //!
 //! * **`no_actions`**: no chunk arrived in time. Once a chunk arrived, the
 //!   robot waits for the next one until `action_timeout_ms` after the later
@@ -14,11 +14,15 @@
 //!   their way are dropped.
 //! * **`policy_disabled`**: an operator turned the policy off, as the
 //!   model's `robot_status` tells.
+//! * **`halted`**: [`Robot::halt`](crate::Robot::halt) halted playback.
 //!
 //! The callback set with [`Robot::on_hold`](crate::Robot::on_hold) hears of
 //! each hold once, with the reason it started for: whatever else happens
-//! while the robot holds starts no other. A hold ends at the next chunk the
-//! robot hands on, and the next reason after that starts a new one.
+//! while the robot holds starts no other, but a halt, which takes the place
+//! of the hold it finds. A hold ends at the next chunk the robot hands on,
+//! and the next reason after that starts a new one. While playback is halted
+//! no chunk ends it: the first one computed from a capture taken since
+//! [`Robot::resume`](crate::Robot::resume) does.
 //!
 //! [`Holds`] holds these rules and nothing else: it is told the time, and
 //! says when a hold starts and ends. [`HoldMonitor`] follows it on the
@@ -37,6 +41,7 @@ use serde_json::Value;
 use crate::actions::Actions;
 use crate::clock::Clock;
 use crate::execute::due_us;
+use crate::halt::Halt;
 use crate::status::ROBOT_STATUS;
 
 /// How long a robot waits for its next chunk before it holds with
@@ -56,11 +61,13 @@ pub enum HoldReason {
     EpisodeEnded,
     /// An operator turned the policy off.
     PolicyDisabled,
+    /// [`Robot::halt`](crate::Robot::halt) halted playback.
+    Halted,
 }
 
 impl HoldReason {
     /// The reason as it is named: `no_actions`, `actions_failed`,
-    /// `disconnected`, `episode_ended` or `policy_disabled`.
+    /// `disconnected`, `episode_ended`, `policy_disabled` or `halted`.
     pub fn as_str(self) -> &'static str {
         match self {
             HoldReason::NoActions => "no_actions",
@@ -68,6 +75,7 @@ impl HoldReason {
             HoldReason::Disconnected => "disconnected",
             HoldReason::EpisodeEnded => "episode_ended",
             HoldReason::PolicyDisabled => "policy_disabled",
+            HoldReason::Halted => "halted",
         }
     }
 }
@@ -91,14 +99,17 @@ pub struct Hold {
     pub last_step: Option<u64>,
     /// What the reason came with, for a person to read: the step that failed
     /// and the policy's error for [`HoldReason::ActionsFailed`], the episode
-    /// and how it ended for [`HoldReason::EpisodeEnded`]; `None` otherwise.
+    /// and how it ended for [`HoldReason::EpisodeEnded`], what
+    /// [`Robot::halt`](crate::Robot::halt) was given for
+    /// [`HoldReason::Halted`]; `None` otherwise.
     pub detail: Option<String>,
 }
 
 /// When a robot holds, on a time it is told.
 ///
 /// At most one hold at a time: a reason that comes while the robot holds
-/// starts none. The next chunk ends the hold.
+/// starts none, but [`Holds::halt`]. The next chunk ends the hold, unless
+/// playback is halted.
 #[derive(Debug, Clone)]
 pub struct Holds {
     timeout_us: Option<i64>,
@@ -108,6 +119,7 @@ pub struct Holds {
     /// or received in the connection.
     deadline_us: Option<i64>,
     last_step: Option<u64>,
+    halt: Halt,
     started: u64,
 }
 
@@ -122,6 +134,7 @@ impl Holds {
             held: None,
             deadline_us: None,
             last_step: None,
+            halt: Halt::default(),
             started: 0,
         }
     }
@@ -156,12 +169,17 @@ impl Holds {
     ///
     /// A chunk whose step is not after the newest one of the connection
     /// brings no fresh rows to play: it changes nothing, so the hold and the
-    /// wait go on as they were, and returns `None`.
+    /// wait go on as they were, and returns `None`. Neither does one that
+    /// comes while playback is halted, or that answers a capture taken before
+    /// [`Holds::resume`]: it does not play.
     pub fn chunk(&mut self, actions: &Actions, now_us: i64) -> Option<Hold> {
         if matches!(self.last_step, Some(newest) if actions.step <= newest) {
             return None;
         }
         self.last_step = Some(actions.step);
+        if !self.halt.admits(actions) {
+            return None;
+        }
         let end_us = due_us(actions, actions.chunk.rows()).max(now_us);
         self.deadline_us = self.timeout_us.map(|t| end_us.saturating_add(t));
         self.held.take()
@@ -178,6 +196,32 @@ impl Holds {
         if self.held.is_some() {
             return None;
         }
+        Some(self.start(reason, detail, now_us))
+    }
+
+    /// Playback was halted at `now_us`: starts a hold with
+    /// [`HoldReason::Halted`], in place of the current one if any, and returns
+    /// it, or `None` when playback was halted already.
+    pub fn halt(&mut self, detail: Option<String>, now_us: i64) -> Option<Hold> {
+        if self.halt.is_halted() {
+            return None;
+        }
+        self.halt.halt();
+        Some(self.start(HoldReason::Halted, detail, now_us))
+    }
+
+    /// The halt ended at `now_us`: the next chunk whose capture was taken at
+    /// `now_us` or later ends the hold.
+    pub fn resume(&mut self, now_us: i64) {
+        self.halt.resume(now_us);
+    }
+
+    /// Whether playback is halted.
+    pub fn is_halted(&self) -> bool {
+        self.halt.is_halted()
+    }
+
+    fn start(&mut self, reason: HoldReason, detail: Option<String>, now_us: i64) -> Hold {
         self.deadline_us = None;
         self.started += 1;
         let hold = Hold {
@@ -187,7 +231,7 @@ impl Holds {
             detail,
         };
         self.held = Some(hold.clone());
-        Some(hold)
+        hold
     }
 
     /// Starts a hold with [`HoldReason::NoActions`] when its time came by
@@ -202,7 +246,8 @@ impl Holds {
     }
 
     /// A new connection starts: its steps count from 0 again, and nothing
-    /// was sent in it yet. A hold the robot is in goes on until a chunk.
+    /// was sent in it yet. A hold the robot is in goes on until a chunk, and
+    /// a halt until [`Holds::resume`].
     pub fn connected(&mut self) {
         self.deadline_us = None;
         self.last_step = None;
@@ -335,6 +380,26 @@ impl HoldMonitor {
     pub fn hold(&self, reason: HoldReason, detail: Option<String>) {
         let now_us = self.clock.now_us();
         self.update(|holds| holds.hold(reason, detail, now_us));
+    }
+
+    /// Playback was halted, as [`Holds::halt`].
+    pub fn halt(&self, detail: Option<String>) {
+        let now_us = self.clock.now_us();
+        self.update(|holds| holds.halt(detail, now_us));
+    }
+
+    /// The halt ended at `now_us` on the robot's clock, as
+    /// [`Holds::resume`].
+    pub fn resume(&self, now_us: i64) {
+        self.update(|holds| {
+            holds.resume(now_us);
+            None
+        });
+    }
+
+    /// Whether playback is halted.
+    pub fn is_halted(&self) -> bool {
+        self.shared.state.lock().unwrap().holds.is_halted()
     }
 
     /// A new connection starts, as [`Holds::connected`].

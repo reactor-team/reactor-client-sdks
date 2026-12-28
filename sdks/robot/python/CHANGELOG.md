@@ -11,6 +11,15 @@ experimental: before 1.0, a minor release may change its API.
 
 ### Added
 
+- `Robot.halt()` stops the playback of `Robot.execute()`: the rows not played
+  yet are dropped, and no chunk plays until `Robot.resume()`, across episodes,
+  reconnects and a new `connect()`. The robot stays connected. Before, nothing
+  but `close()` did, which ends the session: `Robot.stop()` ends the captures
+  only, and the chunks received still play. `Robot.halted` says whether it is
+  halted, and `on_hold` hears it with the new reason `"halted"`. After a
+  resume the robot moves again with the first chunk of a capture taken since.
+  The native library adds `reactor_robot_halt`, `reactor_robot_resume` and
+  `reactor_robot_halted`, and Rust `Robot::halt`, `resume` and `halted`.
 - `Robot.end_episode()` takes a `result` (`"success"`, `"failure"` or
   `"aborted"`) and a `detail`, and `Episode.end()` does the same inside a `with`
   block. Before, only an `Operator` could say how an episode turned out, and
