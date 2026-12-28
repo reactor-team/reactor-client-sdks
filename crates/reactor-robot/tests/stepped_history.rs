@@ -1,8 +1,8 @@
 //! In stepped mode, a model whose observation holds a history builds that
-//! window from the frames each step request carries. With a history above 1,
-//! the captures replaced in the slot while a step runs keep their frames, and
-//! the next request carries, ahead of its capture's frames and in stamp order,
-//! those nearest the instants of the window since the last request.
+//! window from the frames and the states each step request carries. With a
+//! history above 1, the captures replaced in the slot while a step runs keep
+//! theirs, and the next request carries, ahead of its capture's and in stamp
+//! order, those nearest the instants of the window since the last request.
 //!
 //! The steps go to a [`StepSink`] the test holds, as in `stepped_slot`: each
 //! step stays in flight until the test lets it end, or is refused before it
@@ -16,17 +16,18 @@ use futures::channel::oneshot;
 use reactor_core::error::CoreError;
 use reactor_core::step::StepOutput;
 use reactor_robot::{
-    request_frames, Capture, CapturedFrame, Image, Slotted, StepAttempt, StepDone, StepSink,
-    Stepper,
+    request_frames, Capture, Earlier, Image, Slotted, StepAttempt, StepDone, StepSink, Stepper,
 };
+use serde_json::json;
 use tokio::sync::mpsc;
 
 /// The frames one step request carried, in the order they went out, by
-/// camera and stamp, and the stamp of its capture.
+/// camera and stamp, the stamps of its states, and the stamp of its capture.
 #[derive(Debug, Clone, PartialEq)]
 struct Request {
     capture_time_us: i64,
     frames: Vec<(String, i64)>,
+    states: Vec<i64>,
 }
 
 struct HeldSteps {
@@ -59,7 +60,7 @@ impl HeldSteps {
 }
 
 impl StepSink for HeldSteps {
-    fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt {
+    fn step(&self, capture: Capture, earlier: &Earlier) -> StepAttempt {
         let refuse = self
             .refuse
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -69,14 +70,26 @@ impl StepSink for HeldSteps {
         }
         let (release, released) = oneshot::channel();
         self.release.lock().unwrap().push(release);
-        let frames = request_frames(&capture, earlier)
+        let frames = request_frames(&capture, &earlier.frames)
             .into_iter()
             .map(|f| (f.track.clone(), f.capture_time_us))
+            .collect();
+        let own = capture.captured_state();
+        let states = earlier
+            .states
+            .iter()
+            .map(|earlier| (earlier.capture_time_us, &earlier.state))
+            .chain(own.map(|state| (capture.capture_time_us(), state)))
+            .map(|(stamp, state)| {
+                assert_eq!(state["stamp"], stamp, "a state goes with its own stamp");
+                stamp
+            })
             .collect();
         self.sent
             .send(Request {
                 capture_time_us: capture.capture_time_us(),
                 frames,
+                states,
             })
             .unwrap();
         StepAttempt::Sent(Box::pin(async move {
@@ -96,8 +109,16 @@ fn output() -> StepOutput {
     }
 }
 
-/// A capture stamped `stamp` with a frame of each camera in `cameras`.
+/// A capture stamped `stamp` with a frame of each camera in `cameras` and a
+/// state that says its stamp.
 fn capture(stamp: i64, cameras: &[&str]) -> Capture {
+    let mut capture = frames_only(stamp, cameras);
+    capture.state(json!({ "stamp": stamp })).unwrap();
+    capture
+}
+
+/// A capture stamped `stamp` with a frame of each camera in `cameras`.
+fn frames_only(stamp: i64, cameras: &[&str]) -> Capture {
     let mut capture = Capture::at(stamp).unwrap();
     for camera in cameras {
         capture
@@ -191,6 +212,7 @@ async fn the_request_carries_the_frames_since_the_last_one_in_order() {
         Request {
             capture_time_us: 400,
             frames: scene(&[100, 190, 310, 400]),
+            states: vec![100, 190, 310, 400],
         }
     );
     earlier_frames_reach(&stepper, 3).await;
@@ -208,6 +230,7 @@ async fn the_request_carries_the_frames_since_the_last_one_in_order() {
         Request {
             capture_time_us: 610,
             frames: scene(&[520, 610]),
+            states: vec![520, 610],
         }
     );
     earlier_frames_reach(&stepper, 4).await;
@@ -239,6 +262,7 @@ async fn each_camera_takes_its_own_frames_and_the_request_keeps_stamp_order() {
                 ("scene".into(), 300),
                 ("wrist".into(), 300),
             ],
+            states: vec![100, 200, 300],
         }
     );
 }
@@ -262,12 +286,13 @@ async fn with_a_history_of_1_or_no_period_a_replaced_capture_sends_nothing() {
         )
         .await;
         assert_eq!(second.frames, scene(&[300]), "{history} {period_us:?}");
+        assert_eq!(second.states, [300], "{history} {period_us:?}");
         assert_eq!(stepper.stats().earlier_frames, 0);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn clearing_drops_the_frames_kept() {
+async fn clearing_drops_the_frames_and_states_kept() {
     let stepper = Stepper::new();
     stepper.set_history(4, Some(100));
     let (sink, mut requests) = HeldSteps::new();
@@ -281,7 +306,43 @@ async fn clearing_drops_the_frames_kept() {
     stepper.submit(capture(300, &["scene"]));
     sink.end();
     assert_eq!(next(&mut done).await, first.capture_time_us);
-    assert_eq!(next(&mut requests).await.frames, scene(&[300]));
+    assert_eq!(
+        next(&mut requests).await,
+        Request {
+            capture_time_us: 300,
+            frames: scene(&[300]),
+            states: vec![300],
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_with_no_state_still_sends_the_states_since_the_last_request() {
+    let stepper = Stepper::new();
+    stepper.set_history(3, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+
+    stepper.submit(capture(0, &["scene"]));
+    let first = next(&mut requests).await;
+    // The capture of 200 has no state either: the instants at 200 and 100
+    // both find the state of 110 nearest, which goes once.
+    stepper.submit(capture(110, &["scene"]));
+    stepper.submit(frames_only(200, &["scene"]));
+    stepper.submit(frames_only(300, &["scene"]));
+    sink.end();
+    assert_eq!(next(&mut done).await, first.capture_time_us);
+    let second = next(&mut requests).await;
+    assert_eq!(second.frames, scene(&[110, 200, 300]));
+    assert_eq!(second.states, [110]);
+
+    // The state of 110 is the last the model holds, not the capture of 300's:
+    // the instant at 300 takes the state of 310, not one sent already.
+    stepper.submit(capture(310, &["scene"]));
+    stepper.submit(capture(400, &["scene"]));
+    sink.end();
+    assert_eq!(next(&mut done).await, 300);
+    assert_eq!(next(&mut requests).await.states, [310, 400]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -311,6 +372,7 @@ async fn a_camera_missing_from_the_capture_still_sends_its_frames_since_the_last
                 ("wrist".into(), 200),
                 ("scene".into(), 300),
             ],
+            states: vec![100, 200, 300],
         }
     );
 }
@@ -347,12 +409,13 @@ async fn frames_stamped_out_of_order_go_out_in_stamp_order() {
                 ("scene".into(), 390),
                 ("wrist".into(), 410),
             ],
+            states: vec![],
         }
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_step_refused_before_sending_keeps_the_frames_for_the_next_request() {
+async fn a_step_refused_before_sending_keeps_what_it_took_for_the_next_request() {
     let stepper = Stepper::new();
     stepper.set_history(4, Some(100));
     let (sink, mut requests) = HeldSteps::new();
@@ -378,6 +441,7 @@ async fn a_step_refused_before_sending_keeps_the_frames_for_the_next_request() {
         Request {
             capture_time_us: 500,
             frames: scene(&[190, 310, 370, 500]),
+            states: vec![190, 310, 370, 500],
         }
     );
     earlier_frames_reach(&stepper, 3).await;

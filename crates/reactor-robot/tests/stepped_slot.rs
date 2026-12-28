@@ -14,7 +14,7 @@ use futures::channel::oneshot;
 use reactor_core::error::CoreError;
 use reactor_core::step::StepOutput;
 use reactor_robot::{
-    Capture, CapturedFrame, Image, Slotted, StepAttempt, StepDone, StepSink, StepStats, Stepper,
+    Capture, Earlier, Image, Slotted, StepAttempt, StepDone, StepSink, StepStats, Stepper,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -62,9 +62,9 @@ impl HeldSteps {
 }
 
 impl StepSink for HeldSteps {
-    fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt {
-        // No history is set: a replaced capture leaves no frame behind.
-        assert!(earlier.is_empty());
+    fn step(&self, capture: Capture, earlier: &Earlier) -> StepAttempt {
+        // No history is set: a replaced capture leaves nothing behind.
+        assert_eq!(earlier, &Earlier::default());
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_in_flight.fetch_max(now, Ordering::SeqCst);
         let (release, released) = oneshot::channel();

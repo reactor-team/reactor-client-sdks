@@ -19,6 +19,10 @@ experimental: before 1.0, a minor release may change its API.
   it connects and sends the state the way the model declares it.
   `Capture.state()` takes the same mapping as before. `connect()` fails if the
   model does not send its schema. Rust has `StateLayout`.
+- A stepped robot sends the states of the captures replaced while a step ran,
+  not only their frames, to a model with a `history` above 1. The model used to
+  see past frames next to a repeated state. In Rust, `StepSink::step` takes an
+  `Earlier`, the frames and the states.
 - A row whose `Robot.execute` callback raised now counts as not played, as the
   docstring said: the robot's `executed` report leaves it out, and the
   playback stats count it as failed. Before, the library could not tell, and
