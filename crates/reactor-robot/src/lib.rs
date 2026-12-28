@@ -170,7 +170,7 @@ pub use results::{
 };
 pub use robot::{Robot, RobotError, SendObservationError, CONNECT_RETRY};
 pub use run::{CameraFrame, ReaderId, ReaderStats, Readers, RunError, RunHandle, RunStats};
-pub use send::{CameraSendStats, SendError, FRAME_QUEUE_DEPTH};
+pub use send::{CameraSendStats, SendError, StateLayout, FRAME_QUEUE_DEPTH};
 pub use status::{ObserveCounts, RobotStatus, StatusError};
 pub use stepped::{
     deliver_step_actions, observe_command, request_frames, Slotted, StepAttempt, StepDone,

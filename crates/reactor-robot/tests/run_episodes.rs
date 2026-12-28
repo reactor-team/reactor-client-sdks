@@ -339,6 +339,9 @@ impl PeerTransport for PolicyTransport {
     }
 
     fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
+        if support::answer_schema(&self.events, payload) {
+            return Ok(());
+        }
         let message = ControlClientMessage::decode(payload).expect("a control message");
         if let Some(control_client_message::Payload::PublishTrack(publish)) = message.payload {
             let reply = ControlServerMessage {

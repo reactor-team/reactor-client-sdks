@@ -8,6 +8,8 @@
 //! role may set `task` and `speed`; the model refuses any `speed` but a
 //! number. Everything that reaches the model is logged, in order.
 
+mod support;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -212,6 +214,9 @@ impl PeerTransport for Connection {
     }
 
     fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
+        if support::answer_schema(&self.events, payload) {
+            return Ok(());
+        }
         let message = ControlClientMessage::decode(payload).expect("a control message");
         if let Some(control_client_message::Payload::PublishTrack(publish)) = message.payload {
             self.log

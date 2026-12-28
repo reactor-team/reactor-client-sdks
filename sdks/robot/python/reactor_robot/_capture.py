@@ -150,7 +150,8 @@ class Capture:
         """Set the robot's state, replacing any set before.
 
         Args:
-            state: A JSON-serializable mapping; it carries the capture's stamp.
+            state: A JSON-serializable mapping, with the keys the model
+                reads; it carries the capture's stamp.
 
         Raises:
             InvalidArgumentError: The state is not a JSON object.

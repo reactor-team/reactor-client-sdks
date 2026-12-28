@@ -7,6 +7,8 @@
 //! does. It answers `join` with the commands [`commands_of`] gives the role,
 //! acknowledges every other command, and records what reached it.
 
+mod support;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -210,6 +212,9 @@ impl PeerTransport for Connection {
     }
 
     fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
+        if support::answer_schema(&self.events, payload) {
+            return Ok(());
+        }
         let message = ControlClientMessage::decode(payload).expect("a control message");
         if let Some(control_client_message::Payload::PublishTrack(publish)) = message.payload {
             let joined = self.commands().iter().any(|c| c == "join");

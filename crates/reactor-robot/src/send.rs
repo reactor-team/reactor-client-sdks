@@ -4,8 +4,9 @@
 //! Each frame goes to its camera's encoder with the capture's stamp as the
 //! frame's own capture time — the field the runtime reads `capture_time_us`
 //! from — and never inside the frame's metadata. The state goes on the data
-//! channel as the `observe` message, `{capture_time_us, state}`, with the same
-//! stamp, so the model pairs it with the frames exactly.
+//! channel as the `observe` message, with the same stamp, so the model pairs it
+//! with the frames exactly. How the message carries it depends on the model
+//! ([`StateLayout`]).
 //!
 //! Sending never blocks the robot's loop. In front of each camera's encoder
 //! sits a queue of [`FRAME_QUEUE_DEPTH`] frames, drained by a thread of its
@@ -33,6 +34,46 @@ pub const FRAME_QUEUE_DEPTH: usize = 2;
 
 /// The data-channel message a capture's state is sent as.
 pub const OBSERVE: &str = "observe";
+
+/// How a model's `observe` command takes the state of a capture, read from the
+/// model's schema as the robot connects. The model refuses the other layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateLayout {
+    /// `{capture_time_us, state: {...}}`: one JSON object, whose keys the
+    /// model does not declare.
+    #[default]
+    Object,
+    /// `{capture_time_us, <field>, ...}`: each key of the state is a parameter
+    /// of its own, for a model that declares the fields of its state.
+    Fields,
+}
+
+impl StateLayout {
+    /// The layout `openapi`, a model's schema, declares for `observe`. A
+    /// declared field may be named `state`, but only the undeclared state is an
+    /// object.
+    pub fn of(openapi: &Value) -> StateLayout {
+        let parameters = &openapi["paths"]["/events/observe"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"];
+        if parameters.is_object() && parameters["state"]["type"] != "object" {
+            StateLayout::Fields
+        } else {
+            StateLayout::Object
+        }
+    }
+
+    /// The data of the `observe` command that carries `state`, stamped
+    /// `capture_time_us`.
+    pub(crate) fn data(self, capture_time_us: i64, state: Value) -> Value {
+        match (self, state) {
+            (StateLayout::Fields, Value::Object(mut fields)) => {
+                fields.insert("capture_time_us".into(), capture_time_us.into());
+                Value::Object(fields)
+            }
+            (_, state) => json!({"capture_time_us": capture_time_us, "state": state}),
+        }
+    }
+}
 
 /// Why [`Robot::send`](crate::Robot::send) refused a capture.
 #[derive(Debug, thiserror::Error)]
@@ -328,14 +369,11 @@ pub(crate) fn to_bgra(frame: &CapturedFrame, out: &mut Vec<u8>) {
 /// refuses a malformed one with an error the client reports on its own.
 pub(crate) fn send_observe(
     peer: &SharedPeer,
+    layout: StateLayout,
     capture_time_us: i64,
-    state: &Value,
+    state: Value,
 ) -> Result<(), CoreError> {
-    let payload = build_command_payload(
-        OBSERVE,
-        json!({"capture_time_us": capture_time_us, "state": state}),
-        None,
-    )?;
+    let payload = build_command_payload(OBSERVE, layout.data(capture_time_us, state), None)?;
     let message = encode_notification(payload);
     let max = peer.max_message_bytes();
     if message.len() > max {
@@ -350,6 +388,43 @@ pub(crate) fn send_observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn schema(parameters: Value) -> Value {
+        json!({"paths": {"/events/observe": {"post": {"requestBody": {"content": {
+            "application/json": {"schema": {"type": "object", "properties": parameters}}
+        }}}}}})
+    }
+
+    #[test]
+    fn the_layout_is_the_one_the_schema_of_observe_declares() {
+        let stamp = json!({"type": "integer"});
+        let object = json!({"capture_time_us": stamp, "state": {"type": "object"}});
+        assert_eq!(StateLayout::of(&schema(object)), StateLayout::Object);
+
+        let fields = json!({"capture_time_us": stamp, "joints": {"type": "array"}});
+        assert_eq!(StateLayout::of(&schema(fields)), StateLayout::Fields);
+
+        // A declared field may be named `state`: it is never an object.
+        let named = json!({"capture_time_us": stamp, "state": {"type": "array"}});
+        assert_eq!(StateLayout::of(&schema(named)), StateLayout::Fields);
+
+        for silent in [Value::Null, json!({"paths": {}})] {
+            assert_eq!(StateLayout::of(&silent), StateLayout::Object);
+        }
+    }
+
+    #[test]
+    fn each_layout_places_the_state_and_keeps_the_captures_stamp() {
+        let state = json!({"joints": [0.1], "capture_time_us": 7});
+        assert_eq!(
+            StateLayout::Object.data(42, state.clone()),
+            json!({"capture_time_us": 42, "state": state})
+        );
+        assert_eq!(
+            StateLayout::Fields.data(42, state),
+            json!({"capture_time_us": 42, "joints": [0.1]})
+        );
+    }
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 

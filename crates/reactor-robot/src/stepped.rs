@@ -3,9 +3,9 @@
 //!
 //! In a stepped session the model runs its policy once per step request, on
 //! the capture the request carries: its frames, stamped with the capture's
-//! `capture_time_us`, and its state as the request's `observe {capture_time_us,
-//! state}` call. Nothing arrives between requests, so the model has nothing
-//! to synchronize: what it steps on is exactly what the robot sent.
+//! `capture_time_us`, and its state as the request's `observe` call
+//! ([`observe_command`]). Nothing arrives between requests, so the model has
+//! nothing to synchronize: what it steps on is exactly what the robot sent.
 //!
 //! A robot captures faster than a policy steps, and a policy wants the newest
 //! observation, not a backlog of old ones. So the [`Stepper`] keeps at most
@@ -58,11 +58,11 @@ use futures::future::BoxFuture;
 use reactor_core::error::CoreError;
 use reactor_core::reactor::Reactor;
 use reactor_core::step::{StepCommand, StepOutput};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::actions::StepActions;
 use crate::capture::{Capture, CapturedFrame};
-use crate::send::{to_bgra, OBSERVE};
+use crate::send::{to_bgra, StateLayout, OBSERVE};
 
 /// Where a [`Stepper`] sends each capture: the step requests of a stepped
 /// session.
@@ -110,18 +110,21 @@ pub fn request_frames<'a>(
 /// dropped.
 pub const MAX_EARLIER_FRAMES: usize = 256;
 
-/// The `observe` call a capture's state goes as in its step request, `None`
-/// for a capture with no state.
-pub fn observe_command(capture_time_us: i64, state: Option<Value>) -> Option<StepCommand> {
-    state.map(|state| {
-        StepCommand::new(
-            OBSERVE,
-            json!({"capture_time_us": capture_time_us, "state": state}),
-        )
-    })
+/// The `observe` call the state of a capture stamped `capture_time_us` goes as
+/// in a step request, in the model's `layout`.
+pub fn observe_command(layout: StateLayout, capture_time_us: i64, state: Value) -> StepCommand {
+    StepCommand::new(OBSERVE, layout.data(capture_time_us, state))
 }
 
-impl StepSink for Arc<Reactor> {
+/// The steps of a robot's session: where its [`Stepper`] sends each capture.
+pub(crate) struct SessionSteps {
+    pub(crate) reactor: Arc<Reactor>,
+    /// The layout of the model connected now, set before any capture is sent
+    /// to it.
+    pub(crate) layout: Arc<Mutex<StateLayout>>,
+}
+
+impl StepSink for SessionSteps {
     /// Checks the step first, so a step the core refuses (a session that is
     /// not a ready stepped one) leaves no frame behind and is
     /// [`StepAttempt::Refused`]; then pushes the request's frames in stamp
@@ -129,18 +132,19 @@ impl StepSink for Arc<Reactor> {
     /// the frame's own capture time, and begins the step with the `observe`
     /// call, so the frames go out ahead of the request.
     fn step(&self, capture: Capture, earlier: &[CapturedFrame]) -> StepAttempt {
-        let capture_time_us = capture.capture_time_us();
-        let commands: Vec<StepCommand> =
-            observe_command(capture_time_us, capture.captured_state().cloned())
-                .into_iter()
-                .collect();
-        if let Err(error) = self.check_step(&Value::Null, &commands) {
+        let layout = *self.layout.lock().unwrap();
+        let commands: Vec<StepCommand> = capture
+            .captured_state()
+            .map(|state| observe_command(layout, capture.capture_time_us(), state.clone()))
+            .into_iter()
+            .collect();
+        if let Err(error) = self.reactor.check_step(&Value::Null, &commands) {
             return StepAttempt::Refused(error);
         }
         let mut bgra = Vec::new();
         for frame in request_frames(&capture, earlier) {
             to_bgra(frame, &mut bgra);
-            self.push_video_frame_with_metadata_at(
+            self.reactor.push_video_frame_with_metadata_at(
                 &frame.track,
                 &bgra,
                 frame.width,
@@ -149,8 +153,8 @@ impl StepSink for Arc<Reactor> {
                 frame.capture_time_us,
             );
         }
-        let request = self.begin_step(Value::Null, commands);
-        let reactor = Arc::clone(self);
+        let request = self.reactor.begin_step(Value::Null, commands);
+        let reactor = Arc::clone(&self.reactor);
         StepAttempt::Sent(Box::pin(async move { reactor.send_step(request?).await }))
     }
 }
@@ -679,6 +683,7 @@ impl StepDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_step_is_answered_only_when_the_core_counted_a_result_for_it() {
@@ -701,13 +706,17 @@ mod tests {
 
     #[test]
     fn the_state_goes_as_an_observe_call_with_the_capture_stamp() {
-        let command = observe_command(42, Some(json!({"q": [1.0, 2.0]}))).unwrap();
+        let command = observe_command(StateLayout::Object, 42, json!({"q": [1.0, 2.0]}));
         assert_eq!(command.command, "observe");
         assert_eq!(
             command.data,
             json!({"capture_time_us": 42, "state": {"q": [1.0, 2.0]}})
         );
-        assert!(observe_command(42, None).is_none());
+        let command = observe_command(StateLayout::Fields, 42, json!({"q": [1.0, 2.0]}));
+        assert_eq!(
+            command.data,
+            json!({"capture_time_us": 42, "q": [1.0, 2.0]})
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use reactor_core::peer::{PeerConnectionState, PeerEvent, PeerTransport, Prepared
 use reactor_core::protocol::session::TrackCapability;
 use reactor_core::protocol::webrtc::IceServer;
 use reactor_core::protocol::wire::struct_convert::struct_to_value;
-use reactor_core::protocol::wire::v1::common::MessageKind;
+use reactor_core::protocol::wire::v1::common::{Error as WireError, MessageKind};
 use reactor_core::protocol::wire::v1::control::{
     control_client_message, control_server_message, ControlClientMessage, ControlServerMessage,
 };
@@ -112,6 +112,10 @@ struct LoggingTransport {
     events: mpsc::UnboundedSender<PeerEvent>,
     frames: Mutex<Vec<ReceivedFrame>>,
     commands: Mutex<Vec<ReceivedCommand>>,
+    /// The fields the model declares its state with, by name, when it does.
+    state_fields: Mutex<Option<Value>>,
+    /// While set, the model refuses to send its schema.
+    refuse_schema: std::sync::atomic::AtomicBool,
     /// Whether `joined` leaves `observe` out of the robot's commands.
     no_observe: std::sync::atomic::AtomicBool,
     /// While set, every camera encoder stalls on the frame it takes.
@@ -136,6 +140,8 @@ impl LoggingTransport {
             events,
             frames: Mutex::default(),
             commands: Mutex::default(),
+            state_fields: Mutex::default(),
+            refuse_schema: std::sync::atomic::AtomicBool::new(false),
             no_observe: std::sync::atomic::AtomicBool::new(false),
             stalled: Mutex::new(false),
             unstalled: Condvar::new(),
@@ -253,6 +259,33 @@ impl PeerTransport for LoggingTransport {
 
     fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
         let message = ControlClientMessage::decode(payload).expect("a control message");
+        if matches!(
+            message.payload,
+            Some(control_client_message::Payload::RequestSchema(_))
+        ) && self.refuse_schema.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let refused = ControlServerMessage {
+                request_id: message.request_id,
+                kind: MessageKind::Response as i32,
+                payload: Some(control_server_message::Payload::Error(WireError {
+                    code: "no_schema".into(),
+                    message: "the schema is not ready".into(),
+                    ..Default::default()
+                })),
+            };
+            let _ = self
+                .events
+                .unbounded_send(PeerEvent::ControlChannelMessage(refused.encode_to_vec()));
+            return Ok(());
+        }
+        let fields = self.state_fields.lock().unwrap().clone();
+        let answered = match fields {
+            Some(fields) => support::answer_schema_with(&self.events, payload, fields),
+            None => support::answer_schema(&self.events, payload),
+        };
+        if answered {
+            return Ok(());
+        }
         if let Some(control_client_message::Payload::PublishTrack(publish)) = message.payload {
             let reply = ControlServerMessage {
                 request_id: message.request_id,
@@ -445,6 +478,52 @@ async fn the_frames_and_the_state_of_one_capture_arrive_with_the_same_stamp() {
         assert_eq!((stats.sent, stats.dropped), (3, 0), "{stats:?}");
     }
     robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_declares_its_state_receives_each_field_beside_the_stamp() {
+    let (robot, transport) = robot();
+    *transport.state_fields.lock().unwrap() =
+        Some(json!({"joints": {"type": "array"}, "gripper": {"type": "number"}}));
+    robot.connect().await.unwrap();
+
+    let mut cap = robot.capture();
+    cap.state(json!({"joints": [0.25, 0.5], "gripper": 1.0}))
+        .unwrap();
+    let stamp = cap.capture_time_us();
+    robot.send(cap).unwrap();
+    assert_eq!(
+        transport.commands()[0].data,
+        json!({"capture_time_us": stamp as f64, "joints": [0.25, 0.5], "gripper": 1.0})
+    );
+    robot.disconnect().await;
+
+    // The layout is the model's, read again at every connect.
+    *transport.state_fields.lock().unwrap() = None;
+    robot.connect().await.unwrap();
+    let mut cap = robot.capture();
+    cap.state(json!({"gripper": 1.0})).unwrap();
+    let stamp = cap.capture_time_us();
+    robot.send(cap).unwrap();
+    assert_eq!(
+        transport.commands()[1].data,
+        json!({"capture_time_us": stamp as f64, "state": {"gripper": 1.0}})
+    );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_fails_when_the_model_does_not_say_how_it_takes_the_state() {
+    let (robot, transport) = robot();
+    transport
+        .refuse_schema
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = robot.connect().await.unwrap_err().to_string();
+    assert!(refused.contains("the schema is not ready"), "{refused}");
+    // It is not half connected: nothing can be sent.
+    let mut cap = robot.capture();
+    cap.state(json!({"gripper": 1.0})).unwrap();
+    assert!(matches!(robot.send(cap), Err(SendError::NotConnected)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

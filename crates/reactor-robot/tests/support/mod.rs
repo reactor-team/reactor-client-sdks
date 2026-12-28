@@ -6,10 +6,14 @@ use prost::Message as _;
 use reactor_core::peer::PeerEvent;
 use reactor_core::protocol::wire::struct_convert::{struct_to_value, value_to_struct};
 use reactor_core::protocol::wire::v1::common::MessageKind;
+use reactor_core::protocol::wire::v1::control::{
+    control_client_message, control_server_message, ControlClientMessage, ControlServerMessage,
+};
 use reactor_core::protocol::wire::v1::data::{
     data_client_message, data_server_message, DataClientMessage, DataServerMessage,
 };
 use reactor_core::protocol::wire::v1::model::ModelMessage;
+use reactor_core::protocol::wire::v1::platform::ModelSchema;
 use serde_json::{json, Value};
 
 /// The commands a robot policy lets `role` send, as its `joined` lists them.
@@ -57,6 +61,44 @@ pub fn answer_join_with(
         "commands": commands(&role),
     });
     reply(events, &message.request_id, "joined", joined);
+    true
+}
+
+/// Answers `payload`, a message the client sent on the control channel, with
+/// the schema of a model that does not declare its state's fields when it is a
+/// schema request. Returns whether it was one.
+#[allow(dead_code, reason = "an operator asks for no schema")]
+pub fn answer_schema(events: &UnboundedSender<PeerEvent>, payload: &[u8]) -> bool {
+    answer_schema_with(events, payload, json!({"state": {"type": "object"}}))
+}
+
+/// [`answer_schema`], with the parameters `observe` takes next to
+/// `capture_time_us`.
+#[allow(dead_code, reason = "most test crates use answer_schema")]
+pub fn answer_schema_with(
+    events: &UnboundedSender<PeerEvent>,
+    payload: &[u8],
+    mut parameters: Value,
+) -> bool {
+    let Ok(message) = ControlClientMessage::decode(payload) else {
+        return false;
+    };
+    let Some(control_client_message::Payload::RequestSchema(_)) = message.payload else {
+        return false;
+    };
+    parameters["capture_time_us"] = json!({"type": "integer"});
+    let openapi = json!({"paths": {"/events/observe": {"post": {"requestBody": {"content": {
+        "application/json": {"schema": {"type": "object", "properties": parameters}}
+    }}}}}});
+    let encoded = ControlServerMessage {
+        request_id: message.request_id,
+        kind: MessageKind::Response as i32,
+        payload: Some(control_server_message::Payload::ModelSchema(ModelSchema {
+            openapi: value_to_struct(openapi),
+        })),
+    }
+    .encode_to_vec();
+    let _ = events.unbounded_send(PeerEvent::ControlChannelMessage(encoded));
     true
 }
 

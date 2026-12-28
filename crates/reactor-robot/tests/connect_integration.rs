@@ -221,6 +221,9 @@ impl PeerTransport for EchoTransport {
     }
 
     fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
+        if support::answer_schema(&self.events, payload) {
+            return Ok(());
+        }
         let message = ControlClientMessage::decode(payload).expect("a control message");
         match message.payload {
             Some(control_client_message::Payload::PublishTrack(publish)) => {

@@ -75,7 +75,7 @@ with Robot("my-policy", api_key="...") as robot:   # connects; closes on the way
 
     with robot.capture() as cap:
         cap.frame("scene", image)          # (height, width, 3) uint8 RGB
-        cap.state({"joints": joints})      # any JSON object
+        cap.state({"joints": joints})      # the keys the model reads
         robot.send(cap)                    # never waits on the encoder
 
     robot.dispatch(timeout=1.0)            # runs the actions callback on this thread

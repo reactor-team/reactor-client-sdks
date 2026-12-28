@@ -31,6 +31,7 @@ pub use reactor_core::protocol::wire::v1::data::{
     data_client_message, data_server_message, DataClientMessage, DataServerMessage,
 };
 pub use reactor_core::protocol::wire::v1::model::ModelMessage;
+pub use reactor_core::protocol::wire::v1::platform::ModelSchema;
 pub use reactor_core::protocol::wire::v1::step::StepResult;
 pub use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 pub use reactor_core::reactor::ReactorDeps;
@@ -380,18 +381,26 @@ impl PeerTransport for PolicyTransport {
 
     fn send_control(&self, payload: &[u8]) -> Result<(), CoreError> {
         let message = ControlClientMessage::decode(payload).expect("a control message");
-        if let Some(control_client_message::Payload::PublishTrack(publish)) = message.payload {
-            let reply = ControlServerMessage {
-                request_id: message.request_id,
-                kind: MessageKind::Response as i32,
-                payload: Some(control_server_message::Payload::PublishTrack(
-                    PublishTrackResponse { name: publish.name },
-                )),
-            };
-            let _ = self
-                .events
-                .unbounded_send(PeerEvent::ControlChannelMessage(reply.encode_to_vec()));
-        }
+        let answer = match message.payload {
+            Some(control_client_message::Payload::PublishTrack(publish)) => {
+                control_server_message::Payload::PublishTrack(PublishTrackResponse {
+                    name: publish.name,
+                })
+            }
+            // An empty schema reads as a model that does not declare its state.
+            Some(control_client_message::Payload::RequestSchema(_)) => {
+                control_server_message::Payload::ModelSchema(ModelSchema::default())
+            }
+            _ => return Ok(()),
+        };
+        let reply = ControlServerMessage {
+            request_id: message.request_id,
+            kind: MessageKind::Response as i32,
+            payload: Some(answer),
+        };
+        let _ = self
+            .events
+            .unbounded_send(PeerEvent::ControlChannelMessage(reply.encode_to_vec()));
         Ok(())
     }
 

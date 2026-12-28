@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::channel::oneshot;
-use futures::future::{select, BoxFuture, Either, FutureExt, Shared};
+use futures::future::{select, BoxFuture, Either, FutureExt, Shared, TryFutureExt};
 use futures::StreamExt;
 use reactor_core::backoff::PollConfig;
 use reactor_core::error::CoreError;
@@ -75,9 +75,11 @@ use crate::reconnect::{ConnectionDelivery, ConnectionEvent, ConnectionState, Lin
 use crate::registry::{set_command, set_data, CameraMismatch, Registry, SetError};
 use crate::results::{EpisodeRecording, EpisodeStep, ResultsError, StepResults};
 use crate::run::{self, CameraFrame, Readers, RunError, RunHandle, RunStats};
-use crate::send::{send_observe, CameraSendStats, ConnectionSink, FrameQueues, SendError, OBSERVE};
+use crate::send::{
+    send_observe, CameraSendStats, ConnectionSink, FrameQueues, SendError, StateLayout, OBSERVE,
+};
 use crate::status::{RobotStatus, StatusDelivery, GET_ROBOT_STATUS};
-use crate::stepped::{deliver_step_actions, Slotted, StepStats, Stepper};
+use crate::stepped::{deliver_step_actions, SessionSteps, Slotted, StepStats, Stepper};
 
 /// Why a [`Robot`] did not connect.
 ///
@@ -222,6 +224,9 @@ pub struct Robot {
     /// In [`Mode::Stepped`], the step in flight and the capture waiting for
     /// it.
     stepper: Stepper,
+    /// How the model of the current connection takes the state, read before
+    /// any capture can be sent on it.
+    layout: Arc<Mutex<StateLayout>>,
 }
 
 /// What resolves once a send of fields may go: when every one that took its
@@ -278,6 +283,7 @@ impl Robot {
             connection: ConnectionDelivery::start(),
             link: Link::default(),
             stepper: Stepper::new(),
+            layout: Arc::default(),
         }
     }
 
@@ -319,8 +325,8 @@ impl Robot {
     /// Each frame is queued for its camera's encoder, stamped with its
     /// `capture_time_us` as the frame's own capture time, never in its
     /// metadata. The state, if the capture has one, goes on the data channel
-    /// as `observe {capture_time_us, state}` with the capture's stamp. The
-    /// model pairs the two by that stamp.
+    /// as `observe` with the capture's stamp, in the [`StateLayout`] of the
+    /// model. The model pairs the two by that stamp.
     ///
     /// Never blocks on an encoder: each camera holds at most
     /// [`FRAME_QUEUE_DEPTH`](crate::send::FRAME_QUEUE_DEPTH) frames, and a
@@ -405,7 +411,8 @@ impl Robot {
         // The state goes first: its send is the one step left that can fail,
         // and a failure then leaves none of the capture's frames queued.
         if let Some(state) = state {
-            send_observe(&self.peer, capture_time_us, &state)?;
+            let layout = *self.layout.lock().unwrap();
+            send_observe(&self.peer, layout, capture_time_us, state)?;
         }
         for frame in frames {
             queues.enqueue(frame);
@@ -992,6 +999,10 @@ impl Robot {
     pub fn keep_stepping(&self) -> impl Future<Output = ()> + Send + 'static {
         let stepped = self.config.mode == Mode::Stepped;
         let driver = self.stepper.driver();
+        let steps = SessionSteps {
+            reactor: Arc::clone(&self.reactor),
+            layout: Arc::clone(&self.layout),
+        };
         let reactor = Arc::clone(&self.reactor);
         let actions = self.actions.step_actions();
         async move {
@@ -999,10 +1010,7 @@ impl Robot {
                 return;
             }
             driver
-                .drive(
-                    &reactor,
-                    deliver_step_actions(actions, Arc::clone(&reactor)),
-                )
+                .drive(&steps, deliver_step_actions(actions, reactor))
                 .await;
         }
     }
@@ -1650,15 +1658,24 @@ impl Robot {
         let _ = self.reactor.disconnect(false).await;
     }
 
-    /// Joins, checks the cameras with a reader, sends the fields set, and
-    /// publishes the cameras.
+    /// Joins, reads how the model takes the state, checks the cameras with a
+    /// reader, sends the fields set, and publishes the cameras.
+    ///
+    /// The model's schema is asked for beside the `join`. Without it the
+    /// connection fails, as a state in the wrong [`StateLayout`] is refused
+    /// without a word in a streamed session.
     ///
     /// The robot's `joined` is kept, and the fields read, in one critical
     /// section with [`Robot::set`]'s: a field set meanwhile is either in what
     /// this sends, or sent by [`Robot::set`] after it, never before. None is
     /// left out, and the model ends with the newest value.
     async fn join_and_publish(&self) -> Result<(Joined, Vec<String>), RobotError> {
-        let joined = join(&self.reactor, &self.config.role, true).await?;
+        let (joined, schema) = futures::future::try_join(
+            join(&self.reactor, &self.config.role, true).map_err(RobotError::from),
+            self.reactor.request_schema().map_err(RobotError::from),
+        )
+        .await?;
+        *self.layout.lock().unwrap() = StateLayout::of(&schema);
         self.stepper.set_history(joined.history, joined.period_us);
         let tracks = self.reactor.tracks();
         let (checked, fields, turn) = {
