@@ -13,13 +13,14 @@
 //! * `GET    /session`               — read session descriptor (no id)
 //! * `POST   /stop_session`          — stop session
 
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
 use crate::backoff::PollConfig;
 use crate::error::CoreError;
-use crate::http::{check_status, AuthRequest, HttpRequest, Method};
+use crate::http::{check_status, AuthRequest, HttpRequest, HttpResponse, Method};
 use crate::protocol::session::{
     ClientInfo, CreateSessionRequest, GenerationMode, ModelConfig, SessionResponse,
     TransportDeclaration, GENERATION_KEY,
@@ -157,6 +158,7 @@ impl CoordinatorClient {
             })
             .await?;
         check_status(&response, "create session")?;
+        warn_if_deprecated(&self.config.model.name, &response);
         response.json()
     }
 
@@ -366,6 +368,67 @@ fn mint_uuid(now_ms: f64) -> String {
         lo >> 48,
         lo & 0xFFFF_FFFF_FFFF
     )
+}
+
+const DEFAULT_DEPRECATION_URL: &str = "https://docs.reactor.inc/deprecations";
+
+/// Log a deprecated model once per process, however many sessions it opens.
+fn warn_if_deprecated(model: &str, response: &HttpResponse) {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut warned = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(warning) = deprecation_warning(&mut warned, model, response) {
+        log::warn!("{warning}");
+    }
+}
+
+/// The warning for a create-session response carrying `Deprecation`, unless
+/// `warned` already holds `model`. The link is the first `rel="deprecation"`
+/// target among all `Link` headers, or the deprecations page when there is
+/// none. A transport can keep repeated headers as separate entries, so every
+/// `Link` entry is read, not only the first.
+fn deprecation_warning(
+    warned: &mut HashSet<String>,
+    model: &str,
+    response: &HttpResponse,
+) -> Option<String> {
+    response.header("deprecation")?;
+    if !warned.insert(model.to_string()) {
+        return None;
+    }
+    let url = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+        .find_map(|(_, value)| deprecation_link(value))
+        .unwrap_or(DEFAULT_DEPRECATION_URL);
+    Some(format!(
+        "Model '{model}' is deprecated and will be retired. See {url}"
+    ))
+}
+
+/// The target of the `rel="deprecation"` entry in a `Link` header value
+/// (RFC 8288), e.g. `<https://docs.reactor.inc/deprecations>; rel="deprecation"`.
+/// An empty target (`<>`) is no link.
+fn deprecation_link(link: &str) -> Option<&str> {
+    link.split(',').find_map(|entry| {
+        let (target, params) = entry.trim().strip_prefix('<')?.split_once('>')?;
+        let target = target.trim();
+        if target.is_empty() {
+            return None;
+        }
+        params
+            .split(';')
+            .filter_map(|param| param.trim().strip_prefix("rel="))
+            .any(|rel| {
+                rel.trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case("deprecation"))
+            })
+            .then_some(target)
+    })
 }
 
 /// The error for a session found in a terminal state. It names the state and,
@@ -659,5 +722,229 @@ mod tests {
     async fn a_session_closed_without_an_end_names_the_state_alone() {
         let err = poll_error(r#"{"session_id": "sess_1", "state": "CLOSED"}"#).await;
         assert_eq!(err.to_string(), "session entered terminal state Closed");
+    }
+
+    fn deprecated(headers: &[(&str, &str)]) -> HttpResponse {
+        HttpResponse {
+            status: 201,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_deprecated_model_warns_once_with_the_linked_page() {
+        let mut warned = HashSet::new();
+        let response = deprecated(&[
+            ("Deprecation", "true"),
+            (
+                "Link",
+                r#"<https://docs.reactor.inc/deprecations#lingbot>; rel="deprecation""#,
+            ),
+        ]);
+        assert_eq!(
+            deprecation_warning(&mut warned, "reactor/lingbot", &response).as_deref(),
+            Some(
+                "Model 'reactor/lingbot' is deprecated and will be retired. \
+                 See https://docs.reactor.inc/deprecations#lingbot"
+            )
+        );
+        assert_eq!(
+            deprecation_warning(&mut warned, "reactor/lingbot", &response),
+            None
+        );
+        assert!(deprecation_warning(&mut warned, "reactor/helios", &response).is_some());
+    }
+
+    #[test]
+    fn a_deprecation_without_a_usable_link_points_at_the_deprecations_page() {
+        for link in [None, Some(r#"<https://example.com/next>; rel="next""#)] {
+            let mut headers = vec![("deprecation", "true")];
+            headers.extend(link.map(|l| ("link", l)));
+            let warning = deprecation_warning(
+                &mut HashSet::new(),
+                "reactor/lingbot",
+                &deprecated(&headers),
+            )
+            .unwrap();
+            assert!(warning.ends_with(&format!("See {DEFAULT_DEPRECATION_URL}")));
+        }
+    }
+
+    #[test]
+    fn a_response_without_deprecation_does_not_warn() {
+        let mut warned = HashSet::new();
+        let response = deprecated(&[(
+            "Link",
+            r#"<https://docs.reactor.inc/deprecations>; rel="deprecation""#,
+        )]);
+        assert_eq!(
+            deprecation_warning(&mut warned, "reactor/helios", &response),
+            None
+        );
+        assert!(
+            warned.is_empty(),
+            "an undeprecated model must not use up its warning"
+        );
+    }
+
+    #[test]
+    fn the_deprecation_entry_is_found_among_several_links() {
+        assert_eq!(
+            deprecation_link(
+                r#"<https://a.example/next>; rel="next", <https://d.example/x>; rel=deprecation"#
+            ),
+            Some("https://d.example/x")
+        );
+    }
+
+    #[test]
+    fn a_deprecation_link_on_a_later_link_header_is_used() {
+        let warning = deprecation_warning(
+            &mut HashSet::new(),
+            "reactor/lingbot",
+            &deprecated(&[
+                ("deprecation", "true"),
+                ("link", r#"<https://a.example/next>; rel="next""#),
+                ("link", r#"<https://d.example/x>; rel="deprecation""#),
+            ]),
+        )
+        .unwrap();
+        assert!(warning.ends_with("See https://d.example/x"), "{warning}");
+    }
+
+    #[test]
+    fn an_empty_deprecation_link_falls_back_to_the_deprecations_page() {
+        assert_eq!(deprecation_link(r#"<>; rel="deprecation""#), None);
+        assert_eq!(deprecation_link(r#"< >; rel="deprecation""#), None);
+        let warning = deprecation_warning(
+            &mut HashSet::new(),
+            "reactor/lingbot",
+            &deprecated(&[
+                ("deprecation", "true"),
+                ("link", r#"<>; rel="deprecation""#),
+            ]),
+        )
+        .unwrap();
+        assert!(warning.ends_with(&format!("See {DEFAULT_DEPRECATION_URL}")));
+    }
+
+    /// Keeps every log record, so a test can see what `create_session` logs.
+    /// The `log` facade holds one logger per process; this test module is the
+    /// only one in the crate that installs one.
+    struct CapturingLogger;
+
+    static CAPTURED: Mutex<Vec<(String, log::Level, String)>> = Mutex::new(Vec::new());
+    static LOGGER: CapturingLogger = CapturingLogger;
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            CAPTURED.lock().unwrap().push((
+                record.target().to_string(),
+                record.level(),
+                record.args().to_string(),
+            ));
+        }
+        fn flush(&self) {}
+    }
+
+    /// Answers every request with a created session marked deprecated.
+    struct DeprecatedHttp;
+
+    #[async_trait::async_trait]
+    impl HttpClient for DeprecatedHttp {
+        async fn request(&self, _req: HttpRequest) -> Result<HttpResponse, CoreError> {
+            Ok(HttpResponse {
+                status: 201,
+                headers: vec![
+                    ("Deprecation".into(), "true".into()),
+                    (
+                        "Link".into(),
+                        r#"<https://docs.reactor.inc/deprecations>; rel="deprecation""#.into(),
+                    ),
+                ],
+                body: br#"{"session_id": "sess_1", "state": "CREATED"}"#.to_vec(),
+            })
+        }
+    }
+
+    /// Two sessions on one deprecated model log one warning, on the target
+    /// the FFI log filter enables by default.
+    #[tokio::test]
+    async fn create_session_on_a_deprecated_model_logs_one_warning() {
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Trace);
+        // A name no other test uses, so the process-wide dedupe set is fresh.
+        let model = "reactor/create-session-deprecation-test";
+        let mut cfg = config(false, GenerationMode::Streamed);
+        cfg.model.name = model.into();
+        let client = CoordinatorClient::new(
+            Arc::new(DeprecatedHttp),
+            Arc::new(RecordingAuth::default()),
+            Arc::new(NoSleep),
+            cfg,
+        );
+
+        client.create_session().await.unwrap();
+        client.create_session().await.unwrap();
+
+        let warnings: Vec<_> = CAPTURED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, message)| message.contains(model))
+            .cloned()
+            .collect();
+        assert_eq!(
+            warnings,
+            vec![(
+                "reactor_core::coordinator".to_string(),
+                log::Level::Warn,
+                format!(
+                    "Model '{model}' is deprecated and will be retired. \
+                     See https://docs.reactor.inc/deprecations"
+                ),
+            )]
+        );
+    }
+
+    struct GoneHttp;
+
+    #[async_trait::async_trait]
+    impl HttpClient for GoneHttp {
+        async fn request(&self, _req: HttpRequest) -> Result<HttpResponse, CoreError> {
+            Ok(HttpResponse {
+                status: 410,
+                headers: vec![],
+                body: br#"{"error": "model reactor/lingbot has been retired; see https://docs.reactor.inc/deprecations"}"#.to_vec(),
+            })
+        }
+    }
+
+    /// A retired model is refused with 410, and the coordinator's explanation
+    /// must reach the caller rather than a bare status.
+    #[tokio::test]
+    async fn a_retired_model_reports_the_coordinators_message() {
+        let err = CoordinatorClient::new(
+            Arc::new(GoneHttp),
+            Arc::new(RecordingAuth::default()),
+            Arc::new(NoSleep),
+            config(false, GenerationMode::Streamed),
+        )
+        .create_session()
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert_eq!(err.code(), crate::error::codes::BAD_REQUEST);
+        assert!(!err.recoverable());
+        assert!(err
+            .to_string()
+            .contains("model reactor/lingbot has been retired"));
     }
 }
