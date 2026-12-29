@@ -111,8 +111,8 @@ pub enum CaptureError {
         /// The bytes the buffer holds.
         actual: usize,
     },
-    /// The capture already holds a frame for this track.
-    #[error("capture already has a frame for track {track:?}")]
+    /// The capture already holds a frame for this track under the same stamp.
+    #[error("capture already has a frame for track {track:?} with the same stamp")]
     DuplicateTrack {
         /// The track the frame was for.
         track: String,
@@ -142,8 +142,9 @@ pub enum CaptureError {
 /// however long after it they are added. Capture first, then read the
 /// cameras and the joints, as close together as the hardware allows.
 ///
-/// A capture holds at most one frame per track and one state. It owns copies
-/// of everything added to it, and is not tied to the buffers it was given.
+/// A capture holds one state and one frame per track, plus any past frames
+/// ([`Capture::frame_at`]). It owns copies of everything added to it, and is
+/// not tied to the buffers it was given.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Capture {
     capture_time_us: i64,
@@ -196,7 +197,7 @@ impl Capture {
     /// [`CaptureError::EmptyImage`] for a zero width or height,
     /// [`CaptureError::WrongBufferSize`] when the buffer does not match the
     /// dimensions and format, and [`CaptureError::DuplicateTrack`] when the
-    /// capture already has a frame for `track`.
+    /// capture already has a frame for `track` with the capture's stamp.
     pub fn frame(&mut self, track: &str, image: Image<'_>) -> Result<(), CaptureError> {
         self.push_frame(track, image, self.capture_time_us)
     }
@@ -215,6 +216,10 @@ impl Capture {
     /// the capture while it is within the model's `sync_tolerance_ms` of the
     /// capture's stamp, either way, and a stamp far from every other track's
     /// makes the model start its synchronizer over.
+    ///
+    /// More frames of one track, each under a stamp of its own, are its past
+    /// frames, for a model that observes a history. Only a stepped robot sends
+    /// them ([`SendError::PastFrames`](crate::SendError::PastFrames)).
     ///
     /// # Errors
     ///
@@ -262,6 +267,14 @@ impl Capture {
         &self.frames
     }
 
+    /// Whether `frame`, one of this capture's, is the past of a newer one of
+    /// its track.
+    pub(crate) fn is_past(&self, frame: &CapturedFrame) -> bool {
+        self.frames.iter().any(|other| {
+            other.track == frame.track && other.capture_time_us > frame.capture_time_us
+        })
+    }
+
     /// The state set with [`state`](Capture::state), if any.
     pub fn captured_state(&self) -> Option<&Value> {
         self.state.as_ref()
@@ -304,7 +317,8 @@ impl Capture {
                 actual: data.len(),
             });
         }
-        if self.frames.iter().any(|frame| frame.track == track) {
+        let same = |f: &CapturedFrame| f.track == track && f.capture_time_us == capture_time_us;
+        if self.frames.iter().any(same) {
             return Err(CaptureError::DuplicateTrack {
                 track: track.to_owned(),
             });

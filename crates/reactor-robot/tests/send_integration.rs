@@ -618,6 +618,18 @@ async fn a_capture_is_refused_whole_before_connect_or_with_an_unpublished_camera
         }
         other => panic!("expected UnknownCamera, got {other:?}"),
     }
+    // A streamed robot sends a capture per frame, so no past frames: its
+    // queues would drop most of them.
+    let mut cap = robot.capture();
+    let now = cap.capture_time_us();
+    cap.frame("scene", Image::rgb8(W, H, &pixels(2))).unwrap();
+    cap.frame_at("scene", Image::rgb8(W, H, &pixels(1)), now - 1)
+        .unwrap();
+    cap.state(json!({"joints": []})).unwrap();
+    match robot.send(cap) {
+        Err(SendError::PastFrames { camera }) => assert_eq!(camera, "scene"),
+        other => panic!("expected PastFrames, got {other:?}"),
+    }
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(transport.frames().is_empty());
     assert!(transport.commands().is_empty());

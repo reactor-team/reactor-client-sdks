@@ -161,13 +161,14 @@ impl DriftMonitor {
         Some(warning)
     }
 
-    /// Takes the stamps of `capture`: each frame's under its track, and the
+    /// Takes the stamps of `capture`: the newest frame's of each track, and the
     /// capture's own under `state` when it holds a state. Observed at the
     /// capture's stamp. Otherwise behaves as [`observe`](DriftMonitor::observe).
     pub fn observe_capture(&mut self, capture: &Capture) -> Option<DriftWarning> {
         let frames = capture
             .frames()
             .iter()
+            .filter(|frame| !capture.is_past(frame))
             .map(|frame| (frame.track.as_str(), frame.capture_time_us));
         let state = capture
             .captured_state()
