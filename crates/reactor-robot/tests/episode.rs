@@ -38,8 +38,8 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    ActionRow, Actions, CommandError, EpisodeError, EpisodeMessage, EpisodeStart, Robot,
-    RobotConfig, RobotError,
+    ActionRow, Actions, CommandError, EpisodeEnd, EpisodeError, EpisodeMessage, EpisodeResult,
+    EpisodeStart, Robot, RobotConfig, RobotError,
 };
 use serde_json::{json, Value};
 
@@ -281,9 +281,11 @@ impl PeerTransport for PolicyTransport {
                     return Ok(());
                 }
                 episodes.running = false;
-                let aborted = data.get("result").and_then(Value::as_str) == Some("aborted");
-                let result = if aborted { "aborted" } else { "success" };
-                self.broadcast(ended(episodes.started, result));
+                // As the runtime does: an end that declares nothing is aborted.
+                let result = data.get("result").and_then(Value::as_str);
+                let mut end = ended(episodes.started, result.unwrap_or("aborted"));
+                end["data"]["detail"] = data.get("detail").cloned().unwrap_or(Value::Null);
+                self.broadcast(end);
                 if self.others_between.load(Ordering::SeqCst) {
                     episodes.started += 1;
                     self.broadcast(json!({"type": "episode_started", "data": {
@@ -460,7 +462,7 @@ async fn start_episode_sends_its_fields_and_returns_the_episode_the_model_announ
     }
 
     let ended = robot.end_episode(1, false).await.unwrap().unwrap();
-    assert_eq!((ended.id, ended.result.as_str()), (1, "success"));
+    assert_eq!((ended.id, ended.result.as_str()), (1, "aborted"));
     assert_eq!(robot.running_episode(), None);
 
     // An episode with nothing asked of it sends no field at all.
@@ -483,6 +485,38 @@ async fn end_episode_with_aborted_ends_it_as_aborted() {
             json!({"result": "aborted", "episode_id": episode.id as f64})
         )
     );
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_episode_with_says_how_the_episode_turned_out() {
+    let (robot, transport, _) = connected().await;
+    for (result, detail) in [
+        (EpisodeResult::Success, None),
+        (EpisodeResult::Failure, Some("dropped the cube")),
+    ] {
+        let episode = robot.start_episode(&EpisodeStart::new()).await.unwrap();
+        // The episode named is the argument's, whatever the end says.
+        let mut end = EpisodeEnd::new().with_result(result).with_episode(99);
+        let mut data = json!({"result": result.as_str(), "episode_id": episode.id as f64});
+        if let Some(detail) = detail {
+            end = end.with_detail(detail);
+            data["detail"] = json!(detail);
+        }
+        let ended = robot.end_episode_with(episode.id, end.clone()).await;
+        let ended = ended.unwrap().unwrap();
+        assert_eq!(ended.id, episode.id);
+        assert_eq!(ended.result, result.as_str());
+        assert_eq!(ended.detail.as_deref(), detail);
+        assert_eq!(
+            transport.commands().last().unwrap(),
+            &("end_episode".to_string(), data)
+        );
+        // It no longer runs: nothing is sent.
+        let sent = transport.commands().len();
+        assert_eq!(robot.end_episode_with(episode.id, end).await.unwrap(), None);
+        assert_eq!(transport.commands().len(), sent);
+    }
     robot.disconnect().await;
 }
 

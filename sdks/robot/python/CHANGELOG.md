@@ -11,6 +11,12 @@ experimental: before 1.0, a minor release may change its API.
 
 ### Added
 
+- `Robot.end_episode()` takes a `result` (`"success"`, `"failure"` or
+  `"aborted"`) and a `detail`, and `Episode.end()` does the same inside a `with`
+  block. Before, only an `Operator` could say how an episode turned out, and
+  every episode a robot ended was recorded as `aborted`, a simulator's successes
+  included. The native library adds `reactor_robot_end_episode_with`, and Rust
+  `Robot::end_episode_with`.
 - A capture of a stepped robot takes a camera's past frames, each under its own
   `capture_time_us`, so a simulator that played a chunk can send the frame of
   every row to a model with a history. A streamed robot refuses such a capture.

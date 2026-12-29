@@ -51,10 +51,10 @@ use reactor_core::reactor::ReactorDeps;
 use reactor_core::runtime::TokioPlatform;
 use reactor_core::state::ReactorStatus;
 use reactor_robot::{
-    ActionRow, Actions, CancelToken, Capture, CaptureError, Clock, ConnectionEvent, EpisodeError,
-    EpisodeStart, EpisodeStep, EpisodeSummary, ExecutedError, FutureError, Hold, Image, Mode,
-    PendingError, ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError, RowOutcome,
-    SendError, DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
+    ActionRow, Actions, CancelToken, Capture, CaptureError, Clock, ConnectionEvent, EpisodeEnd,
+    EpisodeError, EpisodeStart, EpisodeStep, EpisodeSummary, ExecutedError, FutureError, Hold,
+    Image, Mode, PendingError, ReconnectConfig, ResultsError, Robot, RobotConfig, RobotError,
+    RowOutcome, SendError, DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_RECONNECT,
 };
 
 use reactor_ffi_support::callbacks::{CallbackGate, Quiescence};
@@ -63,6 +63,8 @@ use reactor_ffi_support::http::ReqwestHttpClient;
 use reactor_ffi_support::peer::{self, ReactorWebRtcPeerTransport};
 use reactor_ffi_support::runtime::{runtime, spawn_tracked, TaskSet};
 use reactor_ffi_support::strings::c_string;
+
+use crate::operator::EndConfig;
 
 mod actions;
 mod episodes;
@@ -1394,6 +1396,9 @@ pub unsafe extern "C" fn reactor_robot_start_episode(
 /// End episode `episode_id` of `robot`, as aborted when `aborted` is not 0,
 /// if it still runs.
 ///
+/// Ended with `aborted` 0, it declares nothing, which the model records as
+/// aborted too; [`reactor_robot_end_episode_with`] says how it turned out.
+///
 /// Stores 1 in `*ended_out` when this call ended it, and 0 when it no longer
 /// ran: it already ended by the model's step limit, another client or a
 /// reset. Nothing is sent then, so an episode another client started since is
@@ -1426,6 +1431,56 @@ pub unsafe extern "C" fn reactor_robot_end_episode(
         }
         let ended = runtime()
             .block_on(robot.robot.end_episode(episode_id, aborted != 0))
+            .map_err(episode_failure)?;
+        *ended_out = c_int::from(ended.is_some());
+        Ok(())
+    })();
+    match result {
+        Ok(()) => REACTOR_ROBOT_OK,
+        Err(failure) => fail(error_out, failure),
+    }
+}
+
+/// End episode `episode_id` of `robot` with how it turned out.
+///
+/// `end_json` is null, recorded as aborted, or a JSON object with `result`
+/// (`success`, `failure` or `aborted`) and `detail` (a string), each optional.
+/// Otherwise as [`reactor_robot_end_episode`], `ended_out` included.
+///
+/// # Errors
+///
+/// As [`reactor_robot_end_episode`], and `REACTOR_ROBOT_INVALID_ARGUMENT` for
+/// an `end_json` that does not parse or has an unknown key.
+///
+/// # Safety
+///
+/// As [`reactor_robot_end_episode`]; `end_json` must be null or a
+/// NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn reactor_robot_end_episode_with(
+    robot: *mut ReactorRobot,
+    episode_id: u64,
+    end_json: *const c_char,
+    ended_out: *mut c_int,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let robot = robot.as_ref().ok_or_else(|| invalid("robot is null"))?;
+        if ended_out.is_null() {
+            return Err(invalid("ended_out is null"));
+        }
+        let end = if end_json.is_null() {
+            EpisodeEnd::new()
+        } else {
+            EndConfig::parse(required_str(end_json, "end_json")?).map_err(invalid)?
+        };
+        if end.episode_id.is_some() {
+            return Err(invalid(
+                "episode end is not valid: episode_id is an argument, not a field",
+            ));
+        }
+        let ended = runtime()
+            .block_on(robot.robot.end_episode_with(episode_id, end))
             .map_err(episode_failure)?;
         *ended_out = c_int::from(ended.is_some());
         Ok(())

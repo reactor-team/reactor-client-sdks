@@ -165,8 +165,13 @@ with robot.episode(task="pick the cube", seed=7, metadata={"scene": "a"}) as ep:
   the callback already has goes on. `robot.execute` stops at the row it reached
   as another episode starts. A model without episodes names none (`episode_id`
   is `None`), and its chunks are all handed on.
-- `robot.start_episode(...)` and `robot.end_episode(ep, aborted=...).result()` do
-  the same without a block.
+- `ep.end("success").result()` says how the attempt turned out: `"success"`,
+  `"failure"` or `"aborted"`, with an optional `detail` for a person to read. Use
+  it when the robot can tell by itself, as a simulator can; otherwise an operator
+  says it. An episode ended without a result is recorded as `aborted`, also when
+  the block ends normally.
+- `robot.start_episode(...)` and `robot.end_episode(ep, result, detail).result()`
+  do the same without a block.
 
 For an evaluation, `ep.run(max_steps)` runs an episode until it ends, and
 `run_episodes` runs a number of them in a row, with a hook before each to set
@@ -182,7 +187,7 @@ for r in results:
   operator declaring `success` or `failure`), or by the robot once it handed on
   `max_steps` chunks of it, which the model reports as `aborted`. `result`,
   `steps` and `duration_ms` are the model's.
-- `ep.run()`, `run_episodes()`, `end_episode()`, `ep.steps()` and `ep.record()`
+- `ep.run()`, `run_episodes()`, `ep.end()`, `ep.steps()` and `ep.record()`
   go over the network, so they return a `RobotFuture`: `await` it, or block on
   it with `result(timeout)`. They hold no lock of the robot while they wait, so
   `stop()`, `send()` and the other calls go on meanwhile, from any thread or a

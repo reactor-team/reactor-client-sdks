@@ -537,6 +537,14 @@ int reactor_robot_start_episode(ReactorRobot *robot, const char *start_json, uin
 int reactor_robot_end_episode(ReactorRobot *robot, uint64_t episode_id, int aborted, int *ended_out, char **error_out);
 
 /*
+ * End episode episode_id with how it turned out.  end_json is NULL, recorded
+ * as aborted, or a JSON object with result ("success", "failure" or
+ * "aborted") and detail (string), each optional; an unknown key is refused.
+ * Otherwise as reactor_robot_end_episode().
+ */
+int reactor_robot_end_episode_with(ReactorRobot *robot, uint64_t episode_id, const char *end_json, int *ended_out, char **error_out);
+
+/*
  * Prepare to run episode episode_id of robot until it ends, for at most
  * max_steps steps when it is 0 or more, or with no limit of the robot's own
  * when it is negative.  Nothing is sent until reactor_episode_run_wait().

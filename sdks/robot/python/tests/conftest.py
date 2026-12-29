@@ -256,6 +256,16 @@ class FakeRobotLib:
         ended_out._obj.value = int(ended)
         return _ffi.ROBOT_OK
 
+    def reactor_robot_end_episode_with(
+        self, robot, episode_id, end_json, ended_out, error_out
+    ) -> int:
+        """As `reactor_robot_end_episode`, noting what was declared in place of
+        the aborted flag."""
+        declared = json.loads(end_json)
+        status = self.reactor_robot_end_episode(robot, episode_id, 0, ended_out, error_out)
+        self.episode_calls[-1] = ("end", (_value(episode_id), declared))
+        return status
+
     def reactor_robot_episode_run(self, robot, episode_id, max_steps) -> int:
         assert _value(robot) == 42
         self._next += 1

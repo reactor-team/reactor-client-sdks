@@ -220,6 +220,34 @@ fn episodes_start_and_end_through_the_c_abi_and_a_chunk_of_another_is_dropped() 
             reactor_robot_end_episode(robot, 2, 0, ptr::null_mut(), ptr::null_mut()),
             REACTOR_ROBOT_INVALID_ARGUMENT
         );
+
+        // An end that says something the model does not know, or names an
+        // episode of its own, is refused before anything is sent.
+        let mut end_with = |end: *const c_char, ended: &mut c_int| {
+            reactor_robot_end_episode_with(robot, 2, end, ended, &mut error)
+        };
+        ended = -1;
+        for bad in [r#"{"result": "won"}"#, r#"{"episode_id": 2}"#, "[]"] {
+            let bad = CString::new(bad).unwrap();
+            assert_eq!(
+                end_with(bad.as_ptr(), &mut ended),
+                REACTOR_ROBOT_INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(ended, -1);
+        assert_eq!(transport.sent.lock().unwrap().len(), 3);
+        let won = CString::new(r#"{"result": "success", "detail": "in the bin"}"#).unwrap();
+        assert_eq!(end_with(won.as_ptr(), &mut ended), REACTOR_ROBOT_OK);
+        assert_eq!(ended, 1);
+        assert_eq!(
+            transport.sent.lock().unwrap().last().unwrap(),
+            &json!({"type": "end_episode", "data":
+                {"result": "success", "detail": "in the bin", "episode_id": 2.0}})
+        );
+        // Null declares nothing; the episode no longer runs, so nothing is sent.
+        assert_eq!(end_with(ptr::null(), &mut ended), REACTOR_ROBOT_OK);
+        assert_eq!(ended, 0);
+        assert_eq!(transport.sent.lock().unwrap().len(), 4);
         assert_eq!(reactor_robot_destroy(robot), 0);
     }
 }

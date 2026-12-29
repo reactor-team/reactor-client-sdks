@@ -3,7 +3,7 @@
 //!
 //! A robot policy runs its steps inside episodes. A client starts one with
 //! `start_episode`, which may name the task, a seed and metadata, and ends it
-//! with `end_episode`, which says whether the attempt was given up. The model
+//! with `end_episode`, which says how the attempt turned out. The model
 //! announces each boundary to every client, and numbers its episodes from 1
 //! in the session:
 //!
@@ -33,11 +33,15 @@
 //! and gets back how each turned out: its result, its steps and its
 //! duration ([`Robot::run_episodes`], [`EpisodeSummary`]).
 //!
-//! An operator follows the same boundaries ([`Operator::on_episode`]), and
-//! may start an episode and end the one running, with how it turned out
-//! ([`EpisodeEnd`]): the robot hears that end as it hears any other.
+//! Whoever ends an episode may declare how it turned out ([`EpisodeEnd`]): a
+//! robot with [`Robot::end_episode_with`], an operator with
+//! [`Operator::end_episode`]. The model records an end that declares nothing
+//! as `aborted`. An operator follows the same boundaries
+//! ([`Operator::on_episode`]).
 //!
+//! [`Operator::end_episode`]: crate::Operator::end_episode
 //! [`Operator::on_episode`]: crate::Operator::on_episode
+//! [`Robot::end_episode_with`]: crate::Robot::end_episode_with
 //! [`Robot::execute`]: crate::Robot::execute
 //! [`Robot::run_episode`]: crate::Robot::run_episode
 //! [`Robot::run_episodes`]: crate::Robot::run_episodes
@@ -734,8 +738,8 @@ pub(crate) async fn start(
     }
 }
 
-/// Ends episode `id` with `end_episode`, as `aborted` when it was given up,
-/// if it still runs, and returns how the model announced its end.
+/// Ends episode `id` with `end_episode`, declaring what `end` does of how it
+/// turned out, if it still runs, and returns how the model announced its end.
 ///
 /// `Ok(None)` when it no longer runs, as far as `tracker` or the model know:
 /// it already ended, by the policy's step limit, another client, or a reset.
@@ -752,16 +756,12 @@ pub(crate) async fn end(
     joined: Option<Joined>,
     tracker: &EpisodeTracker,
     id: u64,
-    aborted: bool,
+    end: EpisodeEnd,
 ) -> Result<Option<EpisodeEnded>, EpisodeError> {
     if !matches!(tracker.state(), EpisodeState::Running(running) if running == id) {
         return Ok(None);
     }
-    let mut end = EpisodeEnd::new().with_episode(id);
-    if aborted {
-        end = end.with_result(EpisodeResult::Aborted);
-    }
-    let data = end.data();
+    let data = end.with_episode(id).data();
     end_running(reactor, joined, tracker, data, Some(id)).await
 }
 
@@ -850,7 +850,7 @@ pub(crate) async fn run(
                     spawner: spawner.clone(),
                     armed: true,
                 };
-                let outcome = end(reactor, joined.clone(), tracker, id, false).await;
+                let outcome = end(reactor, joined.clone(), tracker, id, EpisodeEnd::new()).await;
                 if outcome.is_ok() {
                     // Ended, by this run or by someone else meanwhile.
                     close.armed = false;
@@ -917,7 +917,7 @@ impl Drop for EndOnDrop {
         let tracker = Arc::clone(&self.tracker);
         let joined = self.joined.clone();
         spawn(Box::pin(async move {
-            match end(&reactor, joined, &tracker, id, false).await {
+            match end(&reactor, joined, &tracker, id, EpisodeEnd::new()).await {
                 Ok(_) => log::info!("ended episode {id}, which its run left running"),
                 Err(error) => log::warn!("could not end episode {id} after its run: {error}"),
             }
