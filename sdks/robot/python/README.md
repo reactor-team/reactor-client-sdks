@@ -159,9 +159,12 @@ with robot.episode(task="pick the cube", seed=7, metadata={"scene": "a"}) as ep:
   limit, an operator, a reset) is left as it is, and the block's exception always
   propagates.
 - The actions callback never gets a chunk of an episode other than the one
-  running: one still on its way after its episode ended, or after the next one
-  started, is dropped. A model without episodes names none (`episode_id` is
-  `None`), and its chunks are all handed on.
+  running: one still on its way or waiting for `dispatch` after its episode
+  ended, or after the next one started, is dropped. The last chunk before the
+  model's own step limit may still run until the next episode starts. A chunk
+  the callback already has goes on. `robot.execute` stops at the row it reached
+  as another episode starts. A model without episodes names none (`episode_id`
+  is `None`), and its chunks are all handed on.
 - `robot.start_episode(...)` and `robot.end_episode(ep, aborted=...).result()` do
   the same without a block.
 

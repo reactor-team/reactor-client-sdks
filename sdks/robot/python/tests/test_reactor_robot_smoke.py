@@ -889,6 +889,190 @@ class TestEpisodes:
             robot.start_episode()
 
 
+def _started(episode_id: int) -> dict[str, Any]:
+    return {"type": "episode_started", "episode_id": episode_id, "metadata": {}}
+
+
+def _ended(episode_id: int, reason: str = "end_episode") -> dict[str, Any]:
+    return {
+        "type": "episode_ended",
+        "episode_id": episode_id,
+        "result": "aborted",
+        "reason": reason,
+        "detail": None,
+        "steps": 1,
+        "duration_ms": 1.0,
+    }
+
+
+class TestChunksLeftOver:
+    """A chunk that waited for its callback never runs once its episode is
+    over: it would move the robot for an attempt that is done."""
+
+    @pytest.fixture
+    def seen(self, robot: Robot) -> list[tuple[int, int | None]]:
+        seen: list[tuple[int, int | None]] = []
+        robot.on_actions(lambda a: seen.append((a.step, a.episode_id)), maxsize=None)
+        return seen
+
+    def test_a_chunk_left_waiting_does_not_run_in_the_next_episode(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        with robot.episode(task="pick the cup"):
+            lib.deliver(0, 1, [[0.0]], episode_id=1)
+        with robot.episode(task="open the drawer"):
+            lib.deliver(1, 2, [[0.0]], episode_id=2)
+            assert robot.dispatch() == 1
+        assert seen == [(1, 2)]
+        assert robot.dropped_actions == 0, "no newer chunk replaced it"
+
+    def test_no_chunk_runs_once_end_episode_finished(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        episode = robot.start_episode()
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        assert robot.end_episode(episode).result(5) is True
+        # On its way as the episode ended: queued after it.
+        lib.deliver(1, 2, [[0.0]], episode_id=1)
+        assert robot.dispatch() == 0
+        assert seen == []
+
+    def test_an_episode_another_client_ends_leaves_no_chunk_to_run(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        lib.boundary(_started(1))
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        lib.boundary(_ended(1))
+        assert robot.dispatch() == 0
+        lib.boundary(_started(2))
+        lib.deliver(1, 2, [[0.0]], episode_id=2)
+        assert robot.dispatch() == 1
+        assert seen == [(1, 2)]
+
+    def test_the_last_chunk_of_the_models_own_step_limit_runs_until_the_next_episode(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        # The model sends its last chunk and the end back to back.
+        lib.boundary(_started(1))
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        lib.boundary(_ended(1, "max_episode_steps"))
+        assert robot.dispatch() == 1
+        lib.deliver(1, 2, [[0.0]], episode_id=1)
+        lib.boundary(_started(2))
+        assert robot.dispatch() == 0
+        assert seen == [(0, 1)]
+
+    def test_chunks_of_a_model_without_episodes_always_run(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        lib.boundary(_started(1))
+        lib.deliver(0, 1, [[0.0]])
+        lib.boundary(_ended(1))
+        assert robot.dispatch() == 1
+        assert seen == [(0, None)]
+
+    def test_ending_an_episode_that_never_ran_holds_back_no_chunk(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        robot.start_episode()
+        assert robot.end_episode(9).result(5) is False
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        assert robot.dispatch() == 1
+
+    def test_dispatch_goes_on_waiting_past_a_chunk_left_over(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        lib.boundary(_started(1))
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        lib.boundary(_started(2))
+        timer = threading.Timer(0.05, lib.deliver, (1, 2, [[0.0]]), {"episode_id": 2})
+        timer.start()
+        assert robot.dispatch(timeout=5) == 1
+        timer.join()
+        assert seen == [(1, 2)]
+
+    def test_a_new_session_numbers_its_episodes_from_one_again(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        lib.boundary(_started(4))
+        lib.deliver(0, 1, [[0.0]], episode_id=4)
+        lib.boundary(_ended(4))
+        lib.connection(b"disconnected", 0, b"sess_1", None)
+        # Already running as the robot joined: it never hears it start.
+        lib.deliver(1, 2, [[0.0]], episode_id=1)
+        assert robot.dispatch() == 1
+        assert seen == [(1, 1)], "the one left over from before the loss never runs"
+
+    def test_a_chunk_from_before_a_loss_does_not_run_once_an_episode_starts(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        lib.boundary(_started(4))
+        lib.deliver(0, 1, [[0.0]], episode_id=4)
+        lib.connection(b"disconnected", 0, b"sess_1", None)
+        lib.boundary(_started(1))
+        lib.deliver(1, 2, [[0.0]], episode_id=1)
+        assert robot.dispatch() == 1
+        assert seen == [(1, 1)]
+
+    def test_an_episode_numbered_lower_is_one_of_a_new_session(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        # Its start heard before the loss was, on another thread.
+        lib.boundary(_started(4))
+        lib.boundary(_ended(4))
+        lib.boundary(_started(1))
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        assert robot.dispatch() == 1
+
+    def test_a_start_heard_late_does_not_bring_back_an_episode_that_is_over(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        robot.start_episode()
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        robot.start_episode()
+        # The library's thread is behind the two replies.
+        lib.boundary(_started(1))
+        assert robot.dispatch() == 0
+        lib.boundary(_started(2))
+        lib.deliver(1, 2, [[0.0]], episode_id=2)
+        assert robot.dispatch() == 1
+        assert seen == [(1, 2)]
+
+    def test_a_robot_closed_and_connected_again_starts_afresh(
+        self, lib: FakeRobotLib, robot: Robot, seen: list[tuple[int, int | None]]
+    ) -> None:
+        lib.boundary(_started(4))
+        lib.boundary(_ended(4))
+        robot.close()
+        robot.connect().result(5)
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        assert robot.dispatch() == 1
+
+    async def test_with_a_loop_a_chunk_left_waiting_does_not_run_either(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[int] = []
+        first, go_on, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def on_actions(actions: Actions) -> None:
+            seen.append(actions.step)
+            first.set()
+            await go_on.wait()
+            if actions.episode_id == 2:
+                done.set()
+
+        robot.on_actions(on_actions)
+        lib.boundary(_started(1))
+        lib.deliver(0, 1, [[0.0]], episode_id=1)
+        lib.deliver(1, 2, [[0.0]], episode_id=1)
+        await asyncio.wait_for(first.wait(), 1.0)
+        lib.boundary(_started(2))
+        lib.deliver(2, 3, [[0.0]], episode_id=2)
+        go_on.set()
+        await asyncio.wait_for(done.wait(), 1.0)
+        assert seen == [0, 2]
+
+
 class TestRunEpisodes:
     def test_run_episodes_sets_the_scene_before_each_and_returns_a_result_per_episode(
         self, robot: Robot, lib: FakeRobotLib

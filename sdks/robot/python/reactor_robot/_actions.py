@@ -7,6 +7,7 @@ import asyncio
 import collections
 import json
 import logging
+import math
 import threading
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
@@ -21,8 +22,8 @@ _log = logging.getLogger("reactor_robot")
 _Callback = Callable[[Any], Coroutine[Any, Any, None] | None]
 
 #: A callback waiting to run: the generation it was queued in, the callback,
-#: and what it is called with.
-_Call = tuple[int, _Callback, Any]
+#: what it is called with, and what says whether it may still run.
+_Call = tuple[int, _Callback, Any, Callable[[Any], bool]]
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,70 @@ class ActionRow:
         )
 
 
+class _EpisodeGate:
+    """Which chunks may still run, of those that waited for their callback in
+    one session: none of an episode that is over.
+
+    The library drops such a chunk as it arrives, but one may wait here long
+    after that, so it is asked about again right before it runs. A new session
+    numbers its episodes from 1 again, so it needs a new gate; `before` is the
+    old one, whose chunks run until the next boundary heard.
+    """
+
+    def __init__(self, before: _EpisodeGate | None = None) -> None:
+        self._lock = threading.Lock()
+        self._before = before
+        # The newest episode heard to start, and the newest that is over: no
+        # chunk of that one, nor of one before it, runs.
+        self._newest = 0
+        self._over = 0.0
+        # The last start the library's thread told of.
+        self._heard = 0
+
+    def admits(self, actions: Actions) -> bool:
+        """Whether `actions` may still run. Always, from a model that runs no
+        episodes."""
+        return actions.episode_id is None or actions.episode_id > self._over
+
+    def started(self, episode_id: int, *, reply: bool = False) -> None:
+        """Episode `episode_id` runs: every one before it is over. Told by the
+        library's thread, or by the `reply` to `start_episode`, which that
+        thread may be behind: a start it tells of late is over already."""
+        with self._lock:
+            self._close_before()
+            if not reply:
+                if episode_id < self._heard:
+                    # That thread tells of each start once, in order, so this
+                    # one is numbered from 1 again: a session whose loss of the
+                    # one before was not heard yet.
+                    self._newest = 0
+                    self._over = 0
+                self._heard = episode_id
+            self._newest = max(self._newest, episode_id)
+            self._over = max(self._over, episode_id - 1)
+
+    def ended(self, episode_id: int) -> None:
+        """Episode `episode_id` is over."""
+        with self._lock:
+            self._close_before()
+            self._over = max(self._over, episode_id)
+
+    def not_running(self, episode_id: int) -> None:
+        """Episode `episode_id` does not run, as the library knows: it is over
+        if it ever started."""
+        if episode_id <= self._newest:
+            self.ended(episode_id)
+
+    def _close_before(self) -> None:
+        if self._before is not None:
+            self._before._over = math.inf
+            self._before = None
+
+
+def _always(_argument: Any) -> bool:
+    return True
+
+
 class _Dispatcher:
     """Runs a client's callbacks once each, in the order their arguments
     arrived, one call at a time: on the event loop each callback was set
@@ -151,6 +216,8 @@ class _Dispatcher:
 
     Each queued call carries the generation it was queued in; `close` moves
     to the next and drops what waits, so nothing queued before it runs after.
+    A call may be queued with an `admits` too, asked right before it runs: once
+    it says no, the call is dropped.
 
     The calls waiting for `dispatch` are kept up to `maxsize` (None: no
     limit): one more drops the oldest, counted in `dropped`.
@@ -195,6 +262,7 @@ class _Dispatcher:
 
     def _trim(self) -> None:
         """Drop the oldest calls waiting beyond the bound; under `_ready`."""
+        self._waiting()
         while self._maxsize is not None and len(self._pending) > self._maxsize:
             self._pending.popleft()
             self._dropped += 1
@@ -204,28 +272,42 @@ class _Dispatcher:
         callback: _Callback,
         argument: Any,
         loop: asyncio.AbstractEventLoop | None,
+        admits: Callable[[Any], bool] = _always,
     ) -> None:
         """Queue `callback(argument)`: on `loop`, behind every call posted to
-        it before, or for `dispatch` without one. From any thread."""
+        it before, or for `dispatch` without one. From any thread. It is
+        dropped if `admits(argument)` is false once its turn comes."""
         generation = self._generation
         if loop is None:
             with self._ready:
-                self._pending.append((generation, callback, argument))
+                self._pending.append((generation, callback, argument, admits))
                 self._trim()
                 self._ready.notify()
             return
         try:
-            loop.call_soon_threadsafe(self._enqueue_on_loop, generation, callback, argument)
+            loop.call_soon_threadsafe(
+                self._enqueue_on_loop, (generation, callback, argument, admits)
+            )
         except RuntimeError:
             _log.debug(self._late)
+
+    def _waiting(self) -> bool:
+        """Whether a call waits for `dispatch`, once the oldest ones that may
+        not run any more are dropped; under `_ready`."""
+        while self._pending:
+            _, _, argument, admits = self._pending[0]
+            if admits(argument):
+                return True
+            self._pending.popleft()
+        return False
 
     def _take(self, timeout: float | None) -> _Call | None:
         """The oldest call waiting for `dispatch`, waiting up to `timeout`
         seconds (None: for ever) for one; None when none came."""
         with self._ready:
-            if not self._pending and timeout != 0:
-                self._ready.wait_for(lambda: bool(self._pending), timeout)
-            return self._pending.popleft() if self._pending else None
+            if timeout != 0:
+                self._ready.wait_for(self._waiting, timeout)
+            return self._pending.popleft() if self._waiting() else None
 
     def dispatch(self, timeout: float | None = 0.0) -> int:
         """Run the calls waiting for a thread, on this one: wait up to
@@ -236,7 +318,7 @@ class _Dispatcher:
             ran = 0
             item = self._take(timeout)
             while item is not None:
-                generation, callback, argument = item
+                generation, callback, argument, _ = item
                 if generation == self._generation:
                     try:
                         result = callback(argument)
@@ -256,19 +338,19 @@ class _Dispatcher:
         with self._ready:
             self._pending.clear()
 
-    def _enqueue_on_loop(self, generation: int, callback: _Callback, argument: Any) -> None:
+    def _enqueue_on_loop(self, call: _Call) -> None:
         """On the loop: queue the call for the one task that runs callbacks
         there, so an `async def` callback finishes before the next one starts."""
-        if generation != self._generation:
+        if call[0] != self._generation:
             return
-        self._on_loop.append((generation, callback, argument))
+        self._on_loop.append(call)
         if self._drain is None or self._drain.done():
             self._drain = asyncio.get_running_loop().create_task(self._drain_on_loop())
 
     async def _drain_on_loop(self) -> None:
         while self._on_loop:
-            generation, callback, argument = self._on_loop.popleft()
-            if generation != self._generation:
+            generation, callback, argument, admits = self._on_loop.popleft()
+            if generation != self._generation or not admits(argument):
                 continue
             try:
                 result = callback(argument)
