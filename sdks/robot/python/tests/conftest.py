@@ -13,6 +13,7 @@ import ctypes
 import json
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -89,6 +90,13 @@ class FakeRobotLib:
         self.executed_status = _ffi.ROBOT_OK
         self.executed_step = 7
         self.executed_rows: list[int] = []
+        # The halts and resumes, in order: ("halt", detail, timeout_ms) or
+        # ("resume",); `halted` as the library has it. `quiet` is what a halt
+        # answers for each timeout; `before_resume` runs inside a resume.
+        self.halts: list[tuple[Any, ...]] = []
+        self.halted = False
+        self.quiet: Callable[[int], bool] = lambda timeout_ms: True
+        self.before_resume: Callable[[], object] | None = None
         self._next = 100
         self._strings: list[Any] = []
 
@@ -191,6 +199,28 @@ class FakeRobotLib:
         assert _value(robot) == 42 and callback is not None
         self.execute_callback = callback
         self.execute_calls += 1
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_halt(self, robot, detail, timeout_ms, quiet_out) -> int:
+        assert _value(robot) == 42
+        timeout_ms = _value(timeout_ms)
+        self.halts.append(("halt", detail, timeout_ms))
+        self.halted = True
+        if quiet_out is not None:
+            quiet_out._obj.value = 1 if self.quiet(timeout_ms) else 0
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_resume(self, robot) -> int:
+        assert _value(robot) == 42
+        if self.before_resume is not None:
+            self.before_resume()
+        self.halts.append(("resume",))
+        self.halted = False
+        return _ffi.ROBOT_OK
+
+    def reactor_robot_halted(self, robot, halted_out) -> int:
+        assert _value(robot) == 42
+        halted_out._obj.value = 1 if self.halted else 0
         return _ffi.ROBOT_OK
 
     def reactor_robot_executed(self, robot, rows, step_out, error_out) -> int:

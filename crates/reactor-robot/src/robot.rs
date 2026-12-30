@@ -716,6 +716,9 @@ impl Robot {
 
     /// Stops the run [`Robot::start`] started, if one runs, without waiting
     /// for it: no tick fires after the one in flight.
+    ///
+    /// It stops the captures, not the robot: the chunks already received or
+    /// on their way still play. [`Robot::halt`] stops those.
     pub fn stop(&self) {
         if let Some(run) = self.run.lock().unwrap().as_ref() {
             run.stop();
@@ -800,7 +803,8 @@ impl Robot {
     /// The callback returns what became of the row: nothing, or
     /// [`RowOutcome::Played`], when the robot played it;
     /// [`RowOutcome::Failed`] when it did not, which counts the row as
-    /// failed, not played. Playback goes on with the next row either way.
+    /// failed, not played. Playback goes on with the next row either way; a
+    /// callback that must play no other calls [`Robot::halt`].
     ///
     /// Once every row of a chunk was reached, the robot reports to the model
     /// how many of them played, with `executed {step, rows}`, unless
@@ -814,7 +818,8 @@ impl Robot {
     /// connections; what was queued is dropped at [`Robot::disconnect`] and
     /// whenever the session stops being ready, and the next connection's
     /// steps start afresh. What was queued of one episode is dropped as
-    /// another starts, too; as an episode ends, its last chunk plays on.
+    /// another starts, too; as an episode ends, its last chunk plays on unless
+    /// [`Robot::halt`] stops it.
     pub fn execute<R>(&self, callback: impl Fn(ActionRow) -> R + Send + Sync + 'static)
     where
         R: Into<RowOutcome>,
@@ -829,6 +834,11 @@ impl Robot {
         // actions thread can reach it, so a chunk that arrives while this runs
         // has its due rows handed on and reported.
         let executor = Arc::new(Executor::start(self.clock, callback));
+        // Under the slot's lock, as `halt` is: a halt from before the first
+        // callback holds for it too.
+        if self.holds.is_halted() {
+            executor.halt();
+        }
         if self.config.auto_executed {
             let (peer, joined) = (self.peer.clone(), Arc::clone(&self.joined));
             executor.on_done(Arc::new(move |report| {
@@ -904,6 +914,57 @@ impl Robot {
         Ok(report)
     }
 
+    /// Halts playback: drops the rows not played yet, and plays no chunk until
+    /// [`Robot::resume`], across episodes and reconnects. The robot stays
+    /// connected, and [`Robot::on_actions`] still gets its chunks: a robot that
+    /// plays them from there has to ask [`Robot::halted`] itself.
+    ///
+    /// A row the callback of [`Robot::execute`] already has goes on, and may
+    /// reach the robot after this. `timeout` waits for it, for as long as it
+    /// takes with `None`; a zero one never waits. Returns whether no row is
+    /// with the callback any more. Called from the callback itself, it never
+    /// waits, and returns false.
+    ///
+    /// [`Robot::on_hold`] hears [`HoldReason::Halted`](crate::HoldReason::Halted)
+    /// with `detail`. It is no emergency stop: it stops what the SDK plays,
+    /// not the robot's motors.
+    pub fn halt(&self, detail: Option<String>, timeout: Option<Duration>) -> bool {
+        // Out of the slot's lock before the wait, so nothing waits behind it.
+        let executor = {
+            let slot = self.executor.lock().unwrap();
+            // The rows first: the hold is only the news of it.
+            if let Some(executor) = slot.as_ref() {
+                executor.halt();
+            }
+            self.holds.halt(detail);
+            slot.clone()
+        };
+        executor.is_none_or(|executor| executor.wait_quiet(timeout))
+    }
+
+    /// Ends the halt [`Robot::halt`] began: the robot moves again with the
+    /// first chunk computed from a capture taken after this call. The model
+    /// hears now how many rows of the newest chunk played. Returns false when
+    /// playback was not halted.
+    pub fn resume(&self) -> bool {
+        let slot = self.executor.lock().unwrap();
+        let resumed = self.holds.is_halted();
+        // One time for both, so the chunk that plays is the one that ends the
+        // hold.
+        let now_us = self.clock.now_us();
+        self.holds.resume(now_us);
+        if let Some(executor) = slot.as_ref() {
+            executor.resume(now_us);
+        }
+        resumed
+    }
+
+    /// Whether playback is halted, between [`Robot::halt`] and
+    /// [`Robot::resume`].
+    pub fn halted(&self) -> bool {
+        self.holds.is_halted()
+    }
+
     /// What [`Robot::execute`] played so far, or `None` before it was set.
     pub fn playback_stats(&self) -> Option<PlaybackStats> {
         self.executor
@@ -919,12 +980,17 @@ impl Robot {
     /// A hold starts when the robot is left without fresh actions: no chunk
     /// within [`RobotConfig::action_timeout_ms`] (`no_actions`), a step the
     /// policy failed (`actions_failed`), the session no longer ready
-    /// (`disconnected`), the running episode's end (`episode_ended`), or an
-    /// operator turning the policy off (`policy_disabled`). The callback is
+    /// (`disconnected`), the running episode's end (`episode_ended`), an
+    /// operator turning the policy off (`policy_disabled`), or
+    /// [`Robot::halt`] (`halted`). The callback is
     /// called once per hold, with the reason it started for; nothing else
-    /// that happens while the robot holds calls it again. The hold ends at
-    /// the next chunk the robot hands on, and the next reason after that
-    /// starts a new one ([`hold`](crate::hold)).
+    /// that happens while the robot holds calls it again, but a halt. The
+    /// hold ends at the next chunk the robot hands on, and the next reason
+    /// after that starts a new one ([`hold`](crate::hold)).
+    ///
+    /// Of these, only `halted` and `disconnected` stop the rows of the chunk
+    /// playing. A callback that must have the robot to itself calls
+    /// [`Robot::halt`] first.
     ///
     /// The callback runs on one thread of the SDK, never the caller's nor
     /// the one [`Robot::on_actions`] runs on, one call at a time, in the

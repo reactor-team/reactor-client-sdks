@@ -54,14 +54,15 @@ pub use reactor_robot_ffi::{
     reactor_robot_connect_wait, reactor_robot_destroy, reactor_robot_end_episode,
     reactor_robot_end_episode_with, reactor_robot_episode_record, reactor_robot_episode_run,
     reactor_robot_episode_steps, reactor_robot_execute, reactor_robot_free_string,
-    reactor_robot_media_received, reactor_robot_on_actions, reactor_robot_on_connection,
-    reactor_robot_on_episode, reactor_robot_on_hold, reactor_robot_run_stats,
-    reactor_robot_run_wait, reactor_robot_send, reactor_robot_send_pending,
-    reactor_robot_session_id, reactor_robot_set, reactor_robot_set_begin, reactor_robot_set_cancel,
-    reactor_robot_set_free, reactor_robot_set_wait, reactor_robot_start,
-    reactor_robot_start_episode, reactor_robot_state, reactor_robot_stop, ReactorEpisodeRun,
-    ReactorPendingOutcome, ReactorRobot, ReactorRobotActionRow, ReactorRobotActions,
-    ReactorRobotConnect, ReactorRobotConnectionEvent, ReactorRobotFrame, ReactorRobotHold,
+    reactor_robot_halt, reactor_robot_halted, reactor_robot_media_received,
+    reactor_robot_on_actions, reactor_robot_on_connection, reactor_robot_on_episode,
+    reactor_robot_on_hold, reactor_robot_resume, reactor_robot_run_stats, reactor_robot_run_wait,
+    reactor_robot_send, reactor_robot_send_pending, reactor_robot_session_id, reactor_robot_set,
+    reactor_robot_set_begin, reactor_robot_set_cancel, reactor_robot_set_free,
+    reactor_robot_set_wait, reactor_robot_start, reactor_robot_start_episode, reactor_robot_state,
+    reactor_robot_stop, ReactorEpisodeRun, ReactorPendingOutcome, ReactorRobot,
+    ReactorRobotActionRow, ReactorRobotActions, ReactorRobotConnect, ReactorRobotConnectionEvent,
+    ReactorRobotFrame, ReactorRobotHold,
 };
 pub use serde_json::{json, Value};
 

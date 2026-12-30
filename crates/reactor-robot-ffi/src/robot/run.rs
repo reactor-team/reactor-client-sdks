@@ -396,6 +396,9 @@ pub unsafe extern "C" fn reactor_robot_start(
 /// Stop the robot's loop, if it runs, without waiting: no tick fires after
 /// the one in flight. Stopping a loop that is not running does nothing.
 ///
+/// It stops the captures, not the robot: the chunks received or on their way
+/// still play until [`reactor_robot_halt`](super::reactor_robot_halt).
+///
 /// # Errors
 ///
 /// `REACTOR_ROBOT_INVALID_ARGUMENT` for a null `robot`.

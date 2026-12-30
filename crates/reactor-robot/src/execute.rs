@@ -31,6 +31,11 @@
 //! and the rows played, not those received. A chunk replaced or cleared
 //! before its end makes no report.
 //!
+//! Playback can be halted ([`Playback::halt`]): the rows not reached yet are
+//! dropped, and no chunk plays until [`Playback::resume`], then only one
+//! computed from a capture taken since. The newest chunk dropped is reported
+//! at the resume, so a model that waits for the report steps again.
+//!
 //! [`Playback`] holds these rules and nothing else: it is told the time,
 //! and says which row to play or until when to wait. [`Executor`] plays it
 //! on the robot's clock, on a thread of its own, hands each row to a
@@ -41,11 +46,12 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::actions::Actions;
 use crate::clock::Clock;
 use crate::executed::ExecutedReport;
+use crate::halt::Halt;
 
 /// When row `row` of `actions` is due, in microseconds on the robot's clock:
 /// `capture_time_us + row * dt_ms`, rounded to the microsecond.
@@ -97,6 +103,9 @@ pub enum Offer {
         /// The newest step offered.
         newest_step: u64,
     },
+    /// The chunk was dropped: playback is halted, or the chunk answers a
+    /// capture taken before [`Playback::resume`].
+    Refused,
 }
 
 /// What a [`Playback`] says to do at a given time.
@@ -128,8 +137,11 @@ pub struct PlaybackStats {
     pub replaced: u64,
     /// Chunks dropped whole because their step was not after the newest.
     pub stale: u64,
-    /// Rows dropped unplayed by [`Playback::clear`].
+    /// Rows dropped unplayed by [`Playback::clear`] or [`Playback::halt`].
     pub cleared: u64,
+    /// Chunks dropped whole because playback was halted, or because they
+    /// answer a capture taken before [`Playback::resume`].
+    pub refused: u64,
 }
 
 /// The playback contract, on a time it is told: which row of the newest
@@ -147,6 +159,10 @@ pub struct Playback {
     /// The report of the newest chunk done, until it is taken.
     done: Option<ExecutedReport>,
     newest_step: Option<u64>,
+    halt: Halt,
+    /// While halted, the report of the newest chunk the halt dropped, made
+    /// at the resume.
+    withheld: Option<ExecutedReport>,
     stats: PlaybackStats,
 }
 
@@ -158,11 +174,28 @@ impl Playback {
 
     /// Offers a chunk: queued in place of the one playing when its step is
     /// after every step offered before, dropped otherwise.
+    ///
+    /// Dropped too while playback is halted, and after [`Playback::resume`]
+    /// until a chunk comes whose capture was taken since.
     pub fn offer(&mut self, actions: impl Into<Arc<Actions>>) -> Offer {
         let actions = actions.into();
         if let Some(newest_step) = self.newest_step.filter(|&newest| actions.step <= newest) {
             self.stats.stale += 1;
             return Offer::Stale { newest_step };
+        }
+        if !self.halt.admits(&actions) {
+            self.stats.refused += 1;
+            self.newest_step = Some(actions.step);
+            let report = Some(ExecutedReport {
+                step: actions.step,
+                rows: 0,
+            });
+            if self.halt.is_halted() {
+                self.withheld = report;
+            } else {
+                self.done = report;
+            }
+            return Offer::Refused;
         }
         let replaced = self.queued();
         self.stats.replaced += replaced as u64;
@@ -226,8 +259,9 @@ impl Playback {
     /// [`PlaybackStats::played`], and left out of its chunk's report.
     ///
     /// The stats count it as failed whatever happened since; its chunk's
-    /// report leaves it out only while that chunk still plays and no other
-    /// row was handed on, as a newer chunk or a later row has its own report.
+    /// report leaves it out while that chunk still plays and no other row was
+    /// handed on, as a newer chunk or a later row has its own report, and
+    /// after a halt, until the report is taken.
     pub fn fail(&mut self, row: &ActionRow) {
         if self.stats.played > 0 {
             self.stats.played -= 1;
@@ -240,6 +274,12 @@ impl Playback {
         if playing && self.cursor == row.index + 1 && self.played_rows > 0 {
             self.played_rows -= 1;
         }
+        // Halted, and maybe resumed, while the row was being played.
+        for report in [&mut self.withheld, &mut self.done].into_iter().flatten() {
+            if report.step == row.step() && report.rows > 0 {
+                report.rows -= 1;
+            }
+        }
     }
 
     /// Drops the chunk playing, and forgets the steps seen, so the first
@@ -247,7 +287,8 @@ impl Playback {
     /// whose steps count from 0 again.
     ///
     /// The chunk playing makes no report, and the report of one done but not
-    /// taken yet is dropped.
+    /// taken yet is dropped. A halt goes on: only [`Playback::resume`] ends
+    /// it.
     ///
     /// Returns the rows dropped unplayed, counted in
     /// [`PlaybackStats::cleared`].
@@ -258,6 +299,7 @@ impl Playback {
         self.cursor = 0;
         self.played_rows = 0;
         self.done = None;
+        self.withheld = None;
         self.newest_step = None;
         cleared
     }
@@ -275,6 +317,45 @@ impl Playback {
         self.cursor = 0;
         self.played_rows = 0;
         dropped
+    }
+
+    /// Halts playback: drops the chunk playing, and every chunk offered until
+    /// [`Playback::resume`]. Unlike [`Playback::clear`], it remembers the
+    /// steps seen.
+    ///
+    /// Returns the rows dropped unplayed, counted in
+    /// [`PlaybackStats::cleared`].
+    pub fn halt(&mut self) -> usize {
+        self.halt.halt();
+        let dropped = self.queued();
+        self.stats.cleared += dropped as u64;
+        if let Some(actions) = self.current.take() {
+            self.withheld = Some(ExecutedReport {
+                step: actions.step,
+                rows: self.played_rows,
+            });
+        }
+        self.cursor = 0;
+        self.played_rows = 0;
+        dropped
+    }
+
+    /// Ends the halt: the next chunk whose capture was taken at `now_us` or
+    /// later plays. The newest chunk the halt dropped is done now
+    /// ([`Playback::take_done`]). Returns false when playback was not halted.
+    pub fn resume(&mut self, now_us: i64) -> bool {
+        if !self.halt.resume(now_us) {
+            return false;
+        }
+        if let Some(report) = self.withheld.take() {
+            self.done = Some(report);
+        }
+        true
+    }
+
+    /// Whether playback is halted.
+    pub fn is_halted(&self) -> bool {
+        self.halt.is_halted()
     }
 
     /// The rows of the chunk playing not reached yet, late or not.
@@ -341,6 +422,9 @@ pub type OvertakenCheck = Arc<dyn Fn(&Actions) -> bool + Send + Sync + 'static>;
 /// same thread, after the last row's call returned and before any row of
 /// the next chunk.
 ///
+/// [`Executor::halt`] stops it without ending it: no row is handed on until
+/// [`Executor::resume`].
+///
 /// The thread stops when the executor is dropped, within the call in
 /// flight.
 pub struct Executor {
@@ -352,6 +436,8 @@ pub struct Executor {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// Notified each time a row's callback returned.
+    returned: Condvar,
 }
 
 struct State {
@@ -359,6 +445,8 @@ struct State {
     callback: RowCallback,
     on_done: Option<DoneCallback>,
     overtaken: Option<OvertakenCheck>,
+    /// Whether a row is with the callback now.
+    playing: bool,
     stopped: bool,
 }
 
@@ -377,9 +465,11 @@ impl Executor {
                 callback,
                 on_done: None,
                 overtaken: None,
+                playing: false,
                 stopped: false,
             }),
             wake: Condvar::new(),
+            returned: Condvar::new(),
         });
         let playing = Arc::clone(&shared);
         let thread = thread::Builder::new()
@@ -416,7 +506,8 @@ impl Executor {
     /// Offers a chunk to the playback, as [`Playback::offer`].
     pub fn offer(&self, actions: impl Into<Arc<Actions>>) -> Offer {
         let offer = self.shared.state.lock().unwrap().playback.offer(actions);
-        if let Offer::Queued { .. } = offer {
+        // A refused chunk plays no row, but may leave a report to make.
+        if !matches!(offer, Offer::Stale { .. }) {
             self.shared.wake.notify_all();
         }
         offer
@@ -427,6 +518,47 @@ impl Executor {
         let cleared = self.shared.state.lock().unwrap().playback.clear();
         self.shared.wake.notify_all();
         cleared
+    }
+
+    /// Halts the playback, as [`Playback::halt`]. A row the callback already
+    /// has goes on; [`Executor::wait_quiet`] waits for it.
+    pub fn halt(&self) -> usize {
+        let dropped = self.shared.state.lock().unwrap().playback.halt();
+        self.shared.wake.notify_all();
+        dropped
+    }
+
+    /// Ends the halt at `now_us` on the robot's clock, as
+    /// [`Playback::resume`].
+    pub fn resume(&self, now_us: i64) -> bool {
+        let resumed = self.shared.state.lock().unwrap().playback.resume(now_us);
+        self.shared.wake.notify_all();
+        resumed
+    }
+
+    /// Waits until no row is with the callback, for at most `timeout`, or for
+    /// as long as it takes with `None`; returns whether none is. False at once
+    /// when called from the callback itself.
+    pub fn wait_quiet(&self, timeout: Option<Duration>) -> bool {
+        let mut state = self.shared.state.lock().unwrap();
+        if thread::current().id() == self.thread_id {
+            return !state.playing;
+        }
+        // A timeout too far to reach is as none.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        while state.playing {
+            state = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    self.shared.returned.wait_timeout(state, left).unwrap().0
+                }
+                None => self.shared.returned.wait(state).unwrap(),
+            };
+        }
+        true
     }
 
     /// What the playback did so far.
@@ -466,6 +598,7 @@ fn play(shared: &Shared, clock: Clock) {
         match state.playback.next(now_us) {
             Next::Play(row) => {
                 let callback = Arc::clone(&state.callback);
+                state.playing = true;
                 drop(state);
                 let (step, index) = (row.step(), row.index);
                 let handed = row.clone();
@@ -483,6 +616,8 @@ fn play(shared: &Shared, clock: Clock) {
                     }
                 };
                 state = shared.state.lock().unwrap();
+                state.playing = false;
+                shared.returned.notify_all();
                 if !played {
                     state.playback.fail(&row);
                 }

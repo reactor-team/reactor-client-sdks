@@ -373,3 +373,197 @@ fn a_chunk_offered_as_soon_as_the_executor_starts_has_its_due_row_handed_on() {
     assert_eq!(*played.lock().unwrap(), [0]);
     assert_eq!(executor.stats().played, 1);
 }
+
+#[test]
+fn a_halt_drops_the_rows_left_and_refuses_every_chunk_until_the_resume() {
+    let mut playback = Playback::new();
+    let mut clock = FakeClock::at(1_000_000);
+    playback.offer(chunk(4, 1_000_000, 5, 20.0));
+    assert_eq!(clock.play(&mut playback).unwrap().index, 0);
+
+    assert_eq!(playback.halt(), 4);
+    assert!(playback.is_halted());
+    clock.advance_ms(20);
+    assert_eq!(playback.next(clock.now_us), Next::Idle);
+    assert_eq!(playback.queued(), 0);
+    // A newer chunk, one of a fresh capture too, plays no row either.
+    assert_eq!(
+        playback.offer(chunk(5, clock.now_us, 5, 20.0)),
+        Offer::Refused
+    );
+    assert_eq!(playback.next(clock.now_us), Next::Idle);
+    // Halting again changes nothing.
+    assert_eq!(playback.halt(), 0);
+    assert_eq!(
+        playback.stats(),
+        PlaybackStats {
+            chunks: 1,
+            played: 1,
+            cleared: 4,
+            refused: 1,
+            ..PlaybackStats::default()
+        }
+    );
+}
+
+#[test]
+fn after_the_resume_only_a_chunk_of_a_capture_taken_since_plays() {
+    let mut playback = Playback::new();
+    let mut clock = FakeClock::at(1_000_000);
+    assert!(!playback.resume(clock.now_us), "it was not halted");
+    playback.offer(chunk(4, 1_000_000, 50, 20.0));
+    playback.halt();
+    clock.advance_ms(100);
+    assert!(playback.resume(clock.now_us));
+    assert!(!playback.is_halted());
+
+    // What the halt dropped does not come back, though its rows are due.
+    assert_eq!(playback.next(clock.now_us), Next::Idle);
+    assert_eq!(
+        playback.offer(chunk(4, clock.now_us, 5, 20.0)),
+        Offer::Stale { newest_step: 4 }
+    );
+    // On its way since before the resume: the robot may have been moved.
+    clock.advance_ms(30);
+    assert_eq!(
+        playback.offer(chunk(5, clock.now_us - 30_001, 50, 20.0)),
+        Offer::Refused
+    );
+    assert_eq!(playback.next(clock.now_us), Next::Idle);
+    // The capture of the very time of the resume is since the resume.
+    assert_eq!(
+        playback.offer(chunk(6, clock.now_us - 30_000, 5, 20.0)),
+        Offer::Queued { replaced: 0 }
+    );
+    assert_eq!(clock.play(&mut playback).unwrap().step(), 6);
+    // From then on the step alone decides, as before the halt.
+    assert_eq!(
+        playback.offer(chunk(7, clock.now_us - 40_000, 5, 20.0)),
+        Offer::Queued { replaced: 3 }
+    );
+    assert_eq!(playback.stats().refused, 1);
+}
+
+#[test]
+fn a_cleared_playback_stays_halted() {
+    let mut playback = Playback::new();
+    playback.offer(chunk(4, 0, 5, 20.0));
+    playback.halt();
+    // The session is lost, and another starts: its steps count from 0.
+    playback.clear();
+    assert!(playback.is_halted());
+    assert_eq!(playback.offer(chunk(0, 0, 5, 20.0)), Offer::Refused);
+    playback.clear();
+    assert!(playback.resume(1_000));
+    assert_eq!(playback.take_done(), None, "the step is of a session gone");
+    assert_eq!(playback.offer(chunk(0, 999, 5, 20.0)), Offer::Refused);
+    assert_eq!(
+        playback.offer(chunk(1, 1_000, 5, 20.0)),
+        Offer::Queued { replaced: 0 }
+    );
+}
+
+/// The `(step, index)` of each row played.
+type Rows = Arc<Mutex<Vec<(u64, usize)>>>;
+
+/// An executor whose callback records each row.
+fn recording(clock: Clock) -> (Executor, Rows) {
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&rows);
+    let executor = Executor::start(
+        clock,
+        Arc::new(move |row: ActionRow| {
+            seen.lock().unwrap().push((row.step(), row.index));
+            RowOutcome::Played
+        }),
+    );
+    (executor, rows)
+}
+
+#[test]
+fn no_row_reaches_the_callback_once_a_halted_executor_is_quiet() {
+    let clock = Clock::new();
+    let (executor, rows) = recording(clock);
+    // Rows 1 ms apart for 10 s: some are always due.
+    executor.offer(chunk(0, clock.now_us(), 10_000, 1.0));
+    wait_for("some rows", || rows.lock().unwrap().len() > 5);
+
+    assert!(executor.halt() > 0);
+    assert!(executor.wait_quiet(None));
+    let played = rows.lock().unwrap().len();
+    executor.offer(chunk(1, clock.now_us(), 10_000, 1.0));
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(rows.lock().unwrap().len(), played);
+
+    let resumed_us = clock.now_us();
+    assert!(executor.resume(resumed_us));
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(rows.lock().unwrap().len(), played, "nothing comes back");
+    executor.offer(chunk(2, clock.now_us(), 10_000, 1.0));
+    wait_for("the rows after the resume", || {
+        rows.lock().unwrap().len() > played
+    });
+    assert_eq!(rows.lock().unwrap()[played].0, 2);
+}
+
+#[test]
+fn waiting_for_quiet_lasts_as_long_as_the_row_in_flight_or_the_timeout() {
+    let clock = Clock::new();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let executor = Arc::new(Executor::start(
+        clock,
+        Arc::new(move |_| {
+            started_tx.send(()).unwrap();
+            let _ = released.lock().unwrap().recv();
+            RowOutcome::Played
+        }),
+    ));
+    assert!(executor.wait_quiet(Some(Duration::ZERO)), "nothing plays");
+    executor.offer(chunk(0, clock.now_us(), 10_000, 1.0));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    executor.halt();
+    assert!(!executor.wait_quiet(Some(Duration::ZERO)));
+    let asked = Instant::now();
+    assert!(!executor.wait_quiet(Some(Duration::from_millis(30))));
+    assert!(asked.elapsed() >= Duration::from_millis(30));
+
+    let waiting = Arc::clone(&executor);
+    let waited = thread::spawn(move || waiting.wait_quiet(Some(Duration::from_secs(5))));
+    release.send(()).unwrap();
+    assert!(waited.join().unwrap());
+    // The row in flight was the last.
+    assert!(started.recv_timeout(Duration::from_millis(30)).is_err());
+}
+
+#[test]
+fn a_callback_that_halts_from_its_row_plays_no_other_and_never_waits_for_itself() {
+    let clock = Clock::new();
+    let slot: Arc<Mutex<Option<Arc<Executor>>>> = Arc::default();
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let (halting, seen) = (Arc::clone(&slot), Arc::clone(&rows));
+    let executor = Arc::new(Executor::start(
+        clock,
+        Arc::new(move |row: ActionRow| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(row.index);
+            if seen.len() < 3 {
+                return RowOutcome::Played;
+            }
+            let executor = halting.lock().unwrap().clone().unwrap();
+            executor.halt();
+            assert!(!executor.wait_quiet(None), "its own row is in flight");
+            RowOutcome::Failed
+        }),
+    ));
+    *slot.lock().unwrap() = Some(Arc::clone(&executor));
+    executor.offer(chunk(0, clock.now_us(), 10_000, 1.0));
+    wait_for("the third row", || rows.lock().unwrap().len() == 3);
+    assert!(executor.wait_quiet(Some(Duration::from_secs(5))));
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(rows.lock().unwrap().len(), 3);
+    assert_eq!(executor.stats().failed, 1);
+    slot.lock().unwrap().take();
+}
