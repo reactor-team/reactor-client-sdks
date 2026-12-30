@@ -462,6 +462,52 @@ class TestPlaybackHoldsAndConnection:
         assert lib.play(4, 0, [0.0]) == _ffi.ROW_PLAYED
         assert lib.play(4, 1, [0.0]) != _ffi.ROW_PLAYED
 
+    def test_a_row_that_raised_halts_only_when_asked_to(
+        self, lib: FakeRobotLib, robot: Robot, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def play(row: ActionRow) -> None:
+            raise ValueError("joint 3 is out of range")
+
+        robot.execute(play)
+        assert lib.play(0, 0, [0.0]) != _ffi.ROW_PLAYED
+        assert not robot.halted and lib.halts == []
+
+        robot.execute(on_error="halt")(play)
+        assert lib.play(0, 1, [0.0]) != _ffi.ROW_PLAYED
+        assert robot.halted
+        detail = b"the execute callback raised ValueError: joint 3 is out of range"
+        assert lib.halts == [("halt", detail, 0)], "it never waits for its own row"
+        assert caplog.text.count("joint 3 is out of range") >= 2
+
+    @pytest.mark.parametrize("error", [SystemExit(1), KeyboardInterrupt()])
+    def test_a_row_that_exits_is_not_played_either(
+        self, lib: FakeRobotLib, robot: Robot, error: BaseException
+    ) -> None:
+        def play(row: ActionRow) -> None:
+            raise error
+
+        robot.execute(play, on_error="halt")
+        assert lib.play(0, 0, [0.0]) != _ffi.ROW_PLAYED
+        assert lib.halted
+
+    def test_an_error_that_cannot_be_printed_halts_all_the_same(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        class Mute(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("no text")
+
+        def play(row: ActionRow) -> None:
+            raise Mute
+
+        robot.execute(play, on_error="halt")
+        assert lib.play(0, 0, [0.0]) != _ffi.ROW_PLAYED
+        assert lib.halts == [("halt", b"the execute callback raised", 0)]
+
+    def test_execute_refuses_an_on_error_it_does_not_know(self, robot: Robot) -> None:
+        with pytest.raises(ValueError, match="on_error"):
+            robot.execute(lambda row: None, on_error="stop")  # type: ignore[arg-type]
+
     def test_a_halt_waits_only_as_long_as_asked(self, lib: FakeRobotLib, robot: Robot) -> None:
         lib.quiet = lambda timeout_ms: timeout_ms != 0
         assert robot.halt() is False
@@ -526,6 +572,8 @@ class TestPlaybackHoldsAndConnection:
         for call in (robot.halt, robot.resume):
             with pytest.raises(RobotError, match="newer libreactor_robot"):
                 call()
+        with pytest.raises(RobotError, match="newer libreactor_robot"):
+            robot.execute(lambda row: None, on_error="halt")
 
     def test_holds_without_a_loop_reach_the_callback_on_the_library_thread(
         self, lib: FakeRobotLib, robot: Robot

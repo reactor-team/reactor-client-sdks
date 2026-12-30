@@ -264,8 +264,9 @@ again. `on_hold` hears, once per hold, why the robot has no fresh actions
 `episode_ended`, `policy_disabled`, `halted`); the next chunk ends the hold.
 
 ```python
-@robot.execute
+@robot.execute(on_error="halt")
 def play(row):                                    # an ActionRow, when it is due
+    check(row.values)                             # raises: no row after it plays
     arm.command(row.values)
 
 robot.on_hold(lambda hold: arm.stop())            # hold.reason, hold.detail
@@ -287,6 +288,8 @@ robot.resume()                                    # moves again with a fresh chu
   received still plays to its end. So does it after `episode_ended`,
   `policy_disabled` and `actions_failed`: an `on_hold` callback that moves the
   arm calls `halt` first.
+- `execute(on_error="halt")` halts when the callback raises. Without it, the
+  next row plays.
 - After `resume()`, only a chunk of a capture taken since plays, so nothing
   computed before the halt moves the arm.
 - `halt()` is safe in a signal handler. It is no emergency stop: it stops what
