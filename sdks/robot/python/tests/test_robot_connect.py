@@ -323,7 +323,7 @@ class TestContextManager:
         episode = robot.start_episode()
         with pytest.raises(RobotError, match="newer libreactor_robot"):
             robot.run_episode(episode)
-        assert robot.end_episode(episode) is True
+        assert robot.end_episode(episode).result(5) is True
         robot.close()
 
     def test_binding_a_library_without_episode_runs_binds_its_older_accessors(self) -> None:

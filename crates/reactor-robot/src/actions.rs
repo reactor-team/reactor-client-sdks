@@ -141,6 +141,11 @@ pub struct Actions {
     /// Milliseconds from the runtime receiving the capture to sending the
     /// chunk, on the runtime's clock.
     pub observation_age_ms: f64,
+    /// Milliseconds from the capture on the robot to the runtime sending the
+    /// chunk, across the robot's clock and the runtime's by the clock offset
+    /// the robot reported. `None` before the robot reported one, and from a
+    /// runtime that does not send it.
+    pub capture_to_action_ms: Option<f64>,
 }
 
 /// A step whose policy failed: its capture has no actions.
@@ -247,6 +252,7 @@ impl Actions {
             extra,
             generate_ms: fields.number("generate_ms")?,
             observation_age_ms: fields.number("observation_age_ms")?,
+            capture_to_action_ms: fields.optional_number("capture_to_action_ms")?,
         })
     }
 
@@ -355,6 +361,13 @@ impl<'a> Fields<'a> {
         as_integer(value)
             .and_then(|n| u64::try_from(n).ok())
             .ok_or_else(|| self.invalid(field, "an integer of zero or more", value))
+    }
+
+    fn optional_number(&self, field: &'static str) -> Result<Option<f64>, ActionsError> {
+        match self.optional(field) {
+            None => Ok(None),
+            Some(_) => self.number(field).map(Some),
+        }
     }
 
     fn optional_unsigned(&self, field: &'static str) -> Result<Option<u64>, ActionsError> {
@@ -507,6 +520,25 @@ pub(crate) mod tests {
         );
         assert_eq!(actions.generate_ms, 41.3);
         assert_eq!(actions.observation_age_ms, 44.0);
+        assert_eq!(actions.capture_to_action_ms, None, "not sent");
+    }
+
+    #[test]
+    fn capture_to_action_ms_is_read_when_sent_and_none_when_absent_or_null() {
+        let sent = parse_actions(&with("capture_to_action_ms", json!(47.9))).unwrap();
+        assert_eq!(sent.capture_to_action_ms, Some(47.9));
+        // Before the robot reported its clock offset, the runtime sends null.
+        let null = parse_actions(&with("capture_to_action_ms", Value::Null)).unwrap();
+        assert_eq!(null.capture_to_action_ms, None);
+        // An older runtime does not send it at all.
+        assert_eq!(
+            parse_actions(&actions()).unwrap().capture_to_action_ms,
+            None
+        );
+        assert_eq!(
+            refused(&with("capture_to_action_ms", json!("fast"))),
+            "capture_to_action_ms"
+        );
     }
 
     #[test]

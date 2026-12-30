@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use reactor_robot::{
-    due_us, ActionRow, Actions, Clock, Executor, Next, Offer, Playback, PlaybackStats,
+    due_us, ActionRow, Actions, Clock, Executor, Next, Offer, Playback, PlaybackStats, RowOutcome,
 };
 use serde_json::json;
 
@@ -285,6 +285,7 @@ fn the_executor_plays_each_row_on_the_robot_clock_in_order_on_its_own_thread() {
                 clock.now_us(),
                 thread::current().id(),
             ));
+            RowOutcome::Played
         }),
     );
 
@@ -321,6 +322,7 @@ fn the_executor_switches_to_a_newer_chunk_and_survives_a_panicking_callback() {
             if row.step() == 1 && row.index == 0 {
                 panic!("the robot refused the row");
             }
+            RowOutcome::Played
         }),
     );
 
@@ -358,7 +360,10 @@ fn a_chunk_offered_as_soon_as_the_executor_starts_has_its_due_row_handed_on() {
     let seen = Arc::clone(&played);
     let executor = Executor::start(
         clock,
-        Arc::new(move |row: ActionRow| seen.lock().unwrap().push(row.index)),
+        Arc::new(move |row: ActionRow| {
+            seen.lock().unwrap().push(row.index);
+            RowOutcome::Played
+        }),
     );
     // Row 0 is due at once and owns a whole second, so it is never late.
     executor.offer(chunk(0, clock.now_us(), 1, 1000.0));

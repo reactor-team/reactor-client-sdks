@@ -15,6 +15,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,7 +41,8 @@ use reactor_core::protocol::wire::v1::track::PublishTrackResponse;
 use reactor_core::runtime::Platform;
 use reactor_core::{BoxFut, SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 use reactor_robot::{
-    EpisodeError, EpisodeStart, EpisodeSummary, Robot, RobotConfig, RunEpisodesError, Spawner,
+    CancelToken, EpisodeError, EpisodeStart, EpisodeSummary, Robot, RobotConfig, RunEpisodesError,
+    Spawner,
 };
 use serde_json::{json, Value};
 
@@ -128,6 +130,8 @@ struct PolicyTransport {
     hold_next_end: AtomicBool,
     /// Whether the next `end_episode` is refused.
     refuse_next_end: AtomicBool,
+    /// Error codes to refuse upcoming `end_episode` calls with, in order.
+    refuse_end_codes: Mutex<VecDeque<&'static str>>,
 }
 
 impl PolicyTransport {
@@ -305,6 +309,10 @@ impl PeerTransport for PolicyTransport {
                 if self.hold_next_end.swap(false, Ordering::SeqCst) {
                     return Ok(());
                 }
+                if let Some(code) = self.refuse_end_codes.lock().unwrap().pop_front() {
+                    self.refuse(&id, code);
+                    return Ok(());
+                }
                 if self.refuse_next_end.swap(false, Ordering::SeqCst) {
                     self.refuse(&id, "internal_error");
                     return Ok(());
@@ -424,6 +432,7 @@ async fn connected_with(
         other_ends_first: AtomicBool::new(false),
         hold_next_end: AtomicBool::new(false),
         refuse_next_end: AtomicBool::new(false),
+        refuse_end_codes: Mutex::default(),
     });
     let deps = reactor_core::reactor::ReactorDeps {
         http: Arc::new(LocalRuntime) as SharedHttp,
@@ -476,7 +485,7 @@ async fn run_episodes_runs_count_episodes_each_with_its_result_steps_and_duratio
     let start = EpisodeStart::new().with_task("pick the cube");
     let results = within(
         "run_episodes()",
-        robot.run_episodes(&start, 3, before_each, Some(4)),
+        robot.run_episodes(&start, 3, before_each, Some(4), &CancelToken::new()),
     )
     .await
     .unwrap();
@@ -525,17 +534,27 @@ async fn the_first_before_each_error_stops_run_episodes_and_its_episode_never_st
     };
     let error = within(
         "run_episodes()",
-        robot.run_episodes(&EpisodeStart::new(), 3, before_each, Some(2)),
+        robot.run_episodes(
+            &EpisodeStart::new(),
+            3,
+            before_each,
+            Some(2),
+            &CancelToken::new(),
+        ),
     )
     .await
     .unwrap_err();
 
-    match error {
+    match error.error {
         RunEpisodesError::BeforeEach { index, error } => {
             assert_eq!((index, error), (1, "the scene could not be reset"));
         }
         other => panic!("expected the error of before_each(1), got {other:?}"),
     }
+    // Episode 0 finished before the error, and is kept; nothing was aborted.
+    assert_eq!(error.finished.len(), 1);
+    assert_eq!(error.finished[0].episode.id, 1);
+    assert_eq!(error.aborted, None);
     assert_eq!(called, [0, 1], "no episode after the error is set up");
     let commands: Vec<String> = transport.commands().into_iter().map(|c| c.0).collect();
     assert_eq!(
@@ -562,16 +581,207 @@ async fn an_episode_error_stops_run_episodes() {
                 Ok::<(), String>(())
             },
             None,
+            &CancelToken::new(),
         ),
     )
     .await
     .unwrap_err();
     assert!(
-        matches!(error, RunEpisodesError::Episode(EpisodeError::Command(_))),
+        matches!(
+            error.error,
+            RunEpisodesError::Episode(EpisodeError::Command(_))
+        ),
         "{error:?}"
     );
+    assert!(error.finished.is_empty());
+    assert_eq!(error.aborted, None, "no episode started");
     assert_eq!(called, 1, "the loop stops at the first episode that fails");
     assert!(transport.commands().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_in_episode_3_of_5_keeps_episodes_1_and_2_and_aborts_episode_3() {
+    let (robot, transport) = connected(None).await;
+    let _streaming = Streaming::start(&robot);
+    let before_each = {
+        let transport = Arc::clone(&transport);
+        move |index: usize| {
+            if index == 2 {
+                // The robot's end_episode at max_steps fails, so run_episode
+                // fails with episode 3 still running.
+                transport.refuse_next_end.store(true, Ordering::SeqCst);
+            }
+            Ok::<(), String>(())
+        }
+    };
+    let stopped = within(
+        "run_episodes()",
+        robot.run_episodes(
+            &EpisodeStart::new(),
+            5,
+            before_each,
+            Some(2),
+            &CancelToken::new(),
+        ),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            stopped.error,
+            RunEpisodesError::Episode(EpisodeError::Command(_))
+        ),
+        "{stopped:?}"
+    );
+    let ids: Vec<u64> = stopped.finished.iter().map(|s| s.episode.id).collect();
+    assert_eq!(ids, [1, 2], "the episodes that finished are kept");
+    assert_eq!(stopped.aborted, Some(3));
+    let commands = transport.commands();
+    let names: Vec<&str> = commands.iter().map(|c| c.0.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "start_episode",
+            "end_episode",
+            "start_episode",
+            "end_episode",
+            "start_episode",
+            "end_episode",
+            "end_episode",
+        ]
+    );
+    assert_eq!(
+        commands.last().unwrap().1,
+        json!({"episode_id": 3.0, "result": "aborted"})
+    );
+    assert_eq!(robot.running_episode(), None);
+    assert!(transport.policy.lock().unwrap().running.is_none());
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_abort_preserves_the_original_error_and_finished_episodes() {
+    let (robot, transport) = connected(None).await;
+    let _streaming = Streaming::start(&robot);
+    let before_each = {
+        let transport = Arc::clone(&transport);
+        move |index: usize| {
+            if index == 1 {
+                // First refusal fails run_episode at max_steps; second fails
+                // the best-effort abort_episode cleanup.
+                let mut codes = transport.refuse_end_codes.lock().unwrap();
+                codes.push_back("max_steps_refused");
+                codes.push_back("abort_refused");
+            }
+            Ok::<(), String>(())
+        }
+    };
+    let stopped = within(
+        "run_episodes()",
+        robot.run_episodes(
+            &EpisodeStart::new(),
+            4,
+            before_each,
+            Some(2),
+            &CancelToken::new(),
+        ),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            stopped.error,
+            RunEpisodesError::Episode(EpisodeError::Command(_))
+        ),
+        "{stopped:?}"
+    );
+    let message = stopped.error.to_string();
+    assert!(
+        message.contains("max_steps_refused"),
+        "expected original error, got {message}"
+    );
+    assert!(
+        !message.contains("abort_refused"),
+        "abort error must not replace the original error, got {message}"
+    );
+    let ids: Vec<u64> = stopped.finished.iter().map(|s| s.episode.id).collect();
+    assert_eq!(ids, [1], "the episode that finished is kept");
+    assert_eq!(stopped.aborted, None);
+    assert_eq!(robot.running_episode(), Some(2));
+    assert!(transport.policy.lock().unwrap().running.is_some());
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_an_episode_ends_it_as_aborted_and_starts_no_other() {
+    let (robot, transport) = connected(None).await;
+    let cancel = CancelToken::new();
+    let running = {
+        let (robot, cancel) = (Arc::clone(&robot), cancel.clone());
+        tokio::spawn(async move {
+            robot
+                .run_episodes(
+                    &EpisodeStart::new(),
+                    3,
+                    |_| Ok::<(), String>(()),
+                    None,
+                    &cancel,
+                )
+                .await
+        })
+    };
+    // Without captures the policy never steps and nothing ends the episode:
+    // it runs until the cancel.
+    until("episode 1 to start", || robot.running_episode() == Some(1)).await;
+    cancel.cancel();
+    let stopped = within("run_episodes()", running)
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert!(
+        matches!(stopped.error, RunEpisodesError::Cancelled),
+        "{stopped:?}"
+    );
+    assert!(stopped.finished.is_empty());
+    assert_eq!(stopped.aborted, Some(1));
+    assert_eq!(
+        transport.commands(),
+        [
+            ("start_episode".to_string(), json!({})),
+            (
+                "end_episode".to_string(),
+                json!({"episode_id": 1.0, "result": "aborted"})
+            ),
+        ]
+    );
+    assert_eq!(robot.running_episode(), None);
+    robot.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cancelled_before_it_starts_runs_no_episode() {
+    let (robot, transport) = connected(None).await;
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let stopped = within(
+        "run_episodes()",
+        robot.run_episodes(
+            &EpisodeStart::new(),
+            3,
+            |_| -> Result<(), String> { panic!("no scene is set") },
+            None,
+            &cancel,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(stopped.error, RunEpisodesError::Cancelled));
+    assert_eq!((stopped.finished.len(), stopped.aborted), (0, None));
+    assert!(transport.commands().is_empty());
+    robot.disconnect().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

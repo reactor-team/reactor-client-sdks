@@ -310,9 +310,28 @@ pub enum EpisodeError {
 }
 
 /// Why [`Robot::run_episodes`](crate::Robot::run_episodes) stopped before it
-/// ran every episode: the first error, after which no episode runs.
+/// ran every episode, with the episodes that finished before it stopped.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct RunEpisodesStopped<E> {
+    /// What stopped the run: the first error, or a cancel.
+    pub error: RunEpisodesError<E>,
+    /// How each episode that finished before the run stopped turned out, in
+    /// order.
+    pub finished: Vec<EpisodeSummary>,
+    /// The episode in progress that the run ended as aborted when it
+    /// stopped; `None` when none was in progress, it had already ended, or
+    /// ending it failed.
+    pub aborted: Option<u64>,
+}
+
+/// What stopped [`Robot::run_episodes`](crate::Robot::run_episodes): the
+/// first error, after which no episode runs, or a cancel.
 #[derive(Debug, thiserror::Error)]
 pub enum RunEpisodesError<E> {
+    /// The run was cancelled with its [`CancelToken`](crate::CancelToken).
+    #[error("the run of episodes was cancelled")]
+    Cancelled,
     /// `before_each` failed for episode `index`, which never started.
     #[error("before_each({index}) failed: {error}")]
     BeforeEach {

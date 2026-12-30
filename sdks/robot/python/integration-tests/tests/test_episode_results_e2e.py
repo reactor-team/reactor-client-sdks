@@ -133,7 +133,7 @@ async def _steps_of(robot: Robot, episode_id: int, count: int) -> list[EpisodeSt
     async def enough() -> None:
         nonlocal steps
         while True:
-            steps = await asyncio.to_thread(robot.episode_steps, episode_id)
+            steps = await robot.episode_steps(episode_id)
             if len(steps) >= count:
                 return
             await asyncio.sleep(0.25)
@@ -171,7 +171,7 @@ async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> 
                 lambda: sum(a.episode_id == episode.id for a in actions) >= WANTED_ACTIONS,
                 timeout=TIMEOUT_S,
             )
-            assert await asyncio.to_thread(robot.end_episode, episode)
+            assert await robot.end_episode(episode)
         finally:
             streamer.cancel()
             await asyncio.gather(streamer, return_exceptions=True)
@@ -192,7 +192,7 @@ async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> 
         assert stamps & {s.capture_time_us for s in steps}, "the steps are those that acted"
 
         # Recorded to a directory that outlives the step results.
-        recording = await asyncio.to_thread(episode.record, tmp_path / "episode")
+        recording = await episode.record(tmp_path / "episode")
         assert recording.steps[: len(numbers)] == numbers
         assert recording.cameras == [CAMERA]
         assert recording.episode["episode_id"] == episode.id
