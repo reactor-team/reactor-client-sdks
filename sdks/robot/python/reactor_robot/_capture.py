@@ -61,6 +61,17 @@ class Capture:
     Leaving the ``with`` block closes the capture to further frames and state;
     leaving it on an exception, or `close()`, releases one not sent. A capture
     is not safe to fill from two threads at once.
+
+    A stepped robot may also give a camera's past frames, each under its own
+    stamp, to a model that observes a history::
+
+        with robot.capture() as cap:
+            for i, image in enumerate(reversed(seen)):    # newest first
+                cap.frame("scene", image, capture_time_us=cap.capture_time_us - i * period_us)
+            cap.state({"joints": joints})
+            robot.send(cap)
+
+    The robot's clock starts with the process, and no stamp may be negative.
     """
 
     def __init__(self, robot: Robot, ptr: int) -> None:
@@ -118,13 +129,14 @@ class Capture:
                 Copied once before this returns, so the buffer may be reused.
             width: Pixels per row, when `image` carries no shape.
             height: Rows, when `image` carries no shape.
-            capture_time_us: A hardware stamp on the robot's clock (`now_us`)
-                instead of the capture's.
+            capture_time_us: A stamp on the robot's clock (`now_us`) instead
+                of the capture's: a hardware stamp, or that of a past frame of
+                the camera, which only a stepped robot sends.
 
         Raises:
             InvalidArgumentError: An empty image, a buffer whose size is not
                 ``width * height * 3``, a negative stamp, or a second frame for
-                the same track. The capture is then unchanged.
+                the same track and stamp. The capture is then unchanged.
             ValueError: The image is not contiguous, or its size is unknown.
             RuntimeError: The capture was sent, released or closed.
         """

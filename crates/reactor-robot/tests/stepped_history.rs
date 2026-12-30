@@ -446,3 +446,43 @@ async fn a_step_refused_before_sending_keeps_what_it_took_for_the_next_request()
     );
     earlier_frames_reach(&stepper, 3).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_brings_its_own_past_frames_in_stamp_order() {
+    let stepper = Stepper::new();
+    // Four instants, 100 us apart.
+    stepper.set_history(4, Some(100));
+    let (sink, mut requests) = HeldSteps::new();
+    let mut done = drive(&stepper, Arc::clone(&sink));
+    // A simulator that played three rows between two requests: each row's
+    // frame of each camera, newest first.
+    let played = |newest: i64| {
+        let mut capture = capture(newest, &["scene", "wrist"]);
+        for past in [newest - 100, newest - 200, newest - 300] {
+            for camera in ["scene", "wrist"] {
+                let image = Image::rgb8(1, 1, &[1, 2, 3]);
+                capture.frame_at(camera, image, past).unwrap();
+            }
+        }
+        capture
+    };
+    let both = |stamps: &[i64]| -> Vec<(String, i64)> {
+        let cameras = |s: &i64| [("scene".to_owned(), *s), ("wrist".to_owned(), *s)];
+        stamps.iter().flat_map(cameras).collect()
+    };
+
+    assert_eq!(stepper.submit(played(1_000)), Slotted::Next);
+    let first = next(&mut requests).await;
+    assert_eq!(first.frames, both(&[700, 800, 900, 1_000]));
+    assert_eq!(first.states, [1_000]);
+
+    // One captured meanwhile and replaced has nothing nearer the instants of
+    // the window than the past frames the next capture brings itself.
+    stepper.submit(capture(1_240, &["scene", "wrist"]));
+    stepper.submit(played(1_500));
+    sink.end();
+    assert_eq!(next(&mut done).await, 1_000);
+    let second = next(&mut requests).await;
+    assert_eq!(second.frames, both(&[1_200, 1_300, 1_400, 1_500]));
+    assert_eq!(stepper.stats().earlier_frames, 0);
+}

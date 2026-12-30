@@ -153,6 +153,21 @@ fn a_second_frame_for_the_same_track_is_refused() {
 }
 
 #[test]
+fn a_track_holds_past_frames_each_under_its_own_stamp() {
+    let mut cap = Capture::at(300).unwrap();
+    cap.frame("scene", Image::rgb8(W, H, &pixels(3))).unwrap();
+    for (stamp, value) in [(100, 1), (200, 2)] {
+        cap.frame_at("scene", Image::rgb8(W, H, &pixels(value)), stamp)
+            .unwrap();
+    }
+    let again = cap.frame_at("scene", Image::rgb8(W, H, &pixels(9)), 200);
+    assert!(matches!(again, Err(CaptureError::DuplicateTrack { .. })));
+    let held: Vec<_> = cap.frames().iter().map(|f| f.capture_time_us).collect();
+    assert_eq!(held, [300, 100, 200]);
+    assert_eq!(cap.frames()[2].data, pixels(2));
+}
+
+#[test]
 fn state_must_be_a_json_object_and_the_last_one_wins() {
     let mut cap = Capture::new(&Clock::new());
     assert_eq!(cap.captured_state(), None);

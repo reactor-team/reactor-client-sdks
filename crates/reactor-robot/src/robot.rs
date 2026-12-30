@@ -355,8 +355,9 @@ impl Robot {
     ///
     /// [`SendError::NotConnected`] before [`Robot::connect`] succeeds or once
     /// the session is no longer ready, and [`SendError::UnknownCamera`] for a
-    /// frame of a camera the robot did not publish, and
-    /// [`SendError::ObserveNotAllowed`] for a capture with a state when the
+    /// frame of a camera the robot did not publish,
+    /// [`SendError::PastFrames`] for a capture with past frames of a camera on
+    /// a streamed robot, and [`SendError::ObserveNotAllowed`] for a capture with a state when the
     /// robot's `joined` did not list `observe`; in each case nothing of the
     /// capture was sent. [`SendError::Core`] when the data channel refused the
     /// state, or it is larger than a message may be; the state is sent before
@@ -372,6 +373,13 @@ impl Robot {
                 camera: frame.track.clone(),
                 published: queues.cameras(),
             });
+        }
+        if self.config.mode != Mode::Stepped {
+            if let Some(frame) = capture.frames().iter().find(|f| capture.is_past(f)) {
+                return Err(SendError::PastFrames {
+                    camera: frame.track.clone(),
+                });
+            }
         }
         if capture.captured_state().is_some() {
             if let Some(joined) = self.joined.lock().unwrap().as_ref() {

@@ -28,20 +28,15 @@
 //! A model whose observation holds a history, more than one instant spaced by
 //! its period (the `history` and `period_us` of its `joined` answer, set with
 //! [`Stepper::set_history`]), builds that window from the frames and the
-//! states the requests carry. A request with only its capture's would leave
-//! the instants between two steps to be filled by repeating those nearest
-//! them. So, with a history above 1, a capture replaced in the slot keeps its
-//! frames and its state, and the next step's request carries, with its
-//! capture's, those nearest the instants of the window that fall since the
-//! last request ([`Earlier`]): at most `history - 1` per camera and as many
-//! states, and none the model already holds a nearer one for, the capture's
-//! own or the last request's. A camera missing from the capture takes them
-//! too, with the capture's stamp as its newest instant, and so does the state.
-//! The request sends all its frames in stamp order ([`request_frames`]), and
-//! its states too, each as an `observe` call. A step refused before anything
-//! was sent leaves what is kept, and what the model holds, as they were, for
-//! the next request. With a history of 1, or no period, a replaced capture is
-//! dropped whole, as before.
+//! states the requests carry. So, with a history above 1, a capture replaced
+//! in the slot keeps its frames and its state, and the next request carries
+//! those nearest the instants of the window since the last one ([`Earlier`]):
+//! at most `history - 1` per camera and as many states, and none the model
+//! already holds a nearer one for. A capture's own past frames
+//! ([`Capture::frame_at`]) all go. The request sends its frames in stamp order
+//! ([`request_frames`]), and its states too, each as an `observe` call. A step
+//! refused before anything was sent leaves what is kept for the next request.
+//! With a history of 1, or no period, a replaced capture is dropped whole.
 //!
 //! A step's result answers its capture: its data holds the fields of the
 //! `actions` message every other connection receives for the step, and
@@ -394,10 +389,9 @@ impl Window {
     /// Splits `kept` into what the request of `capture` carries with its own
     /// frames and state, and the rest.
     ///
-    /// Each camera of the capture or of `kept` is picked from on its own, and
-    /// so is the state ([`Window::nearest`]). The newest instant is the stamp
-    /// of the capture's frame of the camera, or the capture's own stamp for the
-    /// state and for a camera it has no frame of.
+    /// Each camera and the state are picked from on their own
+    /// ([`Window::nearest`]). The newest instant is the stamp of the capture's
+    /// newest frame of the camera, or else the capture's own.
     fn pick(self, kept: Earlier, capture: &Capture, last_sent: &Sent) -> (Earlier, Earlier) {
         let mut frames = vec![false; kept.frames.len()];
         let tracks: BTreeSet<&str> = capture
@@ -407,19 +401,21 @@ impl Window {
             .map(|f| f.track.as_str())
             .collect();
         for track in tracks {
-            let own = capture
+            let own: Vec<i64> = capture
                 .frames()
                 .iter()
-                .find(|f| f.track == track)
-                .map(|f| f.capture_time_us);
+                .filter(|f| f.track == track)
+                .map(|f| f.capture_time_us)
+                .collect();
             let candidates = kept.frames.iter().enumerate();
             let stamps: Vec<(usize, i64)> = candidates
                 .filter(|(_, f)| f.track == track)
                 .map(|(i, f)| (i, f.capture_time_us))
                 .collect();
-            let newest_us = own.unwrap_or(capture.capture_time_us());
+            let newest_us = own.iter().copied().max();
+            let newest_us = newest_us.unwrap_or(capture.capture_time_us());
             let held = last_sent.frames.get(track).copied();
-            for i in self.nearest(&stamps, newest_us, own, held) {
+            for i in self.nearest(&stamps, newest_us, &own, held) {
                 frames[i] = true;
             }
         }
@@ -428,7 +424,7 @@ impl Window {
         let stamps: Vec<(usize, i64)> = candidates.map(|(i, s)| (i, s.capture_time_us)).collect();
         let newest_us = capture.capture_time_us();
         let own = capture.captured_state().map(|_| newest_us);
-        for i in self.nearest(&stamps, newest_us, own, last_sent.state) {
+        for i in self.nearest(&stamps, newest_us, own.as_slice(), last_sent.state) {
             states[i] = true;
         }
         let (carried_frames, passed_frames) = split(kept.frames, frames);
@@ -448,16 +444,15 @@ impl Window {
     /// Which of `stamps`, the kept items of one camera or of the state, a
     /// request carries, by their place.
     ///
-    /// Each instant of the window before `newest_us`, `k` periods earlier,
-    /// takes the item nearest it, older than `newest_us` and newer than `held`,
-    /// the last one sent; it is carried only if it is nearer the instant than
-    /// both `own`, the capture's, and `held`, which the model already holds. An
-    /// item nearest several instants comes up more than once.
+    /// Each instant of the window before `newest_us` takes the item nearest it,
+    /// older than `newest_us` and newer than `held`, the last one sent, unless
+    /// `held` or one of `own`, the capture's, is as near. An item may come up
+    /// more than once.
     fn nearest(
         self,
         stamps: &[(usize, i64)],
         newest_us: i64,
-        own: Option<i64>,
+        own: &[i64],
         held: Option<i64>,
     ) -> Vec<usize> {
         let candidates: Vec<(usize, i64)> = stamps
@@ -473,9 +468,8 @@ impl Window {
                     .iter()
                     .copied()
                     .min_by_key(|&(_, stamp)| distance(stamp))?;
-                let nearer =
-                    |other: Option<i64>| other.is_none_or(|o| distance(stamp) < distance(o));
-                (nearer(own) && nearer(held)).then_some(at)
+                let nearer = |other: &i64| distance(stamp) < distance(*other);
+                (own.iter().all(nearer) && held.iter().all(nearer)).then_some(at)
             })
             .collect()
     }

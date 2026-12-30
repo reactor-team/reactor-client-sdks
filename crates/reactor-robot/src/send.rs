@@ -100,6 +100,16 @@ pub enum SendError {
         /// The commands its `joined` listed.
         allowed: Vec<String>,
     },
+    /// The capture holds past frames of a camera, which only a stepped robot
+    /// sends. Nothing of the capture was sent.
+    #[error(
+        "the capture holds more than one frame of camera {camera:?}: only a stepped robot sends \
+         past frames, a streamed one sends a capture per frame"
+    )]
+    PastFrames {
+        /// The track of the frames.
+        camera: String,
+    },
     /// The data channel refused the `observe` message, or it was too large.
     /// None of the capture's frames was queued.
     #[error(transparent)]

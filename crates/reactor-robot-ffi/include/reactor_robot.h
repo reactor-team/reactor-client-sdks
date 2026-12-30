@@ -316,10 +316,12 @@ int64_t reactor_capture_time_us(const ReactorCapture *capture);
  * Add the frame of camera `track`.  data holds len bytes in `format`
  * (REACTOR_PIXEL_FORMAT_RGB8: width * height * 3) and is copied before this
  * returns.  The frame carries the capture's stamp, or *capture_time_us when
- * that is not NULL (a hardware stamp already on the robot's clock).
+ * that is not NULL (a hardware stamp already on the robot's clock).  More
+ * frames of one track, each with its own stamp, are its past frames.  Only a
+ * stepped robot sends those; reactor_robot_send() refuses them otherwise.
  * REACTOR_ROBOT_INVALID_ARGUMENT for an unknown format, an empty image, a
  * buffer of the wrong size, a negative stamp or a second frame for the same
- * track; the capture is then unchanged.
+ * track and stamp; the capture is then unchanged.
  */
 int reactor_capture_frame(
     ReactorCapture *capture,

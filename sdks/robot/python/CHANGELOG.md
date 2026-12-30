@@ -9,6 +9,12 @@ experimental: before 1.0, a minor release may change its API.
 
 ## [Unreleased]
 
+### Added
+
+- A capture of a stepped robot takes a camera's past frames, each under its own
+  `capture_time_us`, so a simulator that played a chunk can send the frame of
+  every row to a model with a history. A streamed robot refuses such a capture.
+
 ### Fixed
 
 - A robot can drive a model that declares the fields of its state (`proprio` in
