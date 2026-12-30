@@ -42,8 +42,9 @@ the state in parallel, until Ctrl-C::
     Robot("my-policy", hz=30, cameras={"scene": camera.read}, state=state,
           on_actions=play).run()
 
-`send` returns a future of that capture's actions, and `send_observation`
-does a capture and its send in one call::
+`send` returns a future of that capture's actions, or of None when a stepped
+model had none to send, and `send_observation` does a capture and its send in
+one call::
 
     actions = robot.send_observation({"scene": image}, {"joints": q}).result(timeout=1)
 

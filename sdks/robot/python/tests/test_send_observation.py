@@ -205,6 +205,13 @@ class FakeRobotLib:
         )
         self._on_sdk_thread(lambda: self._settle(stamp, outcome))
 
+    def no_actions(self, stamp: int) -> None:
+        """Answer capture `stamp` with a step that worked and has no actions."""
+        outcome = _ffi.ReactorPendingOutcome(
+            outcome=_ffi.PENDING_NO_ACTIONS, message=b"ended with no actions"
+        )
+        self._on_sdk_thread(lambda: self._settle(stamp, outcome))
+
     def other_episode(self, stamp: int, episode_id: int) -> None:
         """Answer capture `stamp` with a chunk of another episode."""
         outcome = _ffi.ReactorPendingOutcome(
@@ -363,6 +370,21 @@ class TestSendObservation:
             stamp,
             "boom",
         )
+
+    def test_a_step_that_worked_without_actions_gives_none(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        seen: list[Actions] = []
+        robot.on_actions(seen.append)
+        older = robot.send_observation(state={"q": [0.0]})
+        pending = robot.send_observation(state={"q": [0.0]})
+        lib.no_actions(lib.sent[1]["stamp"])
+        assert pending.result(timeout=0) is None
+        assert pending.done() and not pending.cancelled()
+        with pytest.raises(CaptureSkippedError):
+            older.result(timeout=0)
+        # Nothing to play: the callback hears of actions only.
+        assert robot.dispatch() == 0 and seen == []
 
     def test_a_chunk_of_another_episode_fails_the_future(
         self, lib: FakeRobotLib, robot: Robot

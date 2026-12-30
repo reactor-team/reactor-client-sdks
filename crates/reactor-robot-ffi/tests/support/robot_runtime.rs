@@ -40,10 +40,10 @@ pub use reactor_core::{SharedAuth, SharedHttp, SharedPeer, SharedPlatform};
 pub use reactor_robot::{Mode, ReconnectConfig, RobotConfig};
 pub use reactor_robot_ffi::robot::{
     connect_with_deps, connect_with_media, MediaReceived, Registration, REACTOR_PENDING_ACTIONS,
-    REACTOR_PENDING_DISCONNECTED, REACTOR_PENDING_FAILED, REACTOR_PENDING_OTHER_EPISODE,
-    REACTOR_PENDING_SKIPPED, REACTOR_PIXEL_FORMAT_RGB8, REACTOR_ROBOT_CANCELLED,
-    REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT, REACTOR_ROBOT_NOT_CONNECTED,
-    REACTOR_ROBOT_OK, REACTOR_ROBOT_PENDING, REACTOR_ROBOT_ROW_PLAYED,
+    REACTOR_PENDING_DISCONNECTED, REACTOR_PENDING_FAILED, REACTOR_PENDING_NO_ACTIONS,
+    REACTOR_PENDING_OTHER_EPISODE, REACTOR_PENDING_SKIPPED, REACTOR_PIXEL_FORMAT_RGB8,
+    REACTOR_ROBOT_CANCELLED, REACTOR_ROBOT_CORE_ERROR, REACTOR_ROBOT_INVALID_ARGUMENT,
+    REACTOR_ROBOT_NOT_CONNECTED, REACTOR_ROBOT_OK, REACTOR_ROBOT_PENDING, REACTOR_ROBOT_ROW_PLAYED,
     REACTOR_ROBOT_UNKNOWN_CAMERA,
 };
 pub use reactor_robot_ffi::{
@@ -267,26 +267,30 @@ impl PolicyTransport {
 
     /// Runs the step request `request_id` as a stepped robot policy does:
     /// its result carries, as `data`, the actions of the capture its
-    /// `observe` call names.
+    /// `observe` call names, or nothing when the state there says
+    /// `no_actions`, and fails when it says `fail`.
     pub fn step(&self, request_id: &str, commands: Vec<Value>) {
         let step = {
             let mut steps = self.steps.lock().unwrap();
             steps.push(commands.clone());
             steps.len() as u64
         };
-        let stamp = commands
+        let observed = commands
             .iter()
             .find(|c| c["type"] == "observe")
-            .map(|c| c["data"]["capture_time_us"].clone())
+            .map(|c| c["data"].clone())
             .unwrap_or(Value::Null);
+        let says = |key: &str| observed["state"][key] == true;
         let mut data = actions(step - 1)["data"].clone();
-        data["capture_time_us"] = stamp;
+        data["capture_time_us"] = observed["capture_time_us"].clone();
+        let answered = !says("no_actions") && !says("fail");
         let encoded = DataServerMessage {
             request_id: request_id.into(),
             kind: MessageKind::Response as i32,
             payload: Some(data_server_message::Payload::StepResult(StepResult {
                 step,
-                data: Some(serde_json::to_vec(&data).unwrap()),
+                data: answered.then(|| serde_json::to_vec(&data).unwrap()),
+                error: says("fail").then(|| "boom".into()),
                 ..Default::default()
             })),
         }

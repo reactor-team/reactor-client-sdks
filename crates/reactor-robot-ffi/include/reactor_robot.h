@@ -51,6 +51,8 @@ extern "C" {
  *    that finished also when the run stopped on an error.
  *    ReactorRobotActions ends with capture_to_action_ms and
  *    has_capture_to_action_ms.
+ *    A capture whose step worked and has no actions ends with
+ *    REACTOR_PENDING_NO_ACTIONS, not REACTOR_PENDING_FAILED.
  */
 #define REACTOR_ROBOT_ABI_VERSION 7
 
@@ -164,6 +166,8 @@ typedef void (*reactor_robot_on_actions_fn)(const ReactorRobotActions *actions, 
                                             its step request or result failed */
 #define REACTOR_PENDING_OTHER_EPISODE 3  /* its chunk was of another episode */
 #define REACTOR_PENDING_DISCONNECTED  4  /* the robot disconnected first */
+#define REACTOR_PENDING_NO_ACTIONS    5  /* stepped: its step worked and has no
+                                            actions; not a failure */
 
 /*
  * The outcome of one capture.  Borrowed for the duration of the callback:

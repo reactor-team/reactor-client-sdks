@@ -113,8 +113,7 @@ pub const REACTOR_PENDING_ACTIONS: c_int = 0;
 /// The model answered a newer capture first, so this one gets no actions.
 pub const REACTOR_PENDING_SKIPPED: c_int = 1;
 /// The policy failed on the step that observed the capture; in stepped mode
-/// also a step whose request or result failed, or whose result held no
-/// actions, with no step number.
+/// also a step whose request or result failed, with no step number.
 pub const REACTOR_PENDING_FAILED: c_int = 2;
 /// The capture was answered in an episode other than the one running, and
 /// its chunk was dropped.
@@ -122,6 +121,9 @@ pub const REACTOR_PENDING_OTHER_EPISODE: c_int = 3;
 /// The robot disconnected, or lost its session, before the capture got an
 /// answer.
 pub const REACTOR_PENDING_DISCONNECTED: c_int = 4;
+/// In stepped mode, the step of the capture worked and has no actions, as from
+/// a policy with nothing new to play. Not a failure.
+pub const REACTOR_PENDING_NO_ACTIONS: c_int = 5;
 
 /// The pixel layout of a frame: three bytes per pixel, red, green, blue, rows
 /// top to bottom with no padding.
@@ -1185,11 +1187,11 @@ pub unsafe extern "C" fn reactor_robot_send(
 ///
 /// `on_done` gets the capture's actions, the first whose stamp is the
 /// capture's, or why it gets none: a newer capture was answered first, the
-/// policy failed on its step, its chunk belonged to another episode, or the
-/// robot disconnected. These are the outcomes of the Rust SDK's
-/// `PendingActions`, for the same reasons. The actions reach the callback
-/// set with [`reactor_robot_on_actions`] all the same. A null `on_done` sends
-/// as [`reactor_robot_send`] does.
+/// policy failed on its step, its step worked and has no actions, its chunk
+/// belonged to another episode, or the robot disconnected. These are the
+/// outcomes of the Rust SDK's `PendingActions`, for the same reasons. The
+/// actions reach the callback set with [`reactor_robot_on_actions`] all the
+/// same. A null `on_done` sends as [`reactor_robot_send`] does.
 ///
 /// `on_done` runs on a thread of the SDK, never the caller's, and may call
 /// back into this library. It is not called when the send fails, nor once
@@ -1292,10 +1294,11 @@ unsafe fn call_pending(
                 }
                 // A stepped step that failed as a request: no step number,
                 // the reason in the message.
-                PendingError::NoActions { .. }
-                | PendingError::InvalidResponse { .. }
-                | PendingError::RequestFailed { .. } => {
+                PendingError::InvalidResponse { .. } | PendingError::RequestFailed { .. } => {
                     raw.outcome = REACTOR_PENDING_FAILED;
+                }
+                PendingError::NoActions { .. } => {
+                    raw.outcome = REACTOR_PENDING_NO_ACTIONS;
                 }
                 PendingError::OtherEpisode { episode_id, .. } => {
                     raw.outcome = REACTOR_PENDING_OTHER_EPISODE;
