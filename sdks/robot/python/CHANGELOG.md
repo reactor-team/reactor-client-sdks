@@ -11,6 +11,14 @@ experimental: before 1.0, a minor release may change its API.
 
 ### Fixed
 
+- A robot can drive a model that declares the fields of its state (`proprio` in
+  the runtime's `ReactorRobotApp`). Such a model takes each field as a parameter
+  of `observe`, but the robot always sent them under one `state` object, which
+  the model refuses: every capture of a stepped robot failed, and a streamed
+  robot got no actions and no error. The robot now reads the model's schema as
+  it connects and sends the state the way the model declares it.
+  `Capture.state()` takes the same mapping as before. `connect()` fails if the
+  model does not send its schema. Rust has `StateLayout`.
 - A row whose `Robot.execute` callback raised now counts as not played, as the
   docstring said: the robot's `executed` report leaves it out, and the
   playback stats count it as failed. Before, the library could not tell, and
