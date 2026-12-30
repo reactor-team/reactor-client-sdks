@@ -191,10 +191,12 @@ pub(crate) fn boundary_json(boundary: &EpisodeMessage) -> serde_json::Value {
     }
 }
 
-/// What [`reactor_operator_end_episode`] reads from its JSON.
+/// What [`reactor_operator_end_episode`] and
+/// [`reactor_robot_end_episode_with`](crate::reactor_robot_end_episode_with)
+/// read from their JSON.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EndConfig {
+pub(crate) struct EndConfig {
     #[serde(default)]
     result: Option<String>,
     #[serde(default)]
@@ -204,7 +206,7 @@ struct EndConfig {
 }
 
 impl EndConfig {
-    fn parse(raw: &str) -> Result<EpisodeEnd, String> {
+    pub(crate) fn parse(raw: &str) -> Result<EpisodeEnd, String> {
         let value: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| format!("episode end is not JSON: {e}"))?;
         if !value.is_object() {

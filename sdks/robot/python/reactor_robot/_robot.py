@@ -20,7 +20,7 @@ import weakref
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast, get_args
 
 from . import _ffi
 from ._actions import ActionRow, Actions, _Dispatcher, _EpisodeGate
@@ -105,6 +105,23 @@ def _free_error(lib: Any, error: ctypes.c_void_p) -> None:
     if error.value:
         lib.reactor_robot_free_string(error)
         error.value = None
+
+
+def _episode_end(result: EpisodeResult | None, detail: str | None, aborted: bool) -> bytes | None:
+    """What an episode's end declares, as the library takes it; None when
+    `aborted` alone says it all."""
+    if result is None and detail is None:
+        return None
+    if result is not None and result not in get_args(EpisodeResult):
+        problem = f"result must be success, failure or aborted, got {result!r}"
+    elif aborted and result not in (None, "aborted"):
+        problem = f"aborted=True contradicts the result {result!r}"
+    elif detail is not None and not isinstance(detail, str):
+        problem = f"detail must be a string, got {detail!r}"
+    else:
+        fields = {"result": "aborted" if aborted else result, "detail": detail}
+        return json.dumps({k: v for k, v in fields.items() if v is not None}).encode()
+    raise InvalidArgumentError(_ffi.ROBOT_INVALID_ARGUMENT, f"end_episode(): {problem}")
 
 
 def _check_hz(hz: float | None) -> float | None:
@@ -281,6 +298,11 @@ def _check_reconnect(reconnect: Any) -> bool | dict[str, int | None]:
 # ---------------------------------------------------------------------------
 
 
+#: How an episode turned out, as `Robot.end_episode` and
+#: `Operator.end_episode` declare it.
+EpisodeResult = Literal["success", "failure", "aborted"]
+
+
 @dataclass(frozen=True)
 class Episode:
     """An episode the model started: one attempt at a task.
@@ -311,6 +333,25 @@ class Episode:
         if self._robot is None:
             raise RuntimeError("run(): the episode was not started by a Robot")
         return self._robot.run_episode(self, max_steps)
+
+    def end(
+        self, result: EpisodeResult | None = None, detail: str | None = None
+    ) -> RobotFuture[bool]:
+        """End this episode with how it turned out, if it still runs; returns
+        a future of whether this call ended it.
+
+        The same as ``robot.end_episode(self, result, detail)``::
+
+            with robot.episode(task="pick the cube") as ep:
+                ...
+                ep.end("success" if sim.solved() else "failure").result()
+
+        Raises:
+            RuntimeError: The episode was not started by a `Robot`.
+        """
+        if self._robot is None:
+            raise RuntimeError("end(): the episode was not started by a Robot")
+        return self._robot.end_episode(self, result, detail)
 
     def steps(self) -> RobotFuture[list[EpisodeStep]]:
         """A future of the steps of this episode the model still keeps, in
@@ -523,8 +564,11 @@ class EpisodeScope:
 
     Entering the block starts the episode and gives the `Episode`; leaving it
     ends the episode, as aborted when the block raised. An episode that already
-    ended by then (the model's step limit, an operator, a reset) is left as it
-    is. The block's exception, if any, always propagates: a failure to end the
+    ended by then (`Episode.end`, the model's step limit, an operator, a reset)
+    is left as it is. Leaving declares nothing of how the episode turned out,
+    which the model records as aborted: `Episode.end` in the block does.
+
+    The block's exception, if any, always propagates: a failure to end the
     episode on the way out is logged instead of hiding it.
     """
 
@@ -559,6 +603,8 @@ class EpisodeScope:
         if episode is None:
             return
         aborted = exc_type is not None
+        # An `ep.end("success")` nobody waited for: this end must not overtake it.
+        self._robot._wait_for_end(episode.id)
         try:
             self._robot.end_episode(episode, aborted=aborted).result()
         except Exception:
@@ -957,6 +1003,8 @@ class Robot:
         self._connection_route: (
             tuple[ConnectionCallback, asyncio.AbstractEventLoop | None] | None
         ) = None
+        # The newest `end_episode` and its episode, for the block to wait on.
+        self._ending: tuple[int, RobotFuture[bool]] | None = None
         # Each stream runs its callbacks in order, one at a time, even async.
         self._holds = _Stream("hold")
         self._boundaries = _Stream("episode")
@@ -2057,10 +2105,16 @@ class Robot:
             for summary in raw
         ]
 
-    def end_episode(self, episode: Episode | int, *, aborted: bool = False) -> RobotFuture[bool]:
-        """End `episode`, as aborted when the attempt was given up, if it
-        still runs, on a thread of its own; returns a future of whether this
-        call ended it.
+    def end_episode(
+        self,
+        episode: Episode | int,
+        result: EpisodeResult | None = None,
+        detail: str | None = None,
+        *,
+        aborted: bool = False,
+    ) -> RobotFuture[bool]:
+        """End `episode` with how it turned out, if it still runs, on a thread
+        of its own; returns a future of whether this call ended it.
 
         A round trip to the model, which holds no lock of the robot: `stop()`,
         `send()` and the robot's other calls go on meanwhile. Once the future
@@ -2068,7 +2122,10 @@ class Robot:
 
         Args:
             episode: The episode, or its id.
-            aborted: End it as ``aborted`` rather than as ``end_episode``.
+            result: ``"success"``, ``"failure"`` or ``"aborted"``; None, the
+                default, is recorded as ``aborted``.
+            detail: Free text about the result, for a person to read.
+            aborted: The same as `result` ``"aborted"``.
 
         The future's value is True when this call ended it; False when it no
         longer ran (the model's step limit, another client or a reset ended
@@ -2079,23 +2136,42 @@ class Robot:
                 episodes.
 
         Raises:
-            RobotError: The library predates episodes.
+            InvalidArgumentError: A result other than the three above, one
+                given next to `aborted`, or a detail that is not a string.
+            RobotError: The library predates episodes, or a result or a detail
+                was given and it predates those.
             RobotClosedError: The robot is closed.
         """
         self._require_episodes("end_episode()")
         episode_id = episode.id if isinstance(episode, Episode) else int(episode)
+        declared = _episode_end(result, detail, aborted)
         lib = self._lib
+        if declared is not None and not _ffi.has_robot_end_episode_with(lib):
+            raise RobotError(
+                _ffi.ROBOT_INVALID_ARGUMENT,
+                "end_episode() with a result or a detail needs a newer "
+                "libreactor_robot than the one loaded",
+            )
 
         def end(handle: int) -> bool:
             ended = ctypes.c_int()
             error = ctypes.c_void_p()
-            status = lib.reactor_robot_end_episode(
-                ctypes.c_void_p(handle),
-                ctypes.c_uint64(episode_id),
-                ctypes.c_int(1 if aborted else 0),
-                ctypes.byref(ended),
-                ctypes.byref(error),
-            )
+            if declared is None:
+                status = lib.reactor_robot_end_episode(
+                    ctypes.c_void_p(handle),
+                    ctypes.c_uint64(episode_id),
+                    ctypes.c_int(1 if aborted else 0),
+                    ctypes.byref(ended),
+                    ctypes.byref(error),
+                )
+            else:
+                status = lib.reactor_robot_end_episode_with(
+                    ctypes.c_void_p(handle),
+                    ctypes.c_uint64(episode_id),
+                    declared,
+                    ctypes.byref(ended),
+                    ctypes.byref(error),
+                )
             _check(lib, status, error)
             if ended.value:
                 self._episodes.ended(episode_id)
@@ -2103,7 +2179,17 @@ class Robot:
                 self._episodes.not_running(episode_id)
             return bool(ended.value)
 
-        return self._call("end_episode()", "end-episode", end)
+        ending = self._call("end_episode()", "end-episode", end)
+        self._ending = (episode_id, ending)
+        return ending
+
+    def _wait_for_end(self, episode_id: int) -> None:
+        """Wait for the newest `end_episode` of episode `episode_id`, if it is
+        still under way, whatever comes of it."""
+        ending = self._ending
+        if ending is not None and ending[0] == episode_id:
+            with contextlib.suppress(Exception, concurrent.futures.CancelledError):
+                ending[1].result()
 
     def executed(self, rows: int) -> int:
         """Tell the model the robot played `rows` rows of the newest chunk it

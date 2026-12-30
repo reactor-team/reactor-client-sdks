@@ -10,7 +10,7 @@ session. The model must save step results, and with them its observations
 `inputs.mp4` with the `scene` camera's frame, and `state.json`.
 
 The robot streams captures of `scene` plus a state, starts an episode, waits
-for `WANTED_ACTIONS` chunks of it, and ends it. Then:
+for `WANTED_ACTIONS` chunks of it, and ends it as a success. Then:
 
 - `ep.steps()` lists the episode's steps, in order, each naming the episode,
   its task, the stamp of a capture the robot sent, and the files it kept;
@@ -171,7 +171,7 @@ async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> 
                 lambda: sum(a.episode_id == episode.id for a in actions) >= WANTED_ACTIONS,
                 timeout=TIMEOUT_S,
             )
-            assert await robot.end_episode(episode)
+            assert await episode.end("success", "in the bin")
         finally:
             streamer.cancel()
             await asyncio.gather(streamer, return_exceptions=True)
@@ -197,7 +197,8 @@ async def test_an_episode_is_read_back_recorded_and_exported(tmp_path: Path) -> 
         assert recording.cameras == [CAMERA]
         assert recording.episode["episode_id"] == episode.id
         assert recording.episode["task"] == TASK and recording.episode["seed"] == 7
-        assert recording.episode["result"] is not None, "the recording knows how it ended"
+        assert recording.episode["result"] == "success", "the recording knows how it ended"
+        assert recording.episode["detail"] == "in the bin"
     finally:
         await asyncio.to_thread(robot.close)
 

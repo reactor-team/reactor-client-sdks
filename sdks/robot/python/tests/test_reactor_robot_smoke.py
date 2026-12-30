@@ -784,6 +784,76 @@ class TestEpisodes:
         assert lib.episode_calls[-1] == ("end", (ep.id, 0))
         assert robot.end_episode(ep).result(5) is False
 
+    def test_a_robot_says_how_its_episode_turned_out(self, lib: FakeRobotLib, robot: Robot) -> None:
+        episode = robot.start_episode()
+        assert robot.end_episode(episode, "failure", "dropped the cube").result(5) is True
+        robot.start_episode()
+        robot.end_episode(2, detail="lost the arm", aborted=True).result(5)
+        robot.start_episode()
+        robot.end_episode(3, "aborted", aborted=True).result(5)
+        assert [call for call in lib.episode_calls if call[0] == "end"] == [
+            ("end", (1, {"result": "failure", "detail": "dropped the cube"})),
+            ("end", (2, {"result": "aborted", "detail": "lost the arm"})),
+            ("end", (3, {"result": "aborted"})),
+        ]
+
+    def test_an_episode_ended_in_its_block_is_not_ended_again(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        with robot.episode() as ep:
+            assert ep.end("success").result(5) is True
+        # Leaving the block asks once more, and the library sends nothing for
+        # an episode that no longer runs.
+        assert lib.episode_calls[1:] == [("end", (1, {"result": "success"})), ("end", (1, 0))]
+
+    def test_leaving_the_block_waits_for_an_end_nobody_waited_for(
+        self, lib: FakeRobotLib, robot: Robot
+    ) -> None:
+        lib.end_gate = threading.Event()
+        left = threading.Event()
+
+        def block() -> None:
+            with robot.episode() as ep:
+                ep.end("success")
+                assert lib.ending.wait(5)
+            left.set()
+
+        thread = threading.Thread(target=block)
+        thread.start()
+        assert lib.ending.wait(5)
+        assert not left.wait(0.1)
+        # The block's own end did not overtake the success on its way.
+        assert len(lib.episode_calls) == 2
+        lib.end_gate.set()
+        thread.join(5)
+        assert left.is_set()
+        assert lib.episode_calls[1:] == [("end", (1, {"result": "success"})), ("end", (1, 0))]
+
+    @pytest.mark.parametrize(
+        ("args", "aborted", "message"),
+        [
+            (("won",), False, "must be success, failure or aborted"),
+            (("success",), True, "contradicts"),
+            (("failure", 3), False, "detail must be a string"),
+        ],
+    )
+    def test_a_result_the_model_does_not_know_is_refused_at_once(
+        self, lib: FakeRobotLib, robot: Robot, args: Any, aborted: bool, message: str
+    ) -> None:
+        robot.start_episode()
+        with pytest.raises(InvalidArgumentError, match=message):
+            robot.end_episode(1, *args, aborted=aborted)
+        assert len(lib.episode_calls) == 1 and lib.running_episode == 1
+
+    def test_a_library_that_takes_no_result_says_so_and_still_ends_episodes(
+        self, lib: FakeRobotLib, robot: Robot, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(FakeRobotLib, "reactor_robot_end_episode_with")
+        episode = robot.start_episode()
+        with pytest.raises(RobotError, match="newer libreactor_robot"):
+            episode.end("success")
+        assert episode.end().result(5) is True
+
     def test_a_refused_start_raises_and_runs_no_block(
         self, lib: FakeRobotLib, robot: Robot
     ) -> None:

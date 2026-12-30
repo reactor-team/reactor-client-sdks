@@ -62,8 +62,8 @@ use crate::clock::Clock;
 use crate::clock_offset::{self, ClockOffset, ClockOffsetError, CLOCK_OFFSET, OFFSET_ROUNDS};
 use crate::config::{Mode, RobotConfig};
 use crate::episode::{
-    self, Episode, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeStart, EpisodeSummary,
-    RunEpisodesError, RunEpisodesStopped, Spawner,
+    self, Episode, EpisodeEnd, EpisodeEnded, EpisodeError, EpisodeMessage, EpisodeResult,
+    EpisodeStart, EpisodeSummary, RunEpisodesError, RunEpisodesStopped, Spawner,
 };
 use crate::execute::{ActionRow, Executor, PlaybackStats, RowCallback, RowOutcome};
 use crate::executed::{send_executed, ExecutedError, ExecutedReport};
@@ -1255,6 +1255,9 @@ impl Robot {
     /// Ends episode `id`, as `aborted` when the attempt was given up, and
     /// returns how the model announced its end.
     ///
+    /// The model records `aborted` either way; [`Robot::end_episode_with`]
+    /// declares another result.
+    ///
     /// Returns `Ok(None)`, and sends nothing, when episode `id` no longer
     /// runs: it already ended by the model's step limit, by another client
     /// or by a reset. So a robot that ends its episode never ends another a
@@ -1272,8 +1275,23 @@ impl Robot {
         id: u64,
         aborted: bool,
     ) -> Result<Option<EpisodeEnded>, EpisodeError> {
+        let mut end = EpisodeEnd::new();
+        if aborted {
+            end = end.with_result(EpisodeResult::Aborted);
+        }
+        self.end_episode_with(id, end).await
+    }
+
+    /// Ends episode `id` with how it turned out: `end`'s result and detail.
+    /// Only episode `id` is ended, whatever `end` names. Otherwise as
+    /// [`Robot::end_episode`].
+    pub async fn end_episode_with(
+        &self,
+        id: u64,
+        end: EpisodeEnd,
+    ) -> Result<Option<EpisodeEnded>, EpisodeError> {
         let tracker = self.actions.episodes();
-        episode::end(&self.reactor, self.joined(), tracker, id, aborted).await
+        episode::end(&self.reactor, self.joined(), tracker, id, end).await
     }
 
     /// Sets how the robot runs background work on the host's executor.

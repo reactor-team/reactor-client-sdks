@@ -19,7 +19,7 @@ import logging
 import threading
 import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
-from typing import Any, Literal
+from typing import Any
 
 from . import _ffi
 from ._actions import _Dispatcher
@@ -33,7 +33,7 @@ from ._operator_stream import (
     _ActionsStream,
     _LatestFrames,
 )
-from ._robot import _WEDGED, Episode, EpisodeEnded
+from ._robot import _WEDGED, Episode, EpisodeEnded, EpisodeResult
 
 _log = logging.getLogger("reactor_robot")
 
@@ -45,9 +45,6 @@ OperatorActionsCallback = Callable[["OperatorActions"], Coroutine[Any, Any, None
 #: when the boundaries are delivered on an event loop. It gets an `Episode`
 #: when one starts and an `EpisodeEnded` when one ends.
 EpisodeCallback = Callable[[Episode | EpisodeEnded], Coroutine[Any, Any, None] | None]
-
-#: How an episode turned out, as `Operator.end_episode` declares it.
-EpisodeResult = Literal["success", "failure", "aborted"]
 
 #: How many actions one `Operator.actions()` iterator holds by default before
 #: dropping the oldest.

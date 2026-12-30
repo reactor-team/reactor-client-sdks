@@ -424,6 +424,12 @@ def has_robot_episodes(lib: object) -> bool:
     return all(hasattr(lib, name) for name in ROBOT_EPISODES)
 
 
+def has_robot_end_episode_with(lib: object) -> bool:
+    """Whether `lib` exports ``reactor_robot_end_episode_with``, which ends an
+    episode with how it turned out."""
+    return hasattr(lib, "reactor_robot_end_episode_with")
+
+
 def has_robot_executed(lib: object) -> bool:
     """Whether `lib` exports ``reactor_robot_executed``, the report of a chunk
     the robot played itself."""
@@ -594,6 +600,15 @@ def _bind_robot_episodes(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_int),  # ended_out
         error_out,
     ]
+    if has_robot_end_episode_with(lib):
+        lib.reactor_robot_end_episode_with.restype = ctypes.c_int
+        lib.reactor_robot_end_episode_with.argtypes = [
+            ctypes.c_void_p,  # robot
+            ctypes.c_uint64,  # episode_id
+            ctypes.c_char_p,  # end_json (NULL = declares nothing)
+            ctypes.POINTER(ctypes.c_int),  # ended_out
+            error_out,
+        ]
 
 
 def _bind_robot_episode_runs(lib: ctypes.CDLL) -> None:

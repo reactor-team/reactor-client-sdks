@@ -85,7 +85,8 @@
 //! with [`Robot::on_connection`] ([`reconnect`](crate::reconnect)).
 //!
 //! A robot runs its attempts at a task as episodes, started with
-//! [`Robot::start_episode`] and ended with [`Robot::end_episode`]. Every
+//! [`Robot::start_episode`] and ended with [`Robot::end_episode`], or, saying
+//! how they turned out, with [`Robot::end_episode_with`]. Every
 //! chunk names the episode it was computed in, and a robot never hands on a
 //! chunk of an episode other than the one running ([`episode`](crate::episode)).
 //! An operator hears each boundary with [`Operator::on_episode`], and may
