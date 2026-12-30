@@ -1060,7 +1060,7 @@ class Robot:
         # The captures sent whose outcome the library has not handed back
         # yet, by the key passed to it as user_data. Held weakly: a future
         # nobody keeps is not kept alive for the outcome.
-        self._waiting: dict[int, weakref.ref[RobotFuture[Actions]]] = {}
+        self._waiting: dict[int, weakref.ref[RobotFuture[Actions | None]]] = {}
         self._next_wait = 0
         self._waiting_lock = threading.Lock()
         weak = weakref.ref(self)
@@ -1611,7 +1611,7 @@ class Robot:
             raise RobotError(_ffi.ROBOT_INVALID_ARGUMENT, "could not begin a capture")
         return Capture(self, ptr)
 
-    def send(self, capture: Capture) -> RobotFuture[Actions]:
+    def send(self, capture: Capture) -> RobotFuture[Actions | None]:
         """Send `capture` to the model without waiting; it is consumed whether
         or not the send succeeds.
 
@@ -1624,6 +1624,9 @@ class Robot:
         ``result(timeout)``; they reach `on_actions` all the same, and a robot
         that takes them from there may drop the future: nothing keeps it
         alive, and its outcome is let go when it comes.
+        In stepped mode the future gives None when the step worked and has no
+        actions: the policy's ``generate()`` returned none, as one with nothing
+        new to play does, or the episode ended before the chunk was sent.
         The future fails with `CaptureSkippedError` once a newer capture is
         answered first, as a model stepping on the newest observation does,
         with `CaptureFailedError` when the policy failed on its step, with
@@ -1644,7 +1647,7 @@ class Robot:
             raise ValueError("send(): the capture belongs to another robot")
         lib = self._lib
         error = ctypes.c_void_p()
-        future: RobotFuture[Actions] = RobotFuture()
+        future: RobotFuture[Actions | None] = RobotFuture()
         with self._lease("send()") as handle:
             ptr = capture._take()
             # Noted before anything leaves, so no outcome can come first.
@@ -1669,7 +1672,7 @@ class Robot:
         self,
         frames: Mapping[str, Any] | None = None,
         state: Mapping[str, Any] | None = None,
-    ) -> RobotFuture[Actions]:
+    ) -> RobotFuture[Actions | None]:
         """Send one observation: `frames`, by camera, and `state`, as one
         capture stamped now on the robot's clock.
 
@@ -1709,6 +1712,8 @@ class Robot:
         outcome = raw.outcome
         if outcome == _ffi.PENDING_ACTIONS and raw.actions:
             future._resolve(Actions._from_native(raw.actions.contents))
+        elif outcome == _ffi.PENDING_NO_ACTIONS:
+            future._resolve(None)
         elif outcome == _ffi.PENDING_SKIPPED:
             future._fail(CaptureSkippedError(stamp, int(raw.answered_capture_time_us)))
         elif outcome == _ffi.PENDING_FAILED:
@@ -2261,8 +2266,9 @@ class Robot:
             cap.frame("scene", read_camera())
             cap.state({"joints": read_joints()})
             actions = await robot.send(cap)
-            played = env.play(actions.chunk)    # your simulator or controller
-            robot.executed(played)              # then the next capture
+            if actions is not None:                 # None: nothing new to play
+                played = env.play(actions.chunk)    # your simulator or controller
+                robot.executed(played)              # then the next capture
 
         Call it once per chunk, after the robot is done with it and before the
         next capture. `rows` counts the rows the robot played, from the

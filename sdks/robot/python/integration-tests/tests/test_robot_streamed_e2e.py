@@ -76,7 +76,7 @@ async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> Non
         MODEL_NAME, API_KEY, api_url=ROBOT_API_URL, local=ROBOT_LOCAL, cameras=[CAMERA]
     ).connect()
     sent: dict[int, dict[str, Any]] = {}
-    pending: dict[int, RobotFuture[Actions]] = {}
+    pending: dict[int, RobotFuture[Actions | None]] = {}
     received: list[Actions] = []
     # Set with this loop running, so every callback runs on it, in order.
     robot.on_actions(received.append)
@@ -110,10 +110,10 @@ async def test_actions_carry_the_stamp_of_a_capture_sent_with_zero_skew() -> Non
             stamp = actions.capture_time_us
             assert stamp in pending, f"step {actions.step}: no capture sent at {stamp}"
             answered = await asyncio.wait_for(pending[stamp], TIMEOUT_S)
-            assert answered.capture_time_us == stamp
+            assert answered is not None and answered.capture_time_us == stamp
             assert answered.step == actions.step
 
-        def send_last_and_close() -> RobotFuture[Actions]:
+        def send_last_and_close() -> RobotFuture[Actions | None]:
             # Closed right after the send, before the model could answer.
             with robot.capture() as cap:
                 cap.frame(CAMERA, _frame(0), width=WIDTH, height=HEIGHT)

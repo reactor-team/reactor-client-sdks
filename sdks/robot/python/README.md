@@ -310,8 +310,9 @@ depends on how the robot plays its chunks:
 
 ```python
 actions = await robot.send(cap)
-played = env.play(actions.chunk)      # your simulator or controller
-robot.executed(played)                # before the next capture
+if actions is not None:                   # None: the policy had nothing new to play
+    played = env.play(actions.chunk)      # your simulator or controller
+    robot.executed(played)                # before the next capture
 ```
 
 `rows` is the number of rows played, from the chunk's first row: `len(actions.chunk)`

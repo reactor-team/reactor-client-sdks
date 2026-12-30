@@ -121,3 +121,28 @@ async def test_actions_answer_a_capture_sent_with_its_own_state_in_either_mode(
         assert actions.extra.get("state") == sent[actions.capture_time_us], (
             f"{mode} step {actions.step}: the model paired the frame with another capture's state"
         )
+
+
+async def test_a_stepped_step_without_actions_gives_none_and_the_next_one_answers() -> None:
+    await pace_session_create(ROBOT_API_URL)
+    robot = await Robot(
+        MODEL_NAME,
+        API_KEY,
+        api_url=ROBOT_API_URL,
+        local=ROBOT_LOCAL,
+        mode="stepped",
+        cameras=[CAMERA],
+    ).connect()
+    try:
+
+        async def step(state: dict[str, Any]) -> Actions | None:
+            with robot.capture() as cap:
+                cap.frame(CAMERA, _frame(1), width=WIDTH, height=HEIGHT)
+                cap.state(state)
+                return await asyncio.wait_for(robot.send(cap), TIMEOUT_S)
+
+        assert await step({"no_actions": True}) is None
+        answered = await step({"seq": 1})
+        assert answered is not None and answered.extra["state"] == {"seq": 1}
+    finally:
+        await asyncio.to_thread(robot.close)

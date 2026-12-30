@@ -20,9 +20,10 @@
 //! disconnects, or loses its session, ends every capture still waiting.
 //!
 //! In stepped mode a capture's step ends one way or another, and its capture
-//! is told how even when no actions come of it: a result with no actions, a
-//! result whose actions were refused, and a request that was refused or
-//! whose result never came each end the wait with an error of its own.
+//! is told how even when no actions come of it: a step that worked and has no
+//! actions ([`PendingError::NoActions`], not a failure), a result whose
+//! actions were refused, and a request that was refused or whose result never
+//! came each end the wait with an error of its own.
 //!
 //! Sending stays free of waiting: [`Robot::send`](crate::Robot::send) only
 //! notes the capture's stamp, and a robot that never looks at what it
@@ -65,9 +66,10 @@ pub enum PendingError {
         /// The episode the chunk was computed in.
         episode_id: Option<u64>,
     },
-    /// In stepped mode, the step requested with the capture ran and its
-    /// result held no actions, as a step of an episode that ended before
-    /// its chunk was sent.
+    /// In stepped mode, the step requested with the capture worked and its
+    /// result held no actions. Not a failure: a policy with nothing new to
+    /// play answers so, as does a step whose episode ended before its chunk
+    /// was sent.
     #[error("the step of capture {capture_time_us} us ended with no actions")]
     NoActions {
         /// The stamp of the capture.

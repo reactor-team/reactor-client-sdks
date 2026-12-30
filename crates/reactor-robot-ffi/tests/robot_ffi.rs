@@ -597,6 +597,50 @@ fn a_stepped_robot_sends_each_capture_as_a_step_and_its_result_reaches_the_c_cal
 }
 
 #[test]
+fn a_step_that_worked_without_actions_is_told_apart_from_one_that_failed() {
+    let (robot, _transport) = connect(
+        RobotConfig::new(API_URL, "robot-echo")
+            .with_local(true)
+            .with_mode(Mode::Stepped),
+    );
+    let robot = robot.expect("the stepped robot connects");
+    let outcomes: &'static Mutex<Vec<Outcome>> = Box::leak(Box::default());
+    unsafe {
+        for (state, outcome) in [
+            (json!({"no_actions": true}), REACTOR_PENDING_NO_ACTIONS),
+            (json!({"fail": true}), REACTOR_PENDING_FAILED),
+            (json!({"joints": [0.1]}), REACTOR_PENDING_ACTIONS),
+        ] {
+            let capture = reactor_robot_capture_begin(robot);
+            let stamp = reactor_capture_time_us(capture);
+            let state = CString::new(state.to_string()).unwrap();
+            let mut error = ptr::null_mut();
+            assert_eq!(
+                reactor_capture_state_json(capture, state.as_ptr(), &mut error),
+                REACTOR_ROBOT_OK
+            );
+            let user_data = outcomes as *const _ as *mut c_void;
+            assert_eq!(
+                reactor_robot_send_pending(
+                    robot,
+                    capture,
+                    Some(record_outcome),
+                    user_data,
+                    &mut error
+                ),
+                REACTOR_ROBOT_OK
+            );
+            let got = outcome_of(outcomes, stamp);
+            assert_eq!(got.outcome, outcome, "{}", got.message);
+            let answered = outcome == REACTOR_PENDING_ACTIONS;
+            assert_eq!(got.actions_capture_time_us, answered.then_some(stamp));
+            assert_eq!(got.message.is_empty(), answered, "{}", got.message);
+        }
+        assert_eq!(reactor_robot_destroy(robot), 0);
+    }
+}
+
+#[test]
 fn an_episodes_step_results_are_read_and_recorded_through_the_c_abi() {
     let (robot, _transport) = connected();
     let dir = std::env::temp_dir().join(format!("reactor-ffi-record-{}", std::process::id()));

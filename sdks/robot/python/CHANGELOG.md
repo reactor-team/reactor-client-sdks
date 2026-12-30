@@ -35,6 +35,12 @@ experimental: before 1.0, a minor release may change its API.
 
 ### Fixed
 
+- `Robot.send()` and `send_observation()` give `None` for a stepped step that
+  worked and has no actions, as from a policy with nothing new to play. The
+  future used to fail with `CaptureFailedError`, as if the policy had failed.
+  A step that failed or was refused still raises it. Typed code now sees
+  `RobotFuture[Actions | None]`. The native library reports such a step as
+  `REACTOR_PENDING_NO_ACTIONS`.
 - A robot can drive a model that declares the fields of its state (`proprio` in
   the runtime's `ReactorRobotApp`). Such a model takes each field as a parameter
   of `observe`, but the robot always sent them under one `state` object, which

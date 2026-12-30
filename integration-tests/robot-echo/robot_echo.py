@@ -37,6 +37,9 @@ Every variant declares a third role beside ``robot`` and ``operator``:
 ``viewer``, which does not step, for a client that joins with a role of the
 model's own.
 
+In every variant, a state with ``no_actions`` set gets no actions: the step
+works and answers nothing, as a policy with nothing new to play.
+
 The runtime saves every step's result (``reactor.yaml``'s
 ``runtime.step_results``), for a robot to read back.
 """
@@ -116,7 +119,9 @@ class RobotEcho(ReactorRobotApp):
     def load(self, config_path: Path | None) -> None:
         """Nothing to load: the policy only echoes."""
 
-    def generate(self, obs: Observation) -> Actions:
+    def generate(self, obs: Observation) -> Actions | None:
+        if isinstance(obs.state, Mapping) and obs.state.get("no_actions"):
+            return None
         # It answers at once, so its actions overtake the view frame of their
         # capture on the way to an operator, which holds them for it.
         if VARIANT == "history":
