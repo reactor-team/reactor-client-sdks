@@ -1427,6 +1427,29 @@ describe('Reactor.uploadFile', () => {
     ]);
   });
 
+  it('does not hold up another upload or a track behind one that is still in flight', async () => {
+    const reactor = new Reactor({ modelName: 'test-model' });
+    const client = await currentClient(reactor);
+    const gate = createDeferred<void>();
+    const originalUploadFile = client.uploadFile.bind(client);
+
+    client.uploadFile = (file, name) => {
+      const call = originalUploadFile(file, name);
+
+      return name === 'stuck.jpg' ? gate.promise.then(() => call) : call;
+    };
+
+    const stuck = reactor.uploadFile(new Blob(['hi']), { name: 'stuck.jpg' });
+
+    await reactor.uploadFile(new Blob(['hi']), { name: 'next.jpg' });
+    await reactor.pauseTrack('main_video');
+
+    expect(client.uploadFileCalls.map(({ name }) => name)).toEqual(['stuck.jpg', 'next.jpg']);
+
+    gate.resolve();
+    await stuck;
+  });
+
   it('waits out an in-flight uploadFile() before disconnecting or freeing the client', async () => {
     const reactor = new Reactor({ modelName: 'test-model' });
     const client = await currentClient(reactor);
