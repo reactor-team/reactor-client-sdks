@@ -9,6 +9,11 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Update the npm description and keywords for real-time AI video. The README
+  now maps five tasks to typed model packages and shows how to stream video from Helios.
+
 ## [3.5.0]
 
 ### Added
