@@ -30,6 +30,13 @@ versioning follows [Semantic Versioning](https://semver.org/).
   same release. A C program that called those functions from `libreactor_ffi`
   must include `reactor_robot.h` and link `libreactor_robot` instead.
 
+### Fixed
+
+- `Track.push_frame` refuses a numpy array of the wrong dtype with a
+  `TypeError` instead of sending it. A video array has to be `uint8` and an
+  audio array native-order `int16`. Before, float32 PCM went out as twice the
+  samples of noise, and a float RGB image in [0, 1] became a black frame.
+
 ## [1.17.0] - 2026-12-17
 
 ### Changed

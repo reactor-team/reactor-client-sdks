@@ -425,6 +425,20 @@ class TestPushFrame:
         with pytest.raises(ValueError, match=r"\(height, width, 3\)"):
             reactor.track("camera").push_frame(np.zeros((4, 4), dtype=np.uint8))
 
+    @pytest.mark.parametrize("channels", [3, 4])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.uint16, np.int8])
+    def test_a_video_array_that_is_not_uint8_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, dtype: type, channels: int
+    ) -> None:
+        """A float RGB image in [0, 1] would be cast to a black frame, and a
+        four-channel one sent as bytes the FFI reads only the first part of."""
+        reactor, _ = _connected(monkeypatch)
+        captured = self._captured(reactor)
+        frame = np.full((2, 2, channels), 0.8).astype(dtype)
+        with pytest.raises(TypeError, match="dtype uint8"):
+            reactor.track("camera").push_frame(frame)
+        assert "video" not in captured
+
     def test_a_tag_reaches_the_frame(self, monkeypatch: pytest.MonkeyPatch) -> None:
         reactor, _ = _connected(monkeypatch)
         captured = self._captured(reactor)
@@ -560,6 +574,18 @@ class TestPushFrame:
         reactor.track("mic").push_frame(np.zeros(240, dtype=np.int16))
 
         assert captured["audio"][0][2] == 240
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, ">i2"])
+    def test_an_array_that_is_not_native_int16_is_refused_as_pcm(
+        self, monkeypatch: pytest.MonkeyPatch, dtype: object
+    ) -> None:
+        """Float32 PCM, what most capture and decode libraries hand back, would be
+        sent as twice the samples of noise; byte-swapped int16 as noise too."""
+        reactor, _ = _connected(monkeypatch)
+        captured = self._captured(reactor)
+        with pytest.raises(TypeError, match="dtype int16"):
+            reactor.track("mic").push_frame(np.zeros(480, dtype=dtype))
+        assert "audio" not in captured
 
 
 class TestPushEncodedFrame:
