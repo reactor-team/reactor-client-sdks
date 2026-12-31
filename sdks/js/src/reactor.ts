@@ -149,7 +149,7 @@ export class Reactor implements Disposable {
   private writerIdleWaiters: Array<() => void> = [];
 
   /**
-   * Runs a read — sendCommand()/requestSchema()/requestClip()/
+   * Runs a read — sendCommand()/uploadFile()/requestSchema()/requestClip()/
    * requestRecording() — excluded from a lifecycle op (`withWriterAccess()`)
    * but not from other reads: unlike `queue`, concurrent reads run
    * concurrently. Queuing them the same way `queue` serializes writes would
@@ -1267,20 +1267,20 @@ export class Reactor implements Disposable {
    * `Blob`'s name falls back to `"upload"`, and an empty/missing mime type
    * to `"application/octet-stream"` — so there's nothing to wrap here.
    *
-   * Queued behind connect()/disconnect()/reconnect(), same as the track
-   * ops: this awaits its own round-trip, and a concurrent disconnect()
-   * freeing the wasm client mid-upload would otherwise resume into a freed
-   * client — the same use-after-free class of race the queue exists to
-   * prevent.
+   * Uploads run side by side, so a slow one holds up neither another upload
+   * nor a track op. connect()/disconnect()/reconnect() wait for the ones in
+   * flight, as they do for sendCommand(). An upload that gets no answer
+   * rejects with a `RequestTimeoutError` after 20 seconds, plus a second for
+   * every 64 KiB of the file.
    */
   async uploadFile(file: File | Blob, options?: { name?: string }): Promise<FileRef> {
     this.assertNotDisposed();
     try {
-      const wireFileRef = await this.queue.push(async () => {
+      const wireFileRef = await this.withReaderAccess(async () => {
         const client = await this.getOrCreateClient();
 
         return client.uploadFile(file, options?.name);
-      }, 'uploadFile');
+      });
 
       return toPublicFileRef(wireFileRef);
     } catch (cause) {

@@ -115,6 +115,10 @@ pub struct ReactorOptions {
     pub ready_timeout: Duration,
     pub control_request_timeout: Duration,
     pub clip_request_timeout: Duration,
+    /// How long [`Reactor::upload_file`] waits, before the time the file's size
+    /// adds: a second for every 64 KiB, so a slow connection can finish a large
+    /// file.
+    pub upload_timeout: Duration,
     /// How long [`Reactor::step`] waits for a step's result. Covers the whole
     /// step, generation included, so it is far longer than a command's.
     pub step_timeout: Duration,
@@ -153,6 +157,12 @@ pub struct ReactorOptions {
     pub pass_encoded_step_frames: bool,
 }
 
+const SLOWEST_UPLOAD_BYTES_PER_SECOND: u64 = 64 * 1024;
+
+fn upload_limit(base: Duration, size: u64) -> Duration {
+    base + Duration::from_secs(size / SLOWEST_UPLOAD_BYTES_PER_SECOND)
+}
+
 impl ReactorOptions {
     pub fn new(api_url: impl Into<String>, model_name: impl Into<String>) -> Self {
         Self {
@@ -166,6 +176,7 @@ impl ReactorOptions {
             ready_timeout: Duration::from_secs(30),
             control_request_timeout: Duration::from_secs(10),
             clip_request_timeout: Duration::from_secs(10),
+            upload_timeout: Duration::from_secs(20),
             step_timeout: Duration::from_secs(300),
             session_poll: PollConfig::session(),
             sdp_poll: PollConfig::sdp(),
@@ -2786,28 +2797,33 @@ impl Reactor {
             ));
         }
         let size = bytes.len() as u64;
-        let upload = self
-            .coordinator
-            .create_upload(
-                &session_id,
-                &CreateUploadRequest {
-                    name: name.to_string(),
-                    size,
-                    mime_type: mime_type.to_string(),
-                },
-            )
-            .await?;
+        let sending = async {
+            let upload = self
+                .coordinator
+                .create_upload(
+                    &session_id,
+                    &CreateUploadRequest {
+                        name: name.to_string(),
+                        size,
+                        mime_type: mime_type.to_string(),
+                    },
+                )
+                .await?;
 
-        let response = self
-            .http
-            .request(crate::http::HttpRequest {
-                method: crate::http::Method::Put,
-                url: upload.presigned_url.clone(),
-                headers: vec![("Content-Type".to_string(), mime_type.to_string())],
-                body: Some(bytes),
-            })
-            .await?;
-        crate::http::check_status(&response, "presigned upload")?;
+            let response = self
+                .http
+                .request(crate::http::HttpRequest {
+                    method: crate::http::Method::Put,
+                    url: upload.presigned_url.clone(),
+                    headers: vec![("Content-Type".to_string(), mime_type.to_string())],
+                    body: Some(bytes),
+                })
+                .await?;
+            crate::http::check_status(&response, "presigned upload")?;
+            Ok::<_, CoreError>(upload)
+        };
+        let limit = upload_limit(self.options.upload_timeout, size);
+        let upload = timeout(&self.platform, limit, "upload", sending).await??;
 
         let file_ref = FileRef {
             upload_id: upload.presigned_id,
@@ -5282,6 +5298,73 @@ mod tests {
 
         assert!(matches!(result, Err(CoreError::InvalidState(msg)) if msg.contains("ready")));
     }
+
+    /// An upload whose request never answers ends as a timeout the caller can
+    /// retry, whichever of its two requests it hangs on.
+    #[tokio::test]
+    async fn upload_file_times_out_when_a_request_never_answers() {
+        struct HangingUpload {
+            hangs_on: Method,
+        }
+
+        #[async_trait::async_trait]
+        impl HttpClient for HangingUpload {
+            async fn request(&self, req: HttpRequest) -> Result<HttpResponse, CoreError> {
+                if req.method == self.hangs_on {
+                    std::future::pending::<()>().await;
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"presigned_id": "up_1", "presigned_url": "https://bucket/x", "path": "x"}"#
+                        .to_vec(),
+                })
+            }
+        }
+
+        for hangs_on in [Method::Post, Method::Put] {
+            let mut opts = ReactorOptions::new("http://localhost", "test-model");
+            opts.upload_timeout = Duration::from_millis(20);
+            let reactor = Reactor::new(
+                ReactorDeps {
+                    http: Arc::new(HangingUpload { hangs_on }) as SharedHttp,
+                    auth: Arc::new(NoAuth) as SharedAuth,
+                    platform: Arc::new(TestPlatform) as SharedPlatform,
+                    peer: Arc::new(NullPeer) as SharedPeer,
+                },
+                opts,
+            );
+            {
+                let mut state = reactor.state.lock().unwrap();
+                state.session_id = Some("sess-1".into());
+                state.status = ReactorStatus::Ready;
+            }
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                reactor.upload_file("f.bin", "application/octet-stream", vec![1, 2, 3]),
+            )
+            .await
+            .expect("a hung upload should end on its own");
+
+            assert!(matches!(&result, Err(CoreError::Timeout(_))), "{result:?}");
+            assert!(result.unwrap_err().recoverable());
+        }
+    }
+
+    /// A large file gets longer, so a slow connection that is still sending is
+    /// not cut off.
+    #[test]
+    fn an_upload_gets_longer_the_larger_its_file() {
+        let base = Duration::from_secs(20);
+
+        assert_eq!(upload_limit(base, 0), base);
+        assert_eq!(
+            upload_limit(base, 100 * SLOWEST_UPLOAD_BYTES_PER_SECOND),
+            base + Duration::from_secs(100)
+        );
+    }
+
     // ── Session info + per-connect options ─────────────────────────────────────
 
     /// Plays a connect as far as the ready session, then stops answering: the

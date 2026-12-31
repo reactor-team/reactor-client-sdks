@@ -9,6 +9,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- An upload that gets no answer now rejects with `RequestTimeoutError` after
+  20 seconds, plus a second for every 64 KiB of the file. It used to wait
+  forever.
+- `uploadFile()` no longer holds up other uploads or track calls while it is in
+  flight. One stuck upload used to block every later upload, `publishTrack()`
+  and `disconnect()` until the page reloaded.
+
 ## [3.5.0]
 
 ### Added
