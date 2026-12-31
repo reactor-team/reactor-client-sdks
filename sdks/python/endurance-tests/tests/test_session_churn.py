@@ -190,7 +190,19 @@ async def test_session_churn_has_no_sustained_growth(reactor: Reactor) -> None:
         # and this suite runs manually for now, so a human reads the report
         # rather than a nightly job trusting a tight auto-threshold.
         if mid_snapshot is not None:
-            diff = final_snapshot.compare_to(mid_snapshot, "lineno")
+            # Only count memory the SDK allocates. The harness itself keeps one
+            # Sample per ENDURANCE_SAMPLE_INTERVAL_SECONDS (plus the psutil
+            # values inside it) for the whole run, so on a 2 h run its own
+            # bookkeeping alone grows past the 5 MB floor and fails the check
+            # with no SDK leak behind it.
+            harness_filters = [
+                tracemalloc.Filter(False, "*/endurance-tests/*"),
+                tracemalloc.Filter(False, "*/psutil/*"),
+                tracemalloc.Filter(False, tracemalloc.__file__),
+            ]
+            diff = final_snapshot.filter_traces(harness_filters).compare_to(
+                mid_snapshot.filter_traces(harness_filters), "lineno"
+            )
             print("\ntracemalloc top growth (~30% mark → end):")
             for stat in diff[:10]:
                 print(f"  {stat}")
